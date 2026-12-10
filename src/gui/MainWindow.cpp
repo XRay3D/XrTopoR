@@ -1214,7 +1214,9 @@ void MainWindow::importSes() {
 
 void MainWindow::exportGerber() {
   if (!doc_->hasBoard()) return;
-  QString d = QFileDialog::getExistingDirectory(this, tr("Папка для файлов производства"));
+  // The dialog opens in the project's folder (the design's when there is no project on disk).
+  const QString start = project_ && project_->onDisk() ? project_->dir() : QFileInfo(doc_->path()).absolutePath();
+  QString d = QFileDialog::getExistingDirectory(this, tr("Папка для файлов производства"), start);
   if (d.isEmpty()) return;
   auto r = io::writeGerbers(*doc_->board(), d.toStdString());
   if (!r) QMessageBox::warning(this, tr("Gerber"), QString::fromStdString(r.error()));
