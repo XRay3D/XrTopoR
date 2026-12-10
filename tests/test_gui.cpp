@@ -871,12 +871,22 @@ TEST(Gui, RemoveSinglePinNetsReports) {
   remove->trigger();
   EXPECT_TRUE(hinted("Одноконтактные цепи не обнаружены."));
   EXPECT_EQ(doc.undoStack()->count(), 1) << "nothing done: no step";
+  // Every net is found by its name under its number, the signals find their wires: undone and done again.
+  auto consistent = [&] {
+    const Board& b = *doc.board();
+    for (int n = 0; n < int(b.nets.size()); ++n)
+      if (b.findNet(b.nets[size_t(n)].name) != n) return false;
+    return r::all_of(signalDelays(b), &SignalDelay::routed);
+  };
+  EXPECT_TRUE(consistent());
   doc.undoStack()->undo();
   EXPECT_EQ(doc.board()->nets.size(), nets);
   EXPECT_TRUE(doc.board()->rules == rules);
   EXPECT_TRUE(doc.board()->hispeed == hispeed);
+  EXPECT_TRUE(consistent()) << "the names' numbers follow the undo";
   doc.undoStack()->redo();
   EXPECT_EQ(doc.board()->nets.size(), nets - 39);
+  EXPECT_TRUE(consistent());
 }
 
 // «Переназначение выводов» and «Переназначение вентилей»: the pins of the groups are lettered and coloured as TopoR

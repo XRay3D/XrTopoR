@@ -72,6 +72,7 @@ struct EditSnapshot {
     b.graphics = graphics;
     b.outline = outline;
     b.nets = nets;
+    b.rebuildNetIndex();  // (nets taken out or put back: a name is looked up under its number of this state)
     b.padstacks = padstacks;
     b.textStyles = textStyles;
     b.settings = settings;
