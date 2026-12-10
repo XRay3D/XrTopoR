@@ -1197,7 +1197,7 @@ void MainWindow::exportDesign() {
 
 void MainWindow::importSes() {
   if (!doc_->hasBoard()) return;
-  QString f = QFileDialog::getOpenFileName(this, tr("Импорт разводки"), {}, tr("Specctra SES (*.ses)"));
+  QString f = QFileDialog::getOpenFileName(this, tr("Импорт разводки"), exportFolder(), tr("Specctra SES (*.ses)"));
   if (f.isEmpty()) return;
   auto text = io::readFile(f.toStdString());
   if (!text) {
@@ -1212,7 +1212,7 @@ void MainWindow::importSes() {
   doc_->commitEdit(before, tr("Импорт разводки"));
 }
 
-// Where the export dialogs open: the project's folder, the design's when there is no project on disk.
+// Where the export and import dialogs open: the project's folder, the design's when there is no project on disk.
 QString MainWindow::exportFolder() const {
   return project_ && project_->onDisk() ? project_->dir() : QFileInfo(doc_->path()).absolutePath();
 }
