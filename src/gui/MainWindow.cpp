@@ -1212,11 +1212,14 @@ void MainWindow::importSes() {
   doc_->commitEdit(before, tr("Импорт разводки"));
 }
 
+// Where the export dialogs open: the project's folder, the design's when there is no project on disk.
+QString MainWindow::exportFolder() const {
+  return project_ && project_->onDisk() ? project_->dir() : QFileInfo(doc_->path()).absolutePath();
+}
+
 void MainWindow::exportGerber() {
   if (!doc_->hasBoard()) return;
-  // The dialog opens in the project's folder (the design's when there is no project on disk).
-  const QString start = project_ && project_->onDisk() ? project_->dir() : QFileInfo(doc_->path()).absolutePath();
-  QString d = QFileDialog::getExistingDirectory(this, tr("Папка для файлов производства"), start);
+  QString d = QFileDialog::getExistingDirectory(this, tr("Папка для файлов производства"), exportFolder());
   if (d.isEmpty()) return;
   auto r = io::writeGerbers(*doc_->board(), d.toStdString());
   if (!r) QMessageBox::warning(this, tr("Gerber"), QString::fromStdString(r.error()));
@@ -1225,7 +1228,8 @@ void MainWindow::exportGerber() {
 
 void MainWindow::exportSvg() {
   if (!doc_->hasBoard()) return;
-  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт SVG"), {}, tr("SVG (*.svg)"));
+  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт SVG"),
+                                           exportFolder() + "/" + QFileInfo(doc_->path()).completeBaseName() + ".svg", tr("SVG (*.svg)"));
   if (f.isEmpty()) return;
   auto r = io::writeFile(f.toStdString(), io::writeSvg(*doc_->board()));
   if (!r) QMessageBox::warning(this, tr("SVG"), QString::fromStdString(r.error()));
@@ -1233,7 +1237,8 @@ void MainWindow::exportSvg() {
 
 void MainWindow::exportBom() {
   if (!doc_->hasBoard()) return;
-  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт BOM"), {}, tr("CSV (*.csv)"));
+  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт BOM"),
+                                           exportFolder() + "/" + QFileInfo(doc_->path()).completeBaseName() + ".csv", tr("CSV (*.csv)"));
   if (f.isEmpty()) return;
   if (auto r = io::writeFile(f.toStdString(), io::bomCsv(*doc_->board())); !r)
     QMessageBox::warning(this, tr("BOM"), QString::fromStdString(r.error()));

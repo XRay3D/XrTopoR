@@ -98,6 +98,7 @@ class MainWindow : public QMainWindow {
   bool saveAs();
   void exportDesign();
   void importSes();
+  QString exportFolder() const;
   void exportGerber();
   void exportSvg();
   void exportBom();
