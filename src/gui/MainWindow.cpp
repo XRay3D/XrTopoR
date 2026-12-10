@@ -264,38 +264,7 @@ void MainWindow::bindCommands() {
   c.bind("Accel_Serpent", [this] { view_->serpentSelection(); });
   // «Создать змейки»: the signals the delay rules find short are made longer by serpents; the poured copper areas
   // of the layers the serpents stand on are poured anew round them.
-  c.bind("Cmd_Serpents", [this] {
-    Board& b = *doc_->board();
-    const QString group = tr("Создание змеек");
-    doc_->clearLog(group);
-    if (b.hispeed.delays.empty() && r::none_of(b.hispeed.diffSignals, [](const DiffSignal& d) { return d.mismatch > 0; })) {
-      showHint(tr("Правила выравнивания задержек не заданы"));
-      return;
-    }
-    auto before = doc_->beginEdit();
-    const AutoSerpents r = autoSerpents(b);
-    if (!r.made && !r.raised) {
-      const QString said = r.left ? tr("Змейки не созданы: для выравнивания нет места. Не выполнено правил: %1").arg(r.left)
-                                  : tr("Проводники, нуждающиеся в выравнивании, не обнаружены");
-      if (r.left) doc_->addLog({LogMessage::Kind::Warning, group, said});
-      showHint(said);
-      return;
-    }
-    // The pours of the layers with new or longer serpents give way to them.
-    std::set<LayerId> layers;
-    for (const Track& t : b.tracks)
-      if (t.serp >= 0 && t.zip < 0) layers.insert(t.layer);
-    ZoneFillOptions pour;
-    for (int z = 0; z < int(b.zones.size()); ++z)
-      if (!b.zones[size_t(z)].filled.empty() && !b.zones[size_t(z)].alwaysCopper() && layers.contains(b.zones[size_t(z)].layer)) pour.only.push_back(z);
-    if (!pour.only.empty()) fillZones(b, pour);
-    doc_->clearSelection();
-    doc_->invalidateModel();
-    doc_->commitEdit(before, tr("Создать змейки"), false);
-    const QString said = tr("Создано змеек: %1, удлинено: %2. Не выполнено правил выравнивания: %3").arg(r.made).arg(r.raised).arg(r.left);
-    doc_->addLog({r.left ? LogMessage::Kind::Warning : LogMessage::Kind::Info, group, said});
-    showHint(said);
-  });
+  c.bind("Cmd_Serpents", [this] { createSerpents(); });
   // On a serpent the command is «Преобразовать в проводник» (TopoR's two entries of the context menu).
   auto nameSerpent = [this] {
     const bool serpent = view_->selectionIsSerpents();
@@ -399,94 +368,12 @@ void MainWindow::bindCommands() {
   c.bind("Cmd_WiresToCopper", [this] { WiresToCopperDialog::run(doc_, this); });
   // «Расставить фанауты»: vias beside the planar pads of BGAs and of the plane layers' nets (core/Fanouts.h); the
   // poured copper areas give way to them.
-  c.bind("Cmd_Fanout", [this] {
-    Board& b = *doc_->board();
-    const QString group = tr("Расстановка фанаутов");
-    doc_->clearLog(group);
-    auto before = doc_->beginEdit();
-    const FanoutResult r = placeFanouts(b);
-    auto told = [&] {
-      for (int pi : r.blocked) {
-        const Pad& p = b.pads[size_t(pi)];
-        const QString name = (p.component >= 0 ? QString::fromStdString(b.components[size_t(p.component)].ref) + "-" : QString()) + QString::fromStdString(p.number);
-        doc_->addLog({LogMessage::Kind::Warning, group,
-                      tr("Контакт %1 (цепь '%2', %3; %4 мм): для перехода нет места")
-                          .arg(name, p.net >= 0 ? QString::fromStdString(b.nets[size_t(p.net)].name) : QString())
-                          .arg(double(p.pos.x) / kNmPerMm, 0, 'f', 3)
-                          .arg(-double(p.pos.y) / kNmPerMm, 0, 'f', 3)});
-      }
-    };
-    if (!r.vias && !r.pads) {
-      told();
-      showHint(r.blocked.empty() ? tr("Контактов, которым нужны фанауты, не обнаружено")
-                                 : tr("Фанауты не расставлены: нет места. Контактов без перехода: %1").arg(r.blocked.size()));
-      return;
-    }
-    ZoneFillOptions pour;
-    for (int z = 0; z < int(b.zones.size()); ++z)
-      if (!b.zones[size_t(z)].filled.empty() && !b.zones[size_t(z)].alwaysCopper()) pour.only.push_back(z);
-    if (!pour.only.empty()) fillZones(b, pour);
-    doc_->clearSelection();
-    doc_->invalidateModel();
-    doc_->commitEdit(before, tr("Расставить фанауты"), false);
-    const QString said = tr("Расставлено фанаутов: %1, подключено контактов: %2, компонентов BGA: %3. Контактов без перехода: %4")
-                             .arg(r.vias)
-                             .arg(r.pads)
-                             .arg(r.components)
-                             .arg(r.blocked.size());
-    doc_->addLog({r.blocked.empty() ? LogMessage::Kind::Info : LogMessage::Kind::Warning, group, said});
-    told();
-    showHint(said);
-  });
+  c.bind("Cmd_Fanout", [this] { placeFanoutsNow(); });
   c.bind("Cmd_Eco", [this] { EcoDialog::run(doc_, this); });
-  c.bind("Cmd_Teardrops", [this] {
-    auto before = doc_->beginEdit();
-    RouteSettings& rs = doc_->board()->settings.route;
-    rs.teardrops = !rs.teardrops;
-    doc_->commitEdit(before, tr("Капельки"), false);
-    showHint(rs.teardrops ? tr("Капельки включены: %1").arg(doc_->teardrops().size()) : tr("Капельки выключены"), 4000);
-  });
-  c.bind("Cmd_RestoreDiff", [this] {
-    if (doc_->board()->hispeed.diffSignals.empty()) {
-      showHint(tr("Нет заданных дифф. сигналов"));
-      return;
-    }
-    auto before = doc_->beginEdit();
-    const RestoreResult r = restoreDiffPairs(*doc_->board());
-    if (!r.sections) {
-      showHint(tr("Дифф. пар, подходящих для восстановления, не обнаружено"));
-      return;
-    }
-    doc_->clearSelection();
-    doc_->commitEdit(before, tr("Восстановить дифф. пары проводников"), false);
-    showHint(tr("Обнаружены и застёгнуты дифф. пары проводников для %1 дифф. сигналов").arg(r.pairs));
-  });
-  c.bind("Cmd_RemoveExcessVias", [this] {
-    auto before = doc_->beginEdit();
-    int n = edit::removeExcessVias(*doc_->board());
-    doc_->clearSelection();
-    doc_->commitEdit(before, tr("Удалить избыточные переходы"));
-    showHint(tr("Удалено избыточных переходов: %1").arg(n));
-  });
-  c.bind("Cmd_RemoveSinglePinNets", [this] {
-    const QString group = tr("Удаление одноконтактных цепей");
-    auto before = doc_->beginEdit();
-    const edit::SinglePinNets r = edit::removeSinglePinNets(*doc_->board());
-    doc_->clearLog(group);
-    for (const std::string& name : r.skipped)
-      doc_->addLog({LogMessage::Kind::Info, group,
-                    tr("Цепь %1 оставлена: у неё есть проводники, переходы, области металлизации или через неё идёт сигнал")
-                        .arg(QString::fromStdString(name))});
-    if (!r.removed) {
-      showHint(tr("Одноконтактные цепи не обнаружены."));
-      return;
-    }
-    doc_->clearSelection();
-    doc_->invalidateModel();  // (the nets are numbered anew)
-    doc_->commitEdit(before, tr("Удалить одноконтактные цепи"), false);
-    doc_->addLog({LogMessage::Kind::Info, group, tr("Выполнено успешно. Удалено %1 цепей.").arg(r.removed)});
-    showHint(tr("Выполнено успешно. Удалено %1 цепей.").arg(r.removed));
-  });
+  c.bind("Cmd_Teardrops", [this] { setTeardrops(!doc_->board()->settings.route.teardrops); });
+  c.bind("Cmd_RestoreDiff", [this] { restoreDiffPairsNow(); });
+  c.bind("Cmd_RemoveExcessVias", [this] { removeExcessViasNow(); });
+  c.bind("Cmd_RemoveSinglePinNets", [this] { removeSinglePinNetsNow(); });
   c.bind("Accel_PourAllPoly", [this] { pour(true, false, tr("Залить все")); });
   c.bind("Accel_UnPourAllPoly", [this] { pour(false, true, tr("Удалить заливку у всех")); });
   c.bind("Accel_RePourAllPoly", [this] { pour(true, true, tr("Перезалить все")); });
@@ -821,7 +708,145 @@ void MainWindow::closeEvent(QCloseEvent* e) {
 
 // ---------------------------------------------------------------- status bar
 
+// The one-shot procedures of «Инструменты», as their commands do them — one step of undo, the pours anew where the
+// copper changed, the outcome in the hint and the window of messages — with their results for the MCP tools.
+
+std::optional<AutoSerpents> MainWindow::createSerpents() {
+  Board& b = *doc_->board();
+  const QString group = tr("Создание змеек");
+  doc_->clearLog(group);
+  if (b.hispeed.delays.empty() && r::none_of(b.hispeed.diffSignals, [](const DiffSignal& d) { return d.mismatch > 0; })) {
+    showHint(tr("Правила выравнивания задержек не заданы"));
+    return std::nullopt;
+  }
+  auto before = doc_->beginEdit();
+  const AutoSerpents r = autoSerpents(b);
+  if (!r.made && !r.raised) {
+    const QString said = r.left ? tr("Змейки не созданы: для выравнивания нет места. Не выполнено правил: %1").arg(r.left)
+                                : tr("Проводники, нуждающиеся в выравнивании, не обнаружены");
+    if (r.left) doc_->addLog({LogMessage::Kind::Warning, group, said});
+    showHint(said);
+    return r;
+  }
+  // The pours of the layers with new or longer serpents give way to them.
+  std::set<LayerId> layers;
+  for (const Track& t : b.tracks)
+    if (t.serp >= 0 && t.zip < 0) layers.insert(t.layer);
+  ZoneFillOptions pour;
+  for (int z = 0; z < int(b.zones.size()); ++z)
+    if (!b.zones[size_t(z)].filled.empty() && !b.zones[size_t(z)].alwaysCopper() && layers.contains(b.zones[size_t(z)].layer)) pour.only.push_back(z);
+  if (!pour.only.empty()) fillZones(b, pour);
+  doc_->clearSelection();
+  doc_->invalidateModel();
+  doc_->commitEdit(before, tr("Создать змейки"), false);
+  const QString said = tr("Создано змеек: %1, удлинено: %2. Не выполнено правил выравнивания: %3").arg(r.made).arg(r.raised).arg(r.left);
+  doc_->addLog({r.left ? LogMessage::Kind::Warning : LogMessage::Kind::Info, group, said});
+  showHint(said);
+  return r;
+}
+
+FanoutResult MainWindow::placeFanoutsNow() {
+  Board& b = *doc_->board();
+  const QString group = tr("Расстановка фанаутов");
+  doc_->clearLog(group);
+  auto before = doc_->beginEdit();
+  const FanoutResult r = placeFanouts(b);
+  auto told = [&] {
+    for (int pi : r.blocked) {
+      const Pad& p = b.pads[size_t(pi)];
+      const QString name = (p.component >= 0 ? QString::fromStdString(b.components[size_t(p.component)].ref) + "-" : QString()) + QString::fromStdString(p.number);
+      doc_->addLog({LogMessage::Kind::Warning, group,
+                    tr("Контакт %1 (цепь '%2', %3; %4 мм): для перехода нет места")
+                        .arg(name, p.net >= 0 ? QString::fromStdString(b.nets[size_t(p.net)].name) : QString())
+                        .arg(double(p.pos.x) / kNmPerMm, 0, 'f', 3)
+                        .arg(-double(p.pos.y) / kNmPerMm, 0, 'f', 3)});
+    }
+  };
+  if (!r.vias && !r.pads) {
+    told();
+    showHint(r.blocked.empty() ? tr("Контактов, которым нужны фанауты, не обнаружено")
+                               : tr("Фанауты не расставлены: нет места. Контактов без перехода: %1").arg(r.blocked.size()));
+    return r;
+  }
+  ZoneFillOptions pour;
+  for (int z = 0; z < int(b.zones.size()); ++z)
+    if (!b.zones[size_t(z)].filled.empty() && !b.zones[size_t(z)].alwaysCopper()) pour.only.push_back(z);
+  if (!pour.only.empty()) fillZones(b, pour);
+  doc_->clearSelection();
+  doc_->invalidateModel();
+  doc_->commitEdit(before, tr("Расставить фанауты"), false);
+  const QString said = tr("Расставлено фанаутов: %1, подключено контактов: %2, компонентов BGA: %3. Контактов без перехода: %4")
+                           .arg(r.vias)
+                           .arg(r.pads)
+                           .arg(r.components)
+                           .arg(r.blocked.size());
+  doc_->addLog({r.blocked.empty() ? LogMessage::Kind::Info : LogMessage::Kind::Warning, group, said});
+  told();
+  showHint(said);
+  return r;
+}
+
+int MainWindow::setTeardrops(bool on) {
+  RouteSettings& rs = doc_->board()->settings.route;
+  if (rs.teardrops != on) {
+    auto before = doc_->beginEdit();
+    rs.teardrops = on;
+    doc_->commitEdit(before, tr("Капельки"), false);
+  }
+  const int n = rs.teardrops ? int(doc_->teardrops().size()) : 0;
+  showHint(rs.teardrops ? tr("Капельки включены: %1").arg(n) : tr("Капельки выключены"), 4000);
+  return n;
+}
+
+RestoreResult MainWindow::restoreDiffPairsNow() {
+  if (doc_->board()->hispeed.diffSignals.empty()) {
+    showHint(tr("Нет заданных дифф. сигналов"));
+    return {};
+  }
+  auto before = doc_->beginEdit();
+  const RestoreResult r = restoreDiffPairs(*doc_->board());
+  if (!r.sections) {
+    showHint(tr("Дифф. пар, подходящих для восстановления, не обнаружено"));
+    return r;
+  }
+  doc_->clearSelection();
+  doc_->commitEdit(before, tr("Восстановить дифф. пары проводников"), false);
+  showHint(tr("Обнаружены и застёгнуты дифф. пары проводников для %1 дифф. сигналов").arg(r.pairs));
+  return r;
+}
+
+int MainWindow::removeExcessViasNow() {
+  auto before = doc_->beginEdit();
+  int n = edit::removeExcessVias(*doc_->board());
+  doc_->clearSelection();
+  doc_->commitEdit(before, tr("Удалить избыточные переходы"));
+  showHint(tr("Удалено избыточных переходов: %1").arg(n));
+  return n;
+}
+
+edit::SinglePinNets MainWindow::removeSinglePinNetsNow() {
+  const QString group = tr("Удаление одноконтактных цепей");
+  auto before = doc_->beginEdit();
+  const edit::SinglePinNets r = edit::removeSinglePinNets(*doc_->board());
+  doc_->clearLog(group);
+  for (const std::string& name : r.skipped)
+    doc_->addLog({LogMessage::Kind::Info, group,
+                  tr("Цепь %1 оставлена: у неё есть проводники, переходы, области металлизации или через неё идёт сигнал")
+                      .arg(QString::fromStdString(name))});
+  if (!r.removed) {
+    showHint(tr("Одноконтактные цепи не обнаружены."));
+    return r;
+  }
+  doc_->clearSelection();
+  doc_->invalidateModel();  // (the nets are numbered anew)
+  doc_->commitEdit(before, tr("Удалить одноконтактные цепи"), false);
+  doc_->addLog({LogMessage::Kind::Info, group, tr("Выполнено успешно. Удалено %1 цепей.").arg(r.removed)});
+  showHint(tr("Выполнено успешно. Удалено %1 цепей.").arg(r.removed));
+  return r;
+}
+
 void MainWindow::showHint(const QString& text, int ms) {
+  lastHint_ = text;
   stHint_->setText(text);
   if (ms > 0)
     QTimer::singleShot(ms, stHint_, [this, text] {

@@ -2,10 +2,15 @@
 // Main window laid out like TopoR 7.0: menus and toolbars from the command registry, the editor's
 // vertical mode toolbars beside the canvas, docks «Проект», «Поиск», «Свойства», «Окно сообщений»,
 // «Управление отображением», and TopoR's five-field status bar.
+#include <optional>
 #include <QMainWindow>
 #include <atomic>
 #include <memory>
 
+#include "core/Serpents.h"
+#include "core/Fanouts.h"
+#include "core/Edit.h"
+#include "core/DiffPairs.h"
 #include "gui/BoardView.h"
 #include "gui/Commands.h"
 #include "gui/Document.h"
@@ -107,6 +112,13 @@ class MainWindow : public QMainWindow {
   void refine(bool changeLayers);  // F6 sub-modes
   void refineTracks(bool changeLayers);                    // ... among the copper as it lies (the selected wires; layer changes)
   void refineModel(bool thenLayers);                       // ... on the topological model
+  // The one-shot procedures of «Инструменты» (their commands, and the MCP tools): what each made.
+  std::optional<AutoSerpents> createSerpents();  // «Создать змейки»; none: the design has no delay rules
+  FanoutResult placeFanoutsNow();                // «Расставить фанауты»
+  int setTeardrops(bool on);                     // «Капельки»: how many the wires have now
+  RestoreResult restoreDiffPairsNow();           // «Восстановить дифф. пары проводников»
+  int removeExcessViasNow();                     // «Удалить избыточные переходы»
+  edit::SinglePinNets removeSinglePinNetsNow();  // «Удалить одноконтактные цепи»
   void pour(bool fill, bool clear, const QString& title);
   void pourSelected(int how);  // 0 toggle (Z), 1 remove fill, 2 re-pour
   void showContextMenu(QPoint globalPos);
@@ -141,6 +153,7 @@ class MainWindow : public QMainWindow {
   mcp::Server* mcp_ = nullptr;
   mcp::HttpTransport* mcpHttp_ = nullptr;
   bool mcpForRun_ = false;
+  QString lastHint_;  // the last hint shown (showHint): what a command said of its outcome, for the MCP tools
   QString* quietError_ = nullptr;  // set while an MCP tool opens or saves: failures go there, not to a message box
 };
 

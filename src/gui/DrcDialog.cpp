@@ -174,14 +174,14 @@ void DrcDialog::save() const {
   s.setValue("drc/reportPath", reportPath_->text());
 }
 
-int DrcDialog::run(Document* doc, QWidget* parent) {
+int DrcDialog::run(Document* doc, QWidget* parent, std::optional<bool> components) {
   if (!doc->hasBoard()) return 0;
   QSettings s;
   DrcOptions o;
   o.unconnected = s.value("drc/integrity", true).toBool();
   o.widths = s.value("drc/widths", true).toBool();
   o.clearance = s.value("drc/clearances", true).toBool();
-  o.components = s.value("drc/components", true).toBool();
+  o.components = components.value_or(s.value("drc/components", true).toBool());
   o.edge = o.clearance && s.value(pairKey(6, 2), true).toBool();
   o.tolerance = s.value("drc/tolerance", 2000.0).toDouble();
   o.maxViolations = s.value("drc/limit", true).toBool() ? size_t(s.value("drc/limitCount", 5000).toInt()) : size_t(-1);

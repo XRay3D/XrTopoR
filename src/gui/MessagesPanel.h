@@ -15,7 +15,10 @@ class BoardView;
 QString describeViolation(const Board& b, Unit u, const DrcViolation& v);
 // A delay rule the board does not keep, in words: the rule, the nets furthest apart (the shorter first), the value.
 QString describeDelayViolation(const Board& b, Unit u, const DelayViolation& v);
-QStringList delayAdvice(const Board& b, Unit u, const DelayViolation& v);  // TopoR's «Совет: …» lines under it
+QStringList delayAdvice(const Board& b, Unit u, const DelayViolation& v);
+// A delay rule's name as TopoR names it: «Выравнивание_Группы_#N», «Взаимное_Выравнивание_#N» (rule: into
+// HiSpeed::delays).
+QString delayRuleName(const Board& b, int rule);  // TopoR's «Совет: …» lines under it
 // A serpent's area met by something: TopoR's message of that number, word for word.
 QString describeSerpentConflict(const Board& b, const SerpentConflict& c);
 

@@ -286,6 +286,7 @@ topo::RouterOptions AutorouteWindow::options(int strategy) const {
   o.optimizeIterations = optimize_->value();
   o.fillZones = pour_->isChecked();
   o.ripupExisting = !keepRouting_->isChecked();
+  o.useFanouts = useFanouts_;
   // With the buses and without, in turn (after the strategies' round the other way than in the first).
   o.buses = hasBuses_ && (strategy + strategy / int(std::size(kStrategies))) % 2 == 1;
   if (singleLayer_->isChecked()) {

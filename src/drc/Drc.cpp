@@ -25,6 +25,7 @@ const char* drcTypeName(DrcViolation::Type t) {
     case DrcViolation::Type::Width: return "width";
     case DrcViolation::Type::Keepout: return "keepout";
     case DrcViolation::Type::Component: return "component";
+    case DrcViolation::Type::Topology: return "topology";
   }
   return "?";
 }

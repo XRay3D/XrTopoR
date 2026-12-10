@@ -98,6 +98,7 @@ class AutorouteWindow : public QDialog {
   QCheckBox* singleLayer_;
   QRadioButton* singleTop_;
   QCheckBox* keepRouting_;
+  bool useFanouts_ = true;  // RouterOptions::useFanouts (no control in the window: set by the MCP tool)
   QSpinBox* passes_;
   QDoubleSpinBox* viaCost_;
   QSpinBox* optimize_;

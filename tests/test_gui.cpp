@@ -5126,6 +5126,106 @@ TEST(Mcp, SwapTool) {
   EXPECT_EQ(net("3"), o1);
 }
 
+// A command answers what it said — the hint of the status line, the lines it put into the window of messages —;
+// the commands that open a dialog, and the variants of the procedures, are refused.
+TEST(Mcp, CommandTellsItsOutcome) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Signals.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_06/Signals.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  QJsonObject r = mcpCall(s, "command", {{"id", "Cmd_RemoveSinglePinNets"}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(r["status"].toString(), QString("Выполнено успешно. Удалено 39 цепей."));
+  bool told = false;
+  for (const QJsonValue& m : r["messages"].toArray()) told |= m["text"].toString() == QString("Выполнено успешно. Удалено 39 цепей.");
+  EXPECT_TRUE(told);
+  r = mcpCall(s, "command", {{"id", "Cmd_RemoveSinglePinNets"}}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(r["status"].toString(), QString("Одноконтактные цепи не обнаружены."));
+  EXPECT_FALSE(r.contains("messages")) << "nothing new in the window of messages";
+  for (const char* id : {"Cmd_EditSettings", "Cmd_PadConnect", "Cmd_MsgFilter", "Cmd_RefineLayers", "Cmd_MoveVias"}) {
+    mcpCall(s, "command", {{"id", id}}, &error);
+    EXPECT_TRUE(error) << id;
+  }
+}
+
+// What DRC finds beside the clearances is in the answer: a delay rule not kept, as TopoR words it with its advice,
+// and a wire across a serpent; `info` counts them, and tells what the board has of high-speed objects; a track says
+// which zipped section and which serpent it is of.
+TEST(Mcp, DrcTellsDelaysAndSerpents) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Signals.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_06/Signals.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  Document& doc = *w.document();
+  Board& b = *doc.board();
+  const QJsonObject info = mcpCall(s, "info");
+  EXPECT_EQ(info["high_speed"]["serpents"].toInt(), int(b.serpents.size()));
+  EXPECT_EQ(info["high_speed"]["zipped_pairs"].toInt(), 1);
+  EXPECT_EQ(info["high_speed"]["delay_rules"].toInt(), int(b.hispeed.delays.size()));
+  EXPECT_GT(info["high_speed"]["signals"].toInt(), 0);
+  EXPECT_FALSE(info["teardrops"].toBool());
+  QJsonObject drc = mcpCall(s, "drc");
+  EXPECT_FALSE(drc.contains("delays"));
+  EXPECT_FALSE(drc.contains("serpents"));
+  const int clean = drc["total"].toInt();
+  // The clock must stand 20 ps behind the address group (it stands 6.5), and a wire of another net lies along a
+  // serpent's chord.
+  b.hispeed.delays[3].constant = -20;
+  const auto run = serpentRun(b, 5);
+  ASSERT_TRUE(run);
+  Track t;
+  t.a = Point(run->a);
+  t.b = Point(run->b);
+  t.width = run->width;
+  t.layer = run->layer;
+  t.net = run->net == 0 ? 1 : 0;
+  b.tracks.push_back(t);
+  doc.invalidate();
+  drc = mcpCall(s, "drc", {{"types", QJsonArray{"delay", "serpent"}}});
+  EXPECT_TRUE(drc["violations"].toArray().isEmpty()) << "only the two kinds asked for";
+  ASSERT_EQ(drc["delays"].toArray().size(), 1);
+  const QJsonObject delay = drc["delays"].toArray()[0].toObject();
+  EXPECT_TRUE(delay["message"].toString().startsWith("Предупреждение 2003: Правило 'Взаимное_Выравнивание_#1' не выполняется для сигналов '"))
+      << delay["message"].toString().toStdString();
+  ASSERT_EQ(delay["advice"].toArray().size(), 2);
+  EXPECT_TRUE(delay["advice"].toArray()[0].toString().startsWith("Совет: Увеличить задержку на сигнале 'SDCLK_U2' "));
+  EXPECT_EQ(delay["signals"].toArray().size(), 2);
+  ASSERT_EQ(drc["serpents"].toArray().size(), 1);
+  const QJsonObject hit = drc["serpents"].toArray()[0].toObject();
+  EXPECT_EQ(hit["code"].toInt(), 5042);
+  EXPECT_EQ(hit["serpent"].toInt(), 5);
+  EXPECT_EQ(hit["net"].toString(), QString::fromStdString(b.nets[size_t(run->net)].name));
+  EXPECT_TRUE(hit["item"].toString().startsWith("track:"));
+  EXPECT_EQ(drc.value("by_type")["delay"].toInt(), 1);
+  EXPECT_EQ(drc.value("by_type")["serpent"].toInt(), 1);
+  EXPECT_GE(drc["total"].toInt(), clean + 2);
+  EXPECT_EQ(mcpCall(s, "info").value("drc")["violations"].toInt(), drc["total"].toInt());
+  // The serpent's pieces say whose they are; the serpent is selected whole.
+  int pieces = 0;
+  for (const QJsonValue& tr : mcpCall(s, "net", {{"name", QString::fromStdString(b.nets[size_t(run->net)].name)}, {"geometry", true}})["tracks"].toArray())
+    if (tr.toObject().contains("serpent") && tr["serpent"].toInt() == 5) {
+      ++pieces;
+      EXPECT_TRUE(tr["locked"].toBool());
+    }
+  EXPECT_EQ(pieces, int(run->tracks.size()));
+  EXPECT_EQ(mcpCall(s, "select", {{"serpent", 5}})["selected"].toInt(), pieces);
+  bool zipped = false;
+  for (const QJsonValue& tr : mcpCall(s, "net", {{"name", QString::fromStdString(b.nets[size_t(b.zips[0].netP)].name)}, {"geometry", true}})["tracks"].toArray())
+    zipped |= tr.toObject().contains("zip") && tr["zip"].toInt() == 0;
+  EXPECT_TRUE(zipped);
+}
+
 // ---------------------------------------------------------------- «Прокладка» (R) as in TopoR
 
 // The tool's first click turns «Проводники» on in the selection filter (a wire is begun and ended on wires).

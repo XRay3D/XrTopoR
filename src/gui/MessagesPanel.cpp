@@ -93,18 +93,18 @@ QString delayExcess(const DelayViolation& v, Unit u) {
   return v.time ? QString("%1 (%2)").arg(time, length) : QString("%1 (%2)").arg(length, time);
 }
 
+}  // namespace
+
 // The rule's name as TopoR names it: «Выравнивание_Группы_#N» for a group's, «Взаимное_Выравнивание_#N» for the
 // others, numbered from one in the order of their pages.
-QString delayRuleName(const Board& b, const DelayViolation& v) {
+QString delayRuleName(const Board& b, int rule) {
   const auto& rules = b.hispeed.delays;
-  if (v.rule < 0 || v.rule >= int(rules.size())) return {};
-  const bool group = rules[size_t(v.rule)].kind == DelayRule::Kind::Equal;
+  if (rule < 0 || rule >= int(rules.size())) return {};
+  const bool group = rules[size_t(rule)].kind == DelayRule::Kind::Equal;
   int number = 1;
-  for (int i = 0; i < v.rule; ++i) number += (rules[size_t(i)].kind == DelayRule::Kind::Equal) == group;
+  for (int i = 0; i < rule; ++i) number += (rules[size_t(i)].kind == DelayRule::Kind::Equal) == group;
   return (group ? QObject::tr("Выравнивание_Группы_#%1") : QObject::tr("Взаимное_Выравнивание_#%1")).arg(number);
 }
-
-}  // namespace
 
 // As TopoR's: «Предупреждение 2003: Правило 'Взаимное_Выравнивание_#1' не выполняется для сигналов 'A8' и
 // 'SDCLK_U2' на 0.08 пс (0.012 мм)».
@@ -113,11 +113,11 @@ QString describeDelayViolation(const Board& b, Unit u, const DelayViolation& v) 
   const QString by = delayExcess(v, u);
   switch (v.kind) {
     case DelayViolation::Kind::Equal:
-      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигналов '%2' и '%3' на %4").arg(delayRuleName(b, v), q(v.shorter), q(v.longer), by);
+      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигналов '%2' и '%3' на %4").arg(delayRuleName(b, v.rule), q(v.shorter), q(v.longer), by);
     case DelayViolation::Kind::Relation:
-      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигналов '%2' и '%3' на %4").arg(delayRuleName(b, v), q(v.left), q(v.right), by);
+      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигналов '%2' и '%3' на %4").arg(delayRuleName(b, v.rule), q(v.left), q(v.right), by);
     case DelayViolation::Kind::Constant:
-      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигнала '%2' на %3").arg(delayRuleName(b, v), q(v.shorter), by);
+      return QObject::tr("Предупреждение 2003: Правило '%1' не выполняется для сигнала '%2' на %3").arg(delayRuleName(b, v.rule), q(v.shorter), by);
     case DelayViolation::Kind::Mismatch:
       return QObject::tr("Предупреждение 2003: Допустимый разброс длин дифф. сигнала '%1' не выполняется для сигналов '%2' и '%3' на %4")
           .arg(v.rule >= 0 && v.rule < int(b.hispeed.diffSignals.size()) ? q(b.hispeed.diffSignals[size_t(v.rule)].name) : QString(), q(v.shorter), q(v.longer), by);

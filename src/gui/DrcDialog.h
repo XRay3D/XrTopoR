@@ -2,6 +2,7 @@
 // «Проверка соблюдения проектных норм» (DRC, F9), as in TopoR: tab «Объекты» with the matrix of object
 // pairs to check, the checks (net integrity, wire widths, clearances) and the tolerance; tab «Отчет»
 // with the message limit and a report file. Results go to the messages window.
+#include <optional>
 #include <QDialog>
 
 #include "gui/Document.h"
@@ -18,7 +19,8 @@ class DrcDialog : public QDialog {
  public:
   explicit DrcDialog(Document* doc, QWidget* parent = nullptr);
   // Runs the checks with the dialog's settings (also used for F9 without the dialog).
-  static int run(Document* doc, QWidget* parent = nullptr);
+  // `components`: the clearance between components checked or not, whatever the settings say (unset: as they say).
+  static int run(Document* doc, QWidget* parent = nullptr, std::optional<bool> components = {});
 
  private:
   void save() const;

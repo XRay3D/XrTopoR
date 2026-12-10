@@ -1,5 +1,7 @@
 #include "gui/mcp/McpTools.h"
 
+#include "gui/mcp/McpUtil.h"
+
 #include <QBuffer>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -20,6 +22,8 @@
 #include <set>
 
 #include "core/Swap.h"
+#include "core/ZoneFill.h"
+#include "core/Fanouts.h"
 #include "core/Edit.h"
 #include "drc/Drc.h"
 #include "gui/AutorouteWindow.h"
@@ -36,89 +40,6 @@ namespace xr::gui::mcp {
 
 namespace {
 
-// ---------------------------------------------------------------- units and names
-
-double mm(double nm) { return std::round(nm / 1e3) / 1e3; }  // to the micrometre
-QJsonArray xy(Vec2 p) { return {mm(p.x), mm(p.y)}; }
-Vec2 nmAt(double xMm, double yMm) { return {xMm * kNmPerMm, yMm * kNmPerMm}; }
-QString qs(const std::string& s) { return QString::fromStdString(s); }
-
-QString padRef(const Board& b, int i) {
-  const Pad& p = b.pads[size_t(i)];
-  if (p.component < 0) return QString("pad:%1").arg(i);
-  return qs(b.components[size_t(p.component)].ref) + "." + qs(p.number);
-}
-
-QString layerName(const Board& b, LayerId l) { return l >= 0 && l < LayerId(b.layers.size()) ? qs(b.layers[size_t(l)].name) : QString(); }
-
-QString netName(const Board& b, int net) { return net >= 0 && net < int(b.nets.size()) ? qs(b.nets[size_t(net)].name) : QString(); }
-
-QJsonArray layerNames(const Board& b, LayerMask m) {
-  QJsonArray out;
-  for (LayerId l : b.copperLayers())
-    if ((m >> l) & 1) out.append(layerName(b, l));
-  return out;
-}
-
-QString describe(const Board& b, ItemRef r) {
-  switch (r.type) {
-    case ItemType::Pad: return padRef(b, r.index);
-    case ItemType::Track: return QString("track:%1").arg(b.tracks[size_t(r.index)].id);
-    case ItemType::Via: return QString("via:%1").arg(b.vias[size_t(r.index)].id);
-    case ItemType::Zone: return QString("zone:%1").arg(r.index);
-    case ItemType::Keepout: return QString("keepout:%1").arg(r.index);
-    case ItemType::Text: return QString("text:%1").arg(r.index);
-    case ItemType::Detail: return QString("detail:%1").arg(r.index);
-  }
-  return {};
-}
-
-// A copper layer by its name (any case), or "top" / "bottom"; -1: none such.
-LayerId copperLayer(const Board& b, const QString& name) {
-  if (name.compare("top", Qt::CaseInsensitive) == 0) return b.topCopper();
-  if (name.compare("bottom", Qt::CaseInsensitive) == 0) return b.bottomCopper();
-  for (LayerId l : b.copperLayers())
-    if (layerName(b, l).compare(name, Qt::CaseInsensitive) == 0) return l;
-  return -1;
-}
-
-int findPad(const Board& b, const QString& ref) {
-  const qsizetype dot = ref.lastIndexOf('.');
-  if (dot <= 0) return -1;
-  const int c = b.findComponent(ref.left(dot).toStdString());
-  if (c < 0) return -1;
-  const std::string number = ref.mid(dot + 1).toStdString();
-  for (int p : b.components[size_t(c)].pads)
-    if (b.pads[size_t(p)].number == number) return p;
-  return -1;
-}
-
-int trackById(const Board& b, uint32_t id) {
-  auto it = r::find(b.tracks, id, &Track::id);
-  return it == b.tracks.end() ? -1 : int(it - b.tracks.begin());
-}
-int viaById(const Board& b, uint32_t id) {
-  auto it = r::find(b.vias, id, &Via::id);
-  return it == b.vias.end() ? -1 : int(it - b.vias.begin());
-}
-
-// A filter: a wildcard pattern when it has * or ?, else a part of the name; any case.
-std::function<bool(const QString&)> matcher(const QString& f) {
-  if (f.isEmpty()) return [](const QString&) { return true; };
-  if (f.contains('*') || f.contains('?')) {
-    QRegularExpression re(QRegularExpression::wildcardToRegularExpression(f), QRegularExpression::CaseInsensitiveOption);
-    return [re](const QString& s) { return re.match(s).hasMatch(); };
-  }
-  return [f](const QString& s) { return s.contains(f, Qt::CaseInsensitive); };
-}
-
-std::vector<int> unroutedByNet(const Board& b, const Connectivity& c) {
-  std::vector<int> n(b.nets.size(), 0);
-  for (const RatsLine& l : c.ratsnest)
-    if (l.net >= 0) ++n[size_t(l.net)];
-  return n;
-}
-
 QJsonObject violationJson(const Board& b, const DrcViolation& v) {
   QJsonObject o{{"type", drcTypeName(v.type)}, {"message", qs(v.message)}, {"at", xy(v.pos)}};
   if (v.layer >= 0) o["layer"] = layerName(b, v.layer);
@@ -133,15 +54,18 @@ QJsonObject violationJson(const Board& b, const DrcViolation& v) {
   return o;
 }
 
-// Modal dialogs and the cursor's tools: a call would wait for the user. The tools of this server do these.
+// Modal dialogs, the cursor's tools and the procedures' variants: a call would wait for the user, or run past
+// `job`. The tools of this server do these.
 const QStringList kBlocked{"Cmd_NewProject",   "Accel_FileOpen",  "Cmd_ImportDesign", "Cmd_OpenExamples", "Cmd_CloseProject",
                            "Accel_FileSave",   "Cmd_SaveAs",      "Cmd_ImportSes",    "Cmd_ExportDesign", "Cmd_ExportSvg",
                            "Cmd_ExportBom",    "Cmd_Gerber",      "Cmd_Drill",        "Cmd_Exit",         "Accel_ChangeNet",
                            "Accel_Width",      "Cmd_RotateAngle", "Accel_ShowDPE",    "Cmd_TextStyles",   "Accel_DRC",
                            "Cmd_HotkeysHelp",  "Cmd_Settings",    "Cmd_About",        "Accel_Layer",      "Accel_Paste",
-                           "Cmd_Summary",      "Cmd_CopperArea",  "Cmd_WiresToCopper", "Cmd_Eco"};
+                           "Cmd_Summary",      "Cmd_CopperArea",  "Cmd_WiresToCopper", "Cmd_Eco",
+                           "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter",
+                           // (procedures: started here they would run past `job` — refine and optimize start them)
+                           "Cmd_RefineLayers", "Cmd_RefineSame",  "Cmd_MoveVias",     "Cmd_MoveViasRefine", "Cmd_MoveCompsVias"};
 
-int intArg(const QJsonObject& a, const char* k, int def) { return a.contains(k) ? a.value(k).toInt(def) : def; }
 
 }  // namespace
 
@@ -243,18 +167,11 @@ Tools::Tools(MainWindow* w, Server* server) : QObject(server), w_(w), server_(se
   });
 }
 
-#define NEED_BOARD                                                            \
-  if (!w_->document()->hasBoard()) {                                          \
-    reply(Result::fail("No design is open: open(path) first"));             \
-    return;                                                                   \
-  }                                                                           \
-  Board& b = *w_->document()->board();                                       \
-  (void)b
-
 void Tools::addDocumentTools() {
   server_->add({"info",
-                "The open design: file, project, copper layers, counts, routed length, vias, unrouted connections, the "
-                "last DRC, the procedure running, the undo history.",
+                "The open design: file, project, copper layers (a plane layer with its net), counts, routed length, vias, "
+                "unrouted connections, the last DRC, the high-speed objects (signals, delay rules, zipped pairs, serpents), "
+                "the fanouts standing unused, teardrops, the procedure running, the undo history.",
                 schemaOf({}),
                 [this](const QJsonObject&, Reply reply) {
                   Document* doc = w_->document();
@@ -287,7 +204,21 @@ void Tools::addDocumentTools() {
                   o["length_mm"] = std::round(b.tracksLength() / 1e5) / 10.0;
                   o["unrouted_connections"] = int(c.ratsnest.size());
                   o["unrouted_nets"] = c.unroutedNets;
-                  o["drc"] = doc->drcRun() ? QJsonObject{{"violations", int(doc->drc().size())}} : QJsonObject{{"run", false}};
+                  o["drc"] = doc->drcRun() ? QJsonObject{{"violations", int(doc->drc().size() + doc->delayViolations().size() +
+                                                                                 doc->serpentConflicts().size())}}
+                                           : QJsonObject{{"run", false}};
+                  // What the board has beyond wires: the zipped pairs and serpents, the signals and their delay rules,
+                  // the fanouts that stand unused, whether the wires have teardrops.
+                  size_t signalCount = 0;
+                  for (const SignalCluster& cl : b.hispeed.clusters) signalCount += cl.signalList.size();
+                  o["high_speed"] = QJsonObject{{"signals", int(signalCount)},
+                                                {"diff_signals", int(b.hispeed.diffSignals.size())},
+                                                {"delay_rules", int(b.hispeed.delays.size())},
+                                                {"zipped_pairs", int(b.zips.size())},
+                                                {"serpents", int(b.serpents.size())}};
+                  o["unused_fanouts"] = int(findFanouts(b).size());
+                  o["teardrops"] = b.settings.route.teardrops;
+                  o["keepouts"] = int(b.keepouts.size());
                   QUndoStack* u = doc->undoStack();
                   o["undo"] = QJsonObject{{"index", u->index()}, {"count", u->count()}, {"next_undo", u->undoText()}};
                   reply(Result::json(o));
@@ -398,7 +329,7 @@ void Tools::addQueryTools() {
   server_->add({"net",
                 "One net in detail: its pads (with layers), vias, tracks by layer, unrouted connections, the width and "
                 "clearance its rules give on each copper layer. geometry=true adds every track (id, layer, ends, arc "
-                "middle, width).",
+                "middle, width; locked, the zipped section `zip` and the `serpent` it is a piece of).",
                 schemaOf({{"name", "string", "Net name", true}, {"geometry", "boolean", "List the tracks one by one"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
@@ -426,8 +357,7 @@ void Tools::addQueryTools() {
                     if (!a.value("geometry").toBool()) continue;
                     QJsonObject o{{"id", int(t.id)}, {"layer", layerName(b, t.layer)}, {"a", xy(t.a.v())}, {"b", xy(t.b.v())},
                                   {"width_mm", mm(t.width)}};
-                    if (t.mid) o["mid"] = xy(t.mid->v());
-                    if (t.locked) o["locked"] = true;
+                    trackExtras(o, t);
                     tracks.append(o);
                   }
                   QJsonObject lengths;
@@ -449,7 +379,8 @@ void Tools::addQueryTools() {
                 true});
 
   server_->add({"components",
-                "The components: designator, value, footprint, position, angle, side, fixation, pad count.",
+                "The components: designator, value, footprint, position, angle, side, fixation, pad count; `bga` marks a "
+                "lattice of planar pads (see fanouts).",
                 schemaOf({{"filter", "string", "Part of the designator, value or footprint, or a wildcard pattern"},
                           {"limit", "integer", "At most this many (default 300)"}}),
                 [this](const QJsonObject& a, Reply reply) {
@@ -458,12 +389,14 @@ void Tools::addQueryTools() {
                   const int limit = intArg(a, "limit", 300);
                   QJsonArray list;
                   int total = 0;
-                  for (const Component& c : b.components) {
+                  for (int ci = 0; ci < int(b.components.size()); ++ci) {
+                    const Component& c = b.components[size_t(ci)];
                     if (!match(qs(c.ref)) && !match(qs(c.value)) && !match(qs(c.footprint))) continue;
                     if (++total > limit) continue;
                     QJsonObject o{{"ref", qs(c.ref)}, {"value", qs(c.value)}, {"footprint", qs(c.footprint)}, {"at", xy(c.pos.v())},
                                   {"angle", c.angle}, {"side", c.side == Side::Bottom ? "bottom" : "top"}, {"pads", int(c.pads.size())}};
                     if (c.locked) o["locked"] = true;
+                    if (isBga(b, ci)) o["bga"] = true;  // (a lattice of planar pads with inner ones: `fanouts` serves it)
                     list.append(o);
                   }
                   reply(Result::json(QJsonObject{{"components", list}, {"matched", total}}));
@@ -471,7 +404,8 @@ void Tools::addQueryTools() {
                 true});
 
   server_->add({"component",
-                "One component with its pads: number, net, position, size, drill, copper layers.",
+                "One component with its pads: number, net, position, size, drill, copper layers, and what `swap` goes by: "
+                "pin_equal (equivalent pins of a gate), gate and gate_equal (equivalent gates).",
                 schemaOf({{"ref", "string", "Designator", true}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
@@ -557,6 +491,7 @@ void Tools::addQueryTools() {
                       o["a"] = xy(t.a.v());
                       o["b"] = xy(t.b.v());
                       o["width_mm"] = mm(t.width);
+                      trackExtras(o, t);
                     } else if (r.type == ItemType::Via) {
                       o["at"] = xy(b.vias[size_t(r.index)].pos.v());
                     } else if (r.type == ItemType::Pad) {
@@ -573,7 +508,9 @@ void Tools::addQueryTools() {
 
   server_->add({"rules",
                 "The design rules: net classes (width, clearance, via), the board edge clearance, and for a net its width "
-                "and clearance on every copper layer.",
+                "and clearance on every copper layer. A design with TopoR's rules has them listed as they are applied — "
+                "via types, width, clearance and via rules (for all nets, a net, a group of nets, a signal ...), the groups "
+                "of nets — and the impedances of the high-speed rules; set_rule changes the width, clearance and via.",
                 schemaOf({{"net", "string", "A net to resolve the rules for"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
@@ -582,6 +519,57 @@ void Tools::addQueryTools() {
                     classes.append(QJsonObject{{"name", qs(c.name)}, {"width_mm", mm(c.trackWidth)}, {"clearance_mm", mm(c.clearance)},
                                                {"via_mm", QJsonArray{mm(c.viaDiameter), mm(c.viaDrill)}}});
                   QJsonObject o{{"classes", classes}, {"edge_clearance_mm", mm(b.edgeClearance)}};
+                  // The rules the classes are compiled from (a TopoR design's; set_rule edits them): in order, a later
+                  // rule overriding an earlier one.
+                  auto who = [](const RuleNets& n) {
+                    static const char* kinds[] = {"all", "net", "group", "signal", "diff_signal", "signal_group"};
+                    QJsonObject w{{"kind", kinds[int(n.kind)]}};
+                    if (n.kind != RuleNets::Kind::All) w["name"] = qs(n.name);
+                    return w;
+                  };
+                  auto names = [](const std::vector<std::string>& v) {
+                    QJsonArray out;
+                    for (const std::string& x : v) out.append(qs(x));
+                    return out;
+                  };
+                  if (b.rules) {
+                    const DesignRules& d = *b.rules;
+                    QJsonArray types, widths, clearances, vias, groups;
+                    for (const ViaType& t : d.viaTypes)
+                      types.append(QJsonObject{{"name", qs(t.name)}, {"diameter_mm", mm(t.diameter)}, {"drill_mm", mm(t.drill)},
+                                               {"via_on_pin", t.viaOnPin}});
+                    for (const WidthRule& r : d.widths) {
+                      QJsonObject x{{"nets", who(r.nets)}, {"min_mm", mm(r.min)}, {"nominal_mm", mm(r.nom)}, {"enabled", r.enabled}};
+                      if (!r.layers.empty()) x["layers"] = names(r.layers);
+                      widths.append(x);
+                    }
+                    for (const ClearanceRule& r : d.clearances) {
+                      QJsonObject x{{"a", who(r.a)}, {"b", who(r.b)}, {"min_mm", mm(r.min)}, {"nominal_mm", mm(r.nom)}, {"enabled", r.enabled}};
+                      if (!r.layers.empty()) x["layers"] = names(r.layers);
+                      clearances.append(x);
+                    }
+                    for (const ViaRule& r : d.vias) vias.append(QJsonObject{{"nets", who(r.nets)}, {"via_type", qs(r.viaType)}, {"enabled", r.enabled}});
+                    for (const NetGroup& g : d.netGroups) groups.append(QJsonObject{{"name", qs(g.name)}, {"nets", int(d.netsOf(g.name).size())}});
+                    o["via_types"] = types;
+                    o["width_rules"] = widths;
+                    o["clearance_rules"] = clearances;
+                    o["via_rules"] = vias;
+                    o["net_groups"] = groups;
+                  }
+                  if (!b.hispeed.impedances.empty()) {
+                    QJsonArray list;
+                    for (const Impedance& z : b.hispeed.impedances) {
+                      QJsonArray layers;
+                      for (const ImpedanceLayerRule& r : z.rules) {
+                        QJsonObject x{{"layer", qs(r.layer)}, {"width_mm", mm(r.width)}};
+                        if (z.diff) x["gap_mm"] = mm(r.gap);
+                        layers.append(x);
+                      }
+                      list.append(QJsonObject{{"name", qs(z.name)}, {"z0_ohm", z.z0}, {"differential", z.diff}, {"layers", layers}});
+                    }
+                    o["impedances"] = list;
+                  }
+                  if (!b.hispeed.delays.empty()) o["delay_rules"] = int(b.hispeed.delays.size());  // (the `delays` tool lists them)
                   if (a.contains("net")) {
                     const int n = b.findNet(a.value("net").toString().toStdString());
                     if (n < 0) {
@@ -886,9 +874,11 @@ void Tools::addEditTools() {
                 }});
 
   server_->add({"delete",
-                "Deletes tracks and vias by id, or all the routing of nets (their unlocked tracks and vias). One undo step.",
+                "Deletes tracks and vias by id, all the routing of nets (their unlocked tracks and vias), copper areas and "
+                "keepouts by their numbers (the numbers of those after a deleted one move down). One undo step.",
                 schemaOf({{"tracks", "array<integer>", "Track ids"}, {"vias", "array<integer>", "Via ids"},
-                          {"nets", "array<string>", "Nets whose routing goes"}}),
+                          {"nets", "array<string>", "Nets whose routing goes"},
+                          {"zones", "array<integer>", "Copper areas (zones)"}, {"keepouts", "array<integer>", "Keepouts (keepouts)"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   topo::Topology::assignIds(b);
@@ -900,6 +890,16 @@ void Tools::addEditTools() {
                   for (auto v : a.value("vias").toArray())
                     if (int i = viaById(b, uint32_t(v.toInt())); i >= 0) f.vias.push_back(i);
                     else missing << QString("via:%1").arg(v.toInt());
+                  for (int z : intsArg(a, "zones"))
+                    if (z >= 0 && z < int(b.zones.size())) f.zones.push_back(z);
+                    else missing << QString("zone:%1").arg(z);
+                  for (int k : intsArg(a, "keepouts"))
+                    if (k >= 0 && k < int(b.keepouts.size())) f.keepouts.push_back(k);
+                    else missing << QString("keepout:%1").arg(k);
+                  for (auto* list : {&f.zones, &f.keepouts}) {
+                    r::sort(*list);
+                    list->erase(r::unique(*list).begin(), list->end());
+                  }
                   std::set<int> nets;
                   for (auto v : a.value("nets").toArray())
                     if (int n = b.findNet(v.toString().toStdString()); n >= 0) nets.insert(n);
@@ -922,6 +922,8 @@ void Tools::addEditTools() {
                   edit::erase(b, f);
                   doc->commitEdit(before, tr("Удалить"));
                   QJsonObject o{{"tracks_deleted", int(f.tracks.size())}, {"vias_deleted", int(f.vias.size())}};
+                  if (!f.zones.empty()) o["zones_deleted"] = int(f.zones.size());
+                  if (!f.keepouts.empty()) o["keepouts_deleted"] = int(f.keepouts.size());
                   if (!missing.isEmpty()) o["not_found"] = QJsonArray::fromStringList(missing);
                   reply(Result::json(o));
                 }});
@@ -1073,6 +1075,8 @@ void Tools::addProcedureTools() {
                           {"passes", "integer", "Rip-up and re-route passes"},
                           {"optimize", "integer", "F7 iterations after each variant"},
                           {"keep_routing", "boolean", "Keep the existing routing (default false: it is ripped up)"},
+                          {"use_fanouts", "boolean",
+                           "Keep the unused fanouts through the rip-up and begin wires on their vias (default true)"},
                           {"single_layer", "string", "Route on one layer only, no vias: top or bottom"},
                           {"fill", "boolean", "Pour the copper areas after each variant"},
                           {"open_best", "boolean", "Open the best variant in the editor when done (default true)"},
@@ -1089,6 +1093,7 @@ void Tools::addProcedureTools() {
                   if (a.contains("optimize")) ar->optimize_->setValue(a.value("optimize").toInt());
                   if (a.contains("fill")) ar->pour_->setChecked(a.value("fill").toBool());
                   ar->keepRouting_->setChecked(a.value("keep_routing").toBool());
+                  ar->useFanouts_ = !a.contains("use_fanouts") || a.value("use_fanouts").toBool();
                   const QString single = a.value("single_layer").toString();
                   ar->singleLayer_->setChecked(!single.isEmpty());
                   if (!single.isEmpty()) ar->singleTop_->setChecked(single.compare("bottom", Qt::CaseInsensitive) != 0);
@@ -1227,37 +1232,84 @@ void Tools::addProcedureTools() {
 
   server_->add({"drc",
                 "Design rule check with the user's DRC settings; the violations also go to the editor's message window. "
-                "Answers counts by type and the first `limit` violations.",
+                "Answers counts by type and the first `limit` violations, and with them what is checked beside the "
+                "clearances: `delays` — the delay rules not kept (TopoR's message and its advice which signal to make "
+                "longer or shorter) — and `serpents` — what the bends of a serpent meet (TopoR's errors 5042-5053).",
                 schemaOf({{"limit", "integer", "At most this many listed (default 50)"},
-                          {"types", "array<string>", "Only these: Clearance, Short, Edge, Unconnected, Width, Keepout, Topology"}}),
+                          {"types", "array<string>",
+                           "Only these: clearance, short, edge, unconnected, width, keepout, component, topology, delay, serpent"},
+                          {"components", "boolean", "Check the clearance between components (default: as the user's settings say)"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   topo::Topology::assignIds(b);
-                  DrcDialog::run(w_->document(), w_);
+                  Document* doc = w_->document();
+                  DrcDialog::run(doc, w_, a.contains("components") ? std::optional<bool>(a.value("components").toBool()) : std::nullopt);
                   QSet<QString> only;
                   for (auto v : a.value("types").toArray()) only.insert(v.toString().toLower());
+                  auto wanted = [&](const QString& type) { return only.isEmpty() || only.contains(type); };
                   QJsonObject byType;
-                  QJsonArray list;
+                  QJsonArray list, delays, serpents;
                   const int limit = intArg(a, "limit", 50);
-                  for (const DrcViolation& v : w_->document()->drc()) {
+                  for (const DrcViolation& v : doc->drc()) {
                     const QString type = drcTypeName(v.type);
                     byType[type] = byType.value(type).toInt() + 1;
-                    if ((only.isEmpty() || only.contains(type.toLower())) && list.size() < limit) list.append(violationJson(b, v));
+                    if (wanted(type) && list.size() < limit) list.append(violationJson(b, v));
                   }
-                  reply(Result::json(QJsonObject{{"total", int(w_->document()->drc().size())}, {"by_type", byType}, {"violations", list}}));
+                  for (const DelayViolation& v : doc->delayViolations()) {
+                    if (!wanted("delay") || delays.size() >= limit) continue;
+                    QJsonObject o{{"message", describeDelayViolation(b, doc->unit(), v)}, {"at", xy(v.at)},
+                                  {"advice", QJsonArray::fromStringList(delayAdvice(b, doc->unit(), v))}};
+                    QJsonArray signalNames{qs(v.shorter)};
+                    if (!v.longer.empty()) signalNames.append(qs(v.longer));
+                    o["signals"] = signalNames;
+                    delays.append(o);
+                  }
+                  for (const SerpentConflict& c : doc->serpentConflicts()) {
+                    if (!wanted("serpent") || serpents.size() >= limit) continue;
+                    QJsonObject o{{"message", describeSerpentConflict(b, c)}, {"code", c.code}, {"serpent", c.serp},
+                                  {"net", netName(b, c.net)}, {"at", xy(c.at)}};
+                    if (c.other.index >= 0) o["item"] = describe(b, c.other);
+                    serpents.append(o);
+                  }
+                  if (!doc->delayViolations().empty()) byType["delay"] = int(doc->delayViolations().size());
+                  if (!doc->serpentConflicts().empty()) byType["serpent"] = int(doc->serpentConflicts().size());
+                  QJsonObject o{{"total", int(doc->drc().size() + doc->delayViolations().size() + doc->serpentConflicts().size())},
+                                {"by_type", byType}, {"violations", list}};
+                  if (!delays.isEmpty()) o["delays"] = delays;
+                  if (!serpents.isEmpty()) o["serpents"] = serpents;
+                  reply(Result::json(o));
                 }});
 
-  server_->add({"fill", "The copper areas (pours): pour, clear or re-pour all of them. One undo step.",
-                schemaOf({{"action", "string", "", true, {{"enum", QJsonArray{"pour", "clear", "repour"}}}}}),
+  server_->add({"fill",
+                "The copper areas (pours): pour, clear or re-pour all of them, or the areas named (their numbers as `zones` "
+                "lists them). One undo step.",
+                schemaOf({{"action", "string", "", true, {{"enum", QJsonArray{"pour", "clear", "repour"}}}},
+                          {"zones", "array<integer>", "Only these areas (default: all)"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   const QString act = a.value("action").toString();
-                  if (act == "pour") w_->pour(true, false, tr("Залить"));
-                  else if (act == "clear") w_->pour(false, true, tr("Удалить заливку"));
-                  else if (act == "repour") w_->pour(true, true, tr("Перезалить"));
-                  else {
+                  if (act != "pour" && act != "clear" && act != "repour") {
                     reply(Result::fail("action: pour, clear or repour"));
                     return;
+                  }
+                  const QString title = act == "pour" ? tr("Залить") : act == "clear" ? tr("Удалить заливку") : tr("Перезалить");
+                  if (!a.contains("zones")) {
+                    w_->pour(act != "clear", act != "pour", title);
+                  } else {
+                    ZoneFillOptions only;
+                    for (int z : intsArg(a, "zones")) {
+                      if (z < 0 || z >= int(b.zones.size())) {
+                        reply(Result::fail(QString("No zone:%1").arg(z)));
+                        return;
+                      }
+                      if (!b.zones[size_t(z)].alwaysCopper()) only.only.push_back(z);
+                    }
+                    Document* doc = w_->document();
+                    auto before = doc->beginEdit();
+                    if (act != "pour")
+                      for (int z : only.only) b.zones[size_t(z)].filled.clear();
+                    if (act != "clear" && !only.only.empty()) fillZones(b, only);
+                    doc->commitEdit(before, title);
                   }
                   size_t polys = 0;
                   for (const Zone& z : b.zones) polys += z.filled.size();
@@ -1321,12 +1373,22 @@ void Tools::addViewTools() {
   server_->add({"select",
                 "Selects objects in the editor (what the user's next command acts on) and highlights a net. Empty: clears.",
                 schemaOf({{"tracks", "array<integer>", "Track ids"}, {"vias", "array<integer>", "Via ids"},
-                          {"components", "array<string>", "Designators"}, {"net", "string", "Select its tracks and vias, and highlight it"}}),
+                          {"components", "array<string>", "Designators"}, {"net", "string", "Select its tracks and vias, and highlight it"},
+                          {"zones", "array<integer>", "Copper areas by their numbers (zones)"},
+                          {"keepouts", "array<integer>", "Keepouts by their numbers (keepouts)"},
+                          {"serpent", "integer", "All the pieces of this serpent (serpents)"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   topo::Topology::assignIds(b);
                   std::vector<ItemRef> items;
                   std::vector<int> comps;
+                  for (int z : intsArg(a, "zones"))
+                    if (z >= 0 && z < int(b.zones.size())) items.push_back({ItemType::Zone, z});
+                  for (int k : intsArg(a, "keepouts"))
+                    if (k >= 0 && k < int(b.keepouts.size())) items.push_back({ItemType::Keepout, k});
+                  if (a.contains("serpent"))
+                    for (int i = 0; i < int(b.tracks.size()); ++i)
+                      if (b.tracks[size_t(i)].serp == a.value("serpent").toInt(-1) && b.tracks[size_t(i)].zip < 0) items.push_back({ItemType::Track, i});
                   for (auto v : a.value("tracks").toArray())
                     if (int i = trackById(b, uint32_t(v.toInt())); i >= 0) items.push_back({ItemType::Track, i});
                   for (auto v : a.value("vias").toArray())
@@ -1382,7 +1444,9 @@ void Tools::addViewTools() {
 
   server_->add({"command",
                 "Runs an editor command by its id (see commands), as its menu item or hotkey would: toggles of the view, "
-                "edits of the selection (Accel_Delete, Accel_Fix, Accel_Reduce ...), modes.",
+                "edits of the selection (Accel_Delete, Accel_Fix, Accel_Reduce, Accel_Rotate*, Accel_Flip* ...), modes. "
+                "Answers what the command said: `status` (the hint of the status line) and `messages` (the lines it added "
+                "to the message window).",
                 schemaOf({{"id", "string", "Command id", true}}),
                 [this](const QJsonObject& a, Reply reply) {
                   const QString id = a.value("id").toString();
@@ -1392,7 +1456,8 @@ void Tools::addViewTools() {
                     return;
                   }
                   if (kBlocked.contains(id)) {
-                    reply(Result::fail(QString("%1 opens a dialog; use this server's tools (open, save, drc ...)").arg(id)));
+                    reply(Result::fail(QString("%1 opens a dialog or starts a procedure; use this server's tools (open, save, drc, "
+                                               "refine, optimize, eco, wires_to_copper, set_rule ...)").arg(id)));
                     return;
                   }
                   QAction* act = (*c)[id];
@@ -1400,9 +1465,25 @@ void Tools::addViewTools() {
                     reply(Result::fail(QString("%1 is disabled now").arg(id)));
                     return;
                   }
+                  // What the command says of its outcome: the hint of the status line, the lines it adds to the window
+                  // of messages.
+                  Document* doc = w_->document();
+                  std::multiset<std::pair<QString, QString>> had;
+                  for (const LogMessage& m : doc->log()) had.insert({m.group, m.text});
+                  w_->lastHint_.clear();
                   act->trigger();
                   QJsonObject o{{"done", id}};
                   if (act->isCheckable()) o["checked"] = act->isChecked();
+                  if (!w_->lastHint_.isEmpty()) o["status"] = w_->lastHint_;
+                  QJsonArray said;
+                  for (const LogMessage& m : doc->log()) {
+                    if (auto it = had.find({m.group, m.text}); it != had.end()) {
+                      had.erase(it);
+                      continue;
+                    }
+                    said.append(QJsonObject{{"group", m.group}, {"text", m.text}});
+                  }
+                  if (!said.isEmpty()) o["messages"] = said;
                   reply(Result::json(o));
                 }});
 }
