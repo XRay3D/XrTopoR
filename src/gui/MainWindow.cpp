@@ -1188,7 +1188,7 @@ bool MainWindow::saveAs(const QString& f) {
 
 void MainWindow::exportDesign() {
   if (!doc_->hasBoard()) return;
-  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт дизайна"), QFileInfo(doc_->path()).absolutePath(), kSaveFilter);
+  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт дизайна"), exportFolder(), kSaveFilter);
   if (f.isEmpty()) return;
   auto r = io::saveBoard(*doc_->board(), f.toStdString());
   if (!r) QMessageBox::warning(this, tr("Экспорт"), QString::fromStdString(r.error()));
