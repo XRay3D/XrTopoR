@@ -30,6 +30,10 @@ class Tools : public QObject {
   void addEditTools();
   void addProcedureTools();
   void addViewTools();
+  void addCleanupTools();  // McpSignalTools.cpp: fanouts, clean-ups, teardrops
+  void addHiSpeedTools();  // delays, serpents, differential pairs
+  void addAreaTools();     // McpAreaTools.cpp: copper areas, keepouts, wires to copper
+  void addRuleTools();     // rules, ECO
 
   // The procedure running (one at a time): the autorouter, F6, F7. A call waits for it up to wait_s seconds; it
   // answers with the result, or with the state when it still runs.

@@ -123,11 +123,20 @@ xrtopor --mcp-stdio board.fst    # JSON-RPC построчно на stdin/stdout
 сайтов (заголовок `Origin`) отклоняются. Claude Code подключается через `.mcp.json` в корне репозитория, описание
 работы для агента — `.claude/skills/xrtopor/SKILL.md`.
 
-Инструменты: `info`, `open`, `save`; `nets`, `net`, `components`, `component`, `ratsnest`, `region`, `rules`, `log`;
-`route` (связь по топологической модели, как инструмент «Прокладка»), `add_track`, `add_via`, `delete`, `unroute`,
-`move_component`, `fix`, `flex_fix`, `undo`, `redo`; `autoroute` (F11), `autoroute_variants`, `autoroute_open`,
-`reshape` (F5), `refine` (F6), `optimize` (F7), `drc`, `fill`, `job`; `screenshot`, `view`, `select`, `set_layer`,
-`commands`, `command`. Координаты в мм.
+Инструменты (координаты в мм):
+
+- дизайн: `info`, `open`, `save`, `undo`, `redo`;
+- чтение: `nets`, `net`, `components`, `component`, `ratsnest`, `region`, `rules`, `log`;
+- разводка: `route` (связь по топологической модели, как инструмент «Прокладка»), `add_track`, `add_via`, `delete`,
+  `unroute`, `move_component`, `fix`, `flex_fix`, `swap` (переназначение контактов и вентилей);
+- процедуры: `fanouts` («Расставить фанауты»), `autoroute` (F11), `autoroute_variants`, `autoroute_open`, `reshape`
+  (F5), `refine` (F6), `optimize` (F7), `drc`, `job`, `remove_excess_vias`, `remove_single_pin_nets`, `teardrops`;
+- скоростные сигналы: `delays` (сигналы, правила выравнивания, нарушения с советами), `serpents`, `serpent`,
+  `serpents_auto` («Создать змейки»), `diff_pairs` (застёгнутые пары: список, восстановить, застегнуть, расстегнуть);
+- медь и запреты: `zones`, `add_zone`, `edit_zone`, `fill`, `keepouts`, `add_keepout`, `wires_to_copper`;
+- правила и схема: `set_rule` (ширина, зазор, тип перехода для цепи, группы или всех цепей), `eco` (изменения списка
+  цепей и ECO-файл P-CAD);
+- окно: `screenshot`, `view`, `select`, `set_layer`, `commands`, `command`.
 
 ## Сборки и выпуски
 

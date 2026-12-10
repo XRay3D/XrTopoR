@@ -75,6 +75,7 @@
 #include "gui/MainWindow.h"
 #include "xr/Version.h"
 #include "gui/mcp/McpServer.h"
+#include "gui/mcp/McpTools.h"
 #include "gui/mcp/McpTransports.h"
 #include "gui/MessagesPanel.h"
 #include "gui/SignalDialogs.h"
@@ -89,6 +90,7 @@
 #include "io/BoardIO.h"
 #include "topo/Chains.h"
 #include "topo/Sidecar.h"
+#include "topo/Topology.h"
 
 using namespace xr;
 using namespace xr::gui;
@@ -5234,6 +5236,543 @@ TEST(Mcp, DrcTellsDelaysAndSerpents) {
   for (const QJsonValue& tr : mcpCall(s, "net", {{"name", QString::fromStdString(b.nets[size_t(b.zips[0].netP)].name)}, {"geometry", true}})["tracks"].toArray())
     zipped |= tr.toObject().contains("zip") && tr["zip"].toInt() == 0;
   EXPECT_TRUE(zipped);
+}
+
+// The tools of what is done between the placement and the routing: fanouts (their outcome with the pads left
+// without one, one step of undo), the autorouter told to leave them alone, the clean-ups.
+TEST(Mcp, FanoutAndCleanupTools) {
+  app();
+  QTemporaryDir dir;
+  const QString small = dir.filePath("astable.kicad_pcb"), file = dir.filePath("Signals.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("astable.kicad_pcb")), small));
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_06/Signals.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "fanouts", {}, &error);
+  EXPECT_TRUE(error) << "no design";
+  mcpCall(s, "open", {{"path", small}}, &error);
+  ASSERT_FALSE(error);
+  QJsonObject r = mcpCall(s, "fanouts", {}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(r["vias"].toInt(-1), 0);
+  EXPECT_EQ(r["status"].toString(), QString("Контактов, которым нужны фанауты, не обнаружено"));
+  mcpCall(s, "unroute");
+  r = mcpCall(s, "autoroute", {{"use_fanouts", false}, {"wait_s", 300}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(mcpCall(s, "info")["unrouted_connections"].toInt(), 0);
+  {
+    // A via that joins nothing.
+    Board& b = *w.document()->board();
+    Via v;
+    v.pos = Point(b.pads[0].pos.v() + Vec2{double(mmToNm(40)), double(mmToNm(40))});
+    v.net = b.pads[0].net;
+    v.diameter = mmToNm(1);
+    v.drill = mmToNm(0.5);
+    v.layers = (LayerMask(1) << b.topCopper()) | (LayerMask(1) << b.bottomCopper());
+    b.vias.push_back(v);
+    w.document()->invalidate();
+  }
+  const int vias = int(w.document()->board()->vias.size());
+  r = mcpCall(s, "remove_excess_vias", {}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_GE(r["removed"].toInt(), 1);
+  EXPECT_EQ(r["vias"].toInt(), vias - r["removed"].toInt());
+  EXPECT_EQ(w.document()->undoStack()->undoText(), QObject::tr("Удалить избыточные переходы"));
+
+  mcpCall(s, "open", {{"path", file}, {"discard", true}}, &error);
+  ASSERT_FALSE(error);
+  Document& doc = *w.document();
+  Board& b = *doc.board();
+  const int nets = int(b.nets.size());
+  r = mcpCall(s, "remove_single_pin_nets", {}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(r["removed"].toInt(), 39);
+  EXPECT_EQ(r["nets"].toInt(), nets - 39);
+  EXPECT_EQ(mcpCall(s, "remove_single_pin_nets")["removed"].toInt(-1), 0);
+  mcpCall(s, "undo");
+  EXPECT_EQ(int(b.nets.size()), nets);
+  {
+    auto before = doc.beginEdit();
+    b.tracks.clear();
+    b.vias.clear();
+    b.zips.clear();
+    b.serpents.clear();
+    doc.commitEdit(before, "strip", false);
+    doc.invalidateModel();
+  }
+  EXPECT_EQ(mcpCall(s, "info")["unused_fanouts"].toInt(-1), 0);
+  r = mcpCall(s, "fanouts", {}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_GT(r["vias"].toInt(), 150);
+  EXPECT_EQ(r["vias"].toInt(), int(b.vias.size()));
+  EXPECT_GE(r["pads"].toInt(), r["vias"].toInt());
+  EXPECT_EQ(r["bga_components"].toInt(), 2);
+  EXPECT_TRUE(r["blocked"].isArray());
+  EXPECT_TRUE(r["status"].toString().startsWith("Расставлено фанаутов: "));
+  EXPECT_EQ(r["unused_fanouts"].toInt(), int(findFanouts(b).size())) << "they stand unused yet";
+  EXPECT_GT(r["unused_fanouts"].toInt(), 100);
+  EXPECT_LE(r["unused_fanouts"].toInt(), r["pads"].toInt()) << "(pads that share a via are joined to a neighbour, not to it)";
+  EXPECT_EQ(mcpCall(s, "info")["unused_fanouts"].toInt(), r["unused_fanouts"].toInt());
+  bool bga = false;
+  for (const QJsonValue& c : mcpCall(s, "components")["components"].toArray()) bga |= c["bga"].toBool();
+  EXPECT_TRUE(bga);
+  mcpCall(s, "undo");
+  EXPECT_TRUE(b.vias.empty());
+}
+
+// The delays of the signals and their rules, and the serpents: listed, laid with another length, taken away, made
+// of a straight piece, and made by «Создать змейки» for the rules that are not kept.
+TEST(Mcp, DelayAndSerpentTools) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Signals.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_06/Signals.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  Document& doc = *w.document();
+  Board& b = *doc.board();
+  QJsonObject d = mcpCall(s, "delays", {}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(d["signals"].toArray().size(), qsizetype(signalDelays(b).size()));
+  ASSERT_EQ(d["rules"].toArray().size(), qsizetype(b.hispeed.delays.size()));
+  EXPECT_EQ(d["rules"].toArray()[3].toObject()["name"].toString(), QString("Взаимное_Выравнивание_#1"));
+  EXPECT_EQ(d["rules"].toArray()[3].toObject()["kind"].toString(), QString("difference"));
+  EXPECT_EQ(d["rules"].toArray()[1].toObject()["kind"].toString(), QString("equal"));
+  EXPECT_TRUE(d["violations"].toArray().isEmpty()) << "as TopoR matched it";
+  EXPECT_FALSE(d["diff_signals"].toArray().isEmpty());
+  EXPECT_GT(d["signals"].toArray()[0].toObject()["delay_ps"].toDouble(), 0);
+  const QJsonArray clock = mcpCall(s, "delays", {{"filter", "SDCLK*"}})["signals"].toArray();
+  EXPECT_FALSE(clock.isEmpty());
+  EXPECT_LT(clock.size(), d["signals"].toArray().size());
+
+  QJsonObject list = mcpCall(s, "serpents");
+  ASSERT_EQ(list["serpents"].toArray().size(), 61);
+  int onPair = 0;
+  for (const QJsonValue& x : list["serpents"].toArray()) onPair += x["on_zipped_pair"].toBool();
+  EXPECT_EQ(onPair, 1);
+  const QJsonObject five = list["serpents"].toArray()[5].toObject();
+  const auto run = serpentRun(b, 5);
+  ASSERT_TRUE(run);
+  const QString net = QString::fromStdString(b.nets[size_t(run->net)].name);
+  EXPECT_EQ(five["net"].toString(), net);
+  EXPECT_EQ(five["pieces"].toInt(), int(run->tracks.size()));
+  EXPECT_GT(five["drawn_mm"].toDouble(), five["min_mm"].toDouble());
+  EXPECT_LE(five["drawn_mm"].toDouble(), five["max_mm"].toDouble() + 0.001);
+  const QJsonArray ofNet = mcpCall(s, "serpents", {{"net", net}})["serpents"].toArray();
+  EXPECT_FALSE(ofNet.isEmpty());
+  EXPECT_LT(ofNet.size(), 61);
+  for (const QJsonValue& x : ofNet) EXPECT_EQ(x["net"].toString(), net);
+
+  // Straight: the rules it served are not kept; «Создать змейки» makes it longer again.
+  QJsonObject flat = mcpCall(s, "serpent", {{"action", "set"}, {"serpent", 5}, {"length_mm", 0}}, &error);
+  ASSERT_FALSE(error) << flat["text"].toString().toStdString();
+  EXPECT_NEAR(flat["drawn_mm"].toDouble(), flat["min_mm"].toDouble(), 0.001);
+  EXPECT_FALSE(mcpCall(s, "delays")["violations"].toArray().isEmpty());
+  QJsonObject made = mcpCall(s, "serpents_auto", {}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_GE(made["made"].toInt() + made["raised"].toInt(), 1);
+  EXPECT_EQ(made["rules_left"].toInt(-1), 0);
+  EXPECT_TRUE(mcpCall(s, "delays")["violations"].toArray().isEmpty());
+  mcpCall(s, "undo");  // (straight again)
+
+  // Taken away, the straight piece is a plain wire; made into a serpent anew with a length asked for.
+  std::vector<int> ids;
+  topo::Topology::assignIds(b);
+  ASSERT_TRUE(serpentRun(b, 5));
+  for (int t : serpentRun(b, 5)->tracks) ids.push_back(int(b.tracks[size_t(t)].id));
+  QJsonObject gone = mcpCall(s, "serpent", {{"action", "unmake"}, {"serpent", 5}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(gone["serpents"].toInt(), 60);
+  QJsonArray tracks;
+  for (int id : ids) tracks.append(id);
+  const double chord = flat["min_mm"].toDouble();
+  QJsonObject anew = mcpCall(s, "serpent", {{"action", "make"}, {"tracks", tracks}, {"length_mm", chord + 1.5}, {"height_mm", 1.5}}, &error);
+  ASSERT_FALSE(error) << anew["text"].toString().toStdString();
+  EXPECT_EQ(anew["serpent"].toInt(), 60);
+  EXPECT_EQ(anew["net"].toString(), net);
+  EXPECT_NEAR(anew["drawn_mm"].toDouble(), std::min(chord + 1.5, anew["max_mm"].toDouble()), 0.02);
+  EXPECT_GT(anew["drawn_mm"].toDouble(), chord + 0.5);
+  EXPECT_EQ(doc.undoStack()->undoText(), QObject::tr("Преобразовать в змейку"));
+  EXPECT_EQ(int(b.serpents.size()), 61);
+  // Refusals: a piece of a serpent already, a serpent that is not there.
+  int another = 0;
+  while (another < 60 && !serpentRun(b, another)) ++another;
+  ASSERT_TRUE(serpentRun(b, another));
+  mcpCall(s, "serpent", {{"action", "make"}, {"tracks", QJsonArray{int(b.tracks[size_t(serpentRun(b, another)->tracks[0])].id)}}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "serpent", {{"action", "unmake"}, {"serpent", 99}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "undo");
+  EXPECT_EQ(int(b.serpents.size()), 60);
+}
+
+// The differential pairs: the signals and the zipped sections listed; a section unzipped, zipped again by its
+// tracks and by «Восстановить дифф. пары проводников», its nets changed over.
+TEST(Mcp, DiffPairTool) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Signals.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_06/Signals.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  const Board& b = *w.document()->board();
+  QJsonObject list = mcpCall(s, "diff_pairs");
+  ASSERT_EQ(list["zipped"].toArray().size(), 1);
+  ASSERT_FALSE(list["diff_signals"].toArray().isEmpty());
+  const QJsonObject zip = list["zipped"].toArray()[0].toObject();
+  EXPECT_EQ(zip["pair"].toString(), QString::fromStdString(b.hispeed.diffSignals[size_t(b.zips[0].pair)].name));
+  EXPECT_GT(zip["length_mm"].toDouble(), 1);
+  EXPECT_EQ(list["diff_signals"].toArray()[0].toObject()["nets"].toArray().size(), 2);
+  QJsonObject r = mcpCall(s, "diff_pairs", {{"action", "restore"}}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(r["sections"].toInt(-1), 0) << "zipped already";
+  QJsonArray conductors;
+  for (const Track& t : b.tracks)
+    if (t.zip == 0) conductors.append(int(t.id));
+  ASSERT_FALSE(conductors.isEmpty());
+  const int firstNet = b.tracks[size_t(r::find(b.tracks, uint32_t(conductors[0].toInt()), &Track::id) - b.tracks.begin())].net;
+  r = mcpCall(s, "diff_pairs", {{"action", "swap_nets"}, {"zip", 0}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_NE(r["p_side"].toString(), zip["p_side"].toString());
+  EXPECT_NE(b.tracks[size_t(r::find(b.tracks, uint32_t(conductors[0].toInt()), &Track::id) - b.tracks.begin())].net, firstNet);
+  mcpCall(s, "undo");
+  r = mcpCall(s, "diff_pairs", {{"action", "unzip"}, {"zip", 0}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(r["zipped"].toInt(-1), 0);
+  EXPECT_TRUE(b.zips.empty());
+  r = mcpCall(s, "diff_pairs", {{"action", "zip"}, {"tracks", conductors}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(r["zip"].toInt(-1), 0);
+  EXPECT_EQ(b.zips.size(), 1u);
+  mcpCall(s, "undo");
+  ASSERT_TRUE(b.zips.empty());
+  r = mcpCall(s, "diff_pairs", {{"action", "restore"}}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(r["pairs"].toInt(), 1);
+  EXPECT_EQ(r["zipped"].toArray().size(), qsizetype(b.zips.size()));
+  EXPECT_FALSE(b.zips.empty());
+  mcpCall(s, "diff_pairs", {{"action", "unzip"}, {"zip", 7}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "diff_pairs", {{"action", "zip"}, {"tracks", QJsonArray{conductors[0]}}}, &error);
+  EXPECT_TRUE(error) << "one conductor is not a pair";
+}
+
+// «Капельки» told and switched.
+TEST(Mcp, TeardropsTool) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Arcs.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_04/Arcs_master_f5f7.fst")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  QJsonObject r = mcpCall(s, "teardrops");
+  EXPECT_FALSE(r["on"].toBool());
+  EXPECT_EQ(r["teardrops"].toInt(), 9) << "where a wire runs into a wider one";
+  EXPECT_FALSE(w.document()->undoStack()->canUndo());
+  r = mcpCall(s, "teardrops", {{"on", true}}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_TRUE(r["on"].toBool());
+  EXPECT_GT(r["teardrops"].toInt(), 109);
+  EXPECT_TRUE(mcpCall(s, "info")["teardrops"].toBool());
+  EXPECT_TRUE((*w.commands())["Cmd_Teardrops"]->isChecked());
+  mcpCall(s, "teardrops", {{"on", true}});
+  EXPECT_EQ(w.document()->undoStack()->count(), 1) << "on already: no step";
+  mcpCall(s, "undo");
+  EXPECT_FALSE(mcpCall(s, "teardrops")["on"].toBool());
+}
+
+// The ECO of a swap against the design's own file, written as P-CAD's file; the wires of a layer made into copper
+// areas.
+TEST(Mcp, EcoAndWiresToCopper) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("Placement.fst"), power = dir.filePath("Polygons.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_02/Placement_standard_routing.fst")), file));
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_01/SingleLayer_polygons.fst")), power));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  QJsonObject eco = mcpCall(s, "eco", {}, &error);
+  ASSERT_FALSE(error) << eco["text"].toString().toStdString();
+  EXPECT_EQ(eco["count"].toInt(-1), 0);
+  EXPECT_EQ(eco["base"].toString(), file);
+  mcpCall(s, "eco", {{"path", dir.filePath("none.eco")}}, &error);
+  EXPECT_TRUE(error) << "nothing to write";
+  mcpCall(s, "swap", {{"a", "D3.1"}, {"b", "D3.5"}, {"gates", true}}, &error);
+  ASSERT_FALSE(error);
+  const QString out = dir.filePath("Placement.eco");
+  eco = mcpCall(s, "eco", {{"path", out}}, &error);
+  ASSERT_FALSE(error) << eco["text"].toString().toStdString();
+  ASSERT_EQ(eco["count"].toInt(), 1);
+  const QJsonObject change = eco["changes"].toArray()[0].toObject();
+  EXPECT_EQ(change["kind"].toString(), QString("gate_swap"));
+  EXPECT_FALSE(change["lines"].toArray().isEmpty());
+  EXPECT_EQ(eco["written"].toString(), out);
+  QFile written(out);
+  ASSERT_TRUE(written.open(QIODevice::ReadOnly));
+  EXPECT_TRUE(written.readAll().contains("NetNodeDelete"));
+  mcpCall(s, "eco", {{"base", dir.filePath("nothing.fst")}}, &error);
+  EXPECT_TRUE(error);
+
+  mcpCall(s, "open", {{"path", power}, {"discard", true}}, &error);
+  ASSERT_FALSE(error);
+  const Board& b = *w.document()->board();
+  ASSERT_EQ(b.zones.size(), 13u) << "TopoR's";
+  QJsonArray all;
+  for (int z = 0; z < 13; ++z) all.append(z);
+  EXPECT_EQ(mcpCall(s, "delete", {{"zones", all}})["zones_deleted"].toInt(), 13);
+  ASSERT_TRUE(b.zones.empty());
+  mcpCall(s, "wires_to_copper", {}, &error);
+  EXPECT_TRUE(error) << "nets or layers";
+  QJsonObject made = mcpCall(s, "wires_to_copper", {{"layers", QJsonArray{"Top"}}}, &error);
+  ASSERT_FALSE(error) << made["text"].toString().toStdString();
+  EXPECT_EQ(made["areas"].toInt(), 13);
+  EXPECT_EQ(made["zones"].toArray().size(), 13);
+  EXPECT_TRUE(made["zones"].toArray()[0].toObject()["poured"].toBool());
+  EXPECT_EQ(mcpCall(s, "zones")["zones"].toArray().size(), 13);
+  mcpCall(s, "undo");
+  EXPECT_TRUE(b.zones.empty());
+}
+
+// A copper area made, changed, poured and deleted; a keepout made — the pours of its layer giving way —; `region`
+// and `select` know them.
+TEST(Mcp, ZoneAndKeepoutTools) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("astable.kicad_pcb");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("astable.kicad_pcb")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  const Board& b = *w.document()->board();
+  const int had = int(b.zones.size());
+  const QJsonArray bb = mcpCall(s, "info")["bbox"].toArray();
+  ASSERT_EQ(bb.size(), 4);
+  const double x1 = bb[0].toDouble(), y1 = bb[1].toDouble(), x2 = bb[2].toDouble(), y2 = bb[3].toDouble();
+  const QString net = QString::fromStdString(b.nets[size_t(b.pads[0].net)].name);
+  // Refusals first: no outline, a layer that is not there, a polygon of two points.
+  mcpCall(s, "add_zone", {{"net", net}, {"layer", "top"}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "add_zone", {{"net", net}, {"layer", "Nowhere"}, {"rect", bb}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "add_zone", {{"net", net}, {"layer", "top"}, {"polygon", QJsonArray{QJsonArray{x1, y1}, QJsonArray{x2, y2}}}}, &error);
+  EXPECT_TRUE(error);
+  EXPECT_EQ(int(b.zones.size()), had);
+  QJsonObject z = mcpCall(s, "add_zone", {{"net", net}, {"layer", "top"}, {"rect", bb}, {"priority", 2}}, &error);
+  ASSERT_FALSE(error) << z["text"].toString().toStdString();
+  const int zi = z["zone"].toInt(-1);
+  ASSERT_EQ(zi, had);
+  EXPECT_EQ(z["net"].toString(), net);
+  EXPECT_EQ(z["priority"].toInt(), 2);
+  EXPECT_TRUE(z["poured"].toBool());
+  EXPECT_GT(z["polygons"].toInt(), 0);
+  EXPECT_EQ(z["pads"].toObject()["connection"].toString(), QString("thermal"));
+  EXPECT_EQ(w.document()->undoStack()->undoText(), QObject::tr("Создать область металлизации"));
+  EXPECT_EQ(mcpCall(s, "zones", {{"net", net}})["zones"].toArray().size(), 1);
+  EXPECT_EQ(mcpCall(s, "zones", {{"outline", true}})["zones"].toArray()[zi].toObject()["outline"].toArray().size(), 4);
+  // Changed: its own clearance, the pads joined solid; poured again as it was.
+  const size_t pieces = b.zones[size_t(zi)].filled.size();
+  z = mcpCall(s, "edit_zone", {{"zone", zi}, {"clearance_mm", 0.6}, {"pads", "solid"}, {"line_width_mm", 0.3}}, &error);
+  ASSERT_FALSE(error) << z["text"].toString().toStdString();
+  EXPECT_EQ(z["clearance_mm"].toDouble(), 0.6);
+  EXPECT_TRUE(z["own_clearance"].toBool());
+  EXPECT_EQ(z["pads"].toObject()["connection"].toString(), QString("solid"));
+  EXPECT_EQ(z["line_width_mm"].toDouble(), 0.3);
+  EXPECT_TRUE(z["poured"].toBool());
+  EXPECT_TRUE(b.zones[size_t(zi)].filled.size() != pieces || b.zones[size_t(zi)].filled != std::vector<std::vector<Vec2>>{}) << "poured anew";
+  // A smaller outline as a polygon; the pour taken off and put back by `fill`.
+  const double mx = (x1 + x2) / 2;
+  z = mcpCall(s, "edit_zone", {{"zone", zi}, {"polygon", QJsonArray{QJsonArray{x1, y1}, QJsonArray{mx, y1}, QJsonArray{mx, y2}, QJsonArray{x1, y2}}}, {"pour", false}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_FALSE(z["poured"].toBool());
+  EXPECT_NEAR(z["bbox"].toArray()[2].toDouble(), mx, 0.001);
+  EXPECT_GT(mcpCall(s, "fill", {{"action", "pour"}, {"zones", QJsonArray{zi}}})["polygons"].toInt(), 0);
+  // Solid copper: as drawn, nothing to pour.
+  z = mcpCall(s, "edit_zone", {{"zone", zi}, {"solid", true}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_TRUE(z["solid"].toBool());
+  EXPECT_EQ(z["polygons"].toInt(), 1);
+  z = mcpCall(s, "edit_zone", {{"zone", zi}, {"solid", false}, {"pour", true}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_FALSE(z.contains("solid"));
+  EXPECT_TRUE(z["poured"].toBool());
+  mcpCall(s, "edit_zone", {{"zone", 99}, {"priority", 1}}, &error);
+  EXPECT_TRUE(error);
+  // The area is found in its window and selected by its number.
+  bool seen = false;
+  for (const QJsonValue& it : mcpCall(s, "region", {{"x1", x1}, {"y1", y1}, {"x2", x2}, {"y2", y2}, {"limit", 1000}})["items"].toArray())
+    seen |= it["item"].toString() == QString("zone:%1").arg(zi);
+  EXPECT_TRUE(seen);
+  EXPECT_EQ(mcpCall(s, "select", {{"zones", QJsonArray{zi}}})["selected"].toInt(), 1);
+
+  // A keepout of pours in the middle of the area: the area is poured round it.
+  auto copperAt = [&](double x, double y) {
+    const Vec2 p{x * double(kNmPerMm), y * double(kNmPerMm)};
+    for (const auto& poly : b.zones[size_t(zi)].filled)
+      if (pointInPolygon(p, poly)) return true;
+    return false;
+  };
+  const double cx = (x1 + mx) / 2, cy = (y1 + y2) / 2;
+  // (Where the middle has copper or not is the board's; what matters is that none is left within the keepout.)
+  QJsonObject k = mcpCall(s, "add_keepout", {{"rect", QJsonArray{cx - 2, cy - 2, cx + 2, cy + 2}}, {"layers", QJsonArray{"top"}}, {"keeps_out", "pour"}}, &error);
+  ASSERT_FALSE(error) << k["text"].toString().toStdString();
+  EXPECT_EQ(k["keepout"].toInt(-1), 0);
+  EXPECT_EQ(k["keeps_out"].toString(), QString("pour"));
+  EXPECT_EQ(k["layers"].toArray().size(), 1);
+  EXPECT_EQ(k["zones_repoured"].toInt(), 1);
+  EXPECT_FALSE(copperAt(cx, cy));
+  EXPECT_FALSE(copperAt(cx + 1.5, cy - 1.5));
+  k = mcpCall(s, "add_keepout", {{"rect", QJsonArray{x1, y1, mx, y2}}, {"placement", "bottom"}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(k["placement"].toString(), QString("bottom"));
+  const QJsonArray keepouts = mcpCall(s, "keepouts", {{"outline", true}})["keepouts"].toArray();
+  ASSERT_EQ(keepouts.size(), 2);
+  EXPECT_TRUE(keepouts[0].toObject()["area"].toBool());
+  EXPECT_EQ(keepouts[0].toObject()["outlines"].toArray()[0].toArray().size(), 4);
+  mcpCall(s, "add_keepout", {{"rect", QJsonArray{x1, y1, mx, y2}}, {"keeps_out", "everything"}}, &error);
+  EXPECT_TRUE(error);
+  EXPECT_EQ(mcpCall(s, "info")["keepouts"].toInt(), 2);
+  const QJsonObject gone = mcpCall(s, "delete", {{"zones", QJsonArray{zi}}, {"keepouts", QJsonArray{0, 1}}}, &error);
+  EXPECT_FALSE(error);
+  EXPECT_EQ(gone["zones_deleted"].toInt(), 1);
+  EXPECT_EQ(gone["keepouts_deleted"].toInt(), 2);
+  EXPECT_EQ(int(b.zones.size()), had);
+  EXPECT_TRUE(b.keepouts.empty());
+}
+
+// A rule of width, clearance and via for a net, for all nets, on a layer: the net's rules follow, the others' stay,
+// undo takes it back. (A design from KiCad: TopoR's rule lists are made of its classes first.)
+TEST(Mcp, RuleTool) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("astable.kicad_pcb");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("astable.kicad_pcb")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  const Board& b = *w.document()->board();
+  ASSERT_FALSE(b.rules) << "no rule lists yet";
+  const int n = b.pads[0].net;
+  int other = -1;
+  for (const Pad& p : b.pads)
+    if (p.net >= 0 && p.net != n && other < 0) other = p.net;
+  ASSERT_GE(other, 0);
+  const QString net = QString::fromStdString(b.nets[size_t(n)].name);
+  const LayerId top = b.topCopper(), bottom = b.bottomCopper();
+  const Coord width = b.trackWidth(n, top), otherWidth = b.trackWidth(other, top), clearance = b.clearance(other, top);
+  // Refusals: nothing to set, a net and a via type that are not there, a minimum above the width.
+  mcpCall(s, "set_rule", {{"net", net}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "set_rule", {{"net", "NoSuchNet"}, {"width_mm", 0.5}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "set_rule", {{"net", net}, {"via_type", "NoSuchVia"}}, &error);
+  EXPECT_TRUE(error);
+  mcpCall(s, "set_rule", {{"net", net}, {"width_mm", 0.5}, {"min_width_mm", 0.7}}, &error);
+  EXPECT_TRUE(error);
+  EXPECT_FALSE(b.rules);
+  EXPECT_FALSE(w.document()->undoStack()->canUndo());
+
+  QJsonObject r = mcpCall(s, "set_rule", {{"net", net}, {"width_mm", 0.6}, {"clearance_mm", 0.35}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(r["set"].toArray().size(), 2);
+  EXPECT_EQ(r["net"].toString(), net);
+  ASSERT_TRUE(b.rules);
+  EXPECT_EQ(b.trackWidth(n, top), mmToNm(0.6));
+  EXPECT_EQ(b.trackWidth(n, bottom), mmToNm(0.6));
+  EXPECT_EQ(b.clearance(n, top), mmToNm(0.35));
+  EXPECT_LE(b.minTrackWidth(n, top), mmToNm(0.6));
+  EXPECT_EQ(b.trackWidth(other, top), otherWidth) << "the other nets as they were";
+  EXPECT_EQ(b.clearance(other, top), clearance);
+  EXPECT_EQ(r["layers"].toArray()[0].toObject()["width_mm"].toDouble(), 0.6);
+  const QJsonObject told = mcpCall(s, "net", {{"name", net}});
+  EXPECT_EQ(told["rules"].toArray()[0].toObject()["width_mm"].toDouble(), 0.6);
+  EXPECT_EQ(told["rules"].toArray()[0].toObject()["clearance_mm"].toDouble(), 0.35);
+  const QJsonArray widths = mcpCall(s, "rules")["width_rules"].toArray();
+  ASSERT_FALSE(widths.isEmpty());
+  EXPECT_EQ(widths.last().toObject()["nets"].toObject()["kind"].toString(), QString("net"));
+  EXPECT_EQ(widths.last().toObject()["nets"].toObject()["name"].toString(), net);
+  // The same rule again: changed in place, not one more.
+  mcpCall(s, "set_rule", {{"net", net}, {"width_mm", 0.7}}, &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(mcpCall(s, "rules")["width_rules"].toArray().size(), widths.size());
+  EXPECT_EQ(b.trackWidth(n, top), mmToNm(0.7));
+  // On one layer only.
+  r = mcpCall(s, "set_rule", {{"net", net}, {"layers", QJsonArray{"top"}}, {"width_mm", 0.9}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(b.trackWidth(n, top), mmToNm(0.9));
+  EXPECT_EQ(b.trackWidth(n, bottom), mmToNm(0.7));
+  // For all nets: the net with a rule of its own keeps it.
+  r = mcpCall(s, "set_rule", {{"clearance_mm", 0.22}, {"nominal_clearance_mm", 0.4}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(r["for"].toString(), QString("all nets"));
+  EXPECT_EQ(b.clearance(n, top), mmToNm(0.35));
+  EXPECT_EQ(b.netClasses[0].clearance, mmToNm(0.22));
+  EXPECT_EQ(r["layers"].toArray()[0].toObject()["nominal_clearance_mm"].toDouble(), 0.4);
+  // The via type, one of the design's.
+  const QJsonArray types = mcpCall(s, "rules")["via_types"].toArray();
+  ASSERT_FALSE(types.isEmpty());
+  r = mcpCall(s, "set_rule", {{"net", net}, {"via_type", types[0].toObject()["name"].toString()}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_EQ(r["via_mm"].toArray()[0].toDouble(), types[0].toObject()["diameter_mm"].toDouble());
+  // Every step undone: the widths and the clearances as they were.
+  while (w.document()->undoStack()->canUndo()) mcpCall(s, "undo");
+  EXPECT_EQ(b.trackWidth(n, top), width);
+  EXPECT_EQ(b.trackWidth(other, top), otherWidth);
+  EXPECT_EQ(b.clearance(other, top), clearance);
+}
+
+// What is written for the agents keeps up with the server: every tool is named in the skill and in the README's
+// list, and neither names a tool that is not there.
+TEST(Mcp, DocsNameEveryTool) {
+  app();
+  MainWindow w;
+  QSet<QString> tools;
+  for (const mcp::Tool& t : w.mcpServer()->tools()) tools.insert(t.name);
+  ASSERT_GT(tools.size(), 50);
+  auto text = [](const QString& rel) {
+    QFile f(QString::fromStdString(XR_TEST_DATA) + "/../../" + rel);
+    EXPECT_TRUE(f.open(QIODevice::ReadOnly)) << rel.toStdString();
+    return QString::fromUtf8(f.readAll());
+  };
+  // The skill: a tool is named in backticks, alone or as a call; what is written as a call is a tool.
+  const QString skill = text(".claude/skills/xrtopor/SKILL.md");
+  QSet<QString> named, called;
+  for (auto m = QRegularExpression("`([a-z_]+)(\\(?)[^`]*`").globalMatch(skill); m.hasNext();) {
+    const auto x = m.next();
+    named.insert(x.captured(1));
+    if (!x.captured(2).isEmpty()) called.insert(x.captured(1));
+  }
+  for (const QString& t : tools) EXPECT_TRUE(named.contains(t)) << "the skill does not name " << t.toStdString();
+  for (const QString& c : called) EXPECT_TRUE(tools.contains(c)) << "the skill calls " << c.toStdString() << ", which is no tool";
+  // The README: its list of tools is the server's.
+  const QString readme = text("README.md");
+  const qsizetype from = readme.indexOf("Инструменты (координаты в мм):");
+  ASSERT_GE(from, 0);
+  const QString list = readme.mid(from, readme.indexOf("\n## ", from) - from);
+  QSet<QString> listed;
+  for (auto m = QRegularExpression("`([a-z_]+)`").globalMatch(list); m.hasNext();) listed.insert(m.next().captured(1));
+  for (const QString& t : tools) EXPECT_TRUE(listed.contains(t)) << "the README does not list " << t.toStdString();
+  for (const QString& l : listed) EXPECT_TRUE(tools.contains(l)) << "the README lists " << l.toStdString() << ", which is no tool";
+  // And the server's own words to a client name no tool that is not there.
+  const QString said = mcp::Tools::instructions();
+  for (const char* t : {"fanouts", "delays", "serpents_auto", "diff_pairs", "add_zone", "add_keepout", "set_rule", "eco", "wires_to_copper"})
+    EXPECT_TRUE(said.contains(t)) << t;
 }
 
 // ---------------------------------------------------------------- «Прокладка» (R) as in TopoR

@@ -77,14 +77,23 @@ QString Tools::instructions() {
       "that design as the user does: the user sees every change, and every edit is one step of the editor's undo.\n"
       "Units: mm, the board's frame (Y grows down). References: a net by name, a component by designator, a pad as "
       "\"U1.3\", tracks and vias by their stable ids (\"track:12\", \"via:5\" in listings; ids, not indices, survive "
-      "edits).\n"
-      "Typical routing: info -> ratsnest / nets(unrouted_only) -> autoroute (variants, then the best opens) -> drc -> "
-      "screenshot of the problem spots -> route / delete / move_component -> reshape (F5), refine (F6), optimize (F7) "
-      "-> drc -> save. Procedures run one at a time; a call waits up to wait_s seconds and else returns the state: "
-      "poll with job.\n"
+      "edits). Copper areas, keepouts, serpents and the zipped sections of differential pairs go by their numbers in "
+      "their lists (zones, keepouts, serpents, diff_pairs): those behind a deleted one move down — list again before "
+      "an edit.\n"
+      "Typical routing: info -> on a board with BGAs or plane layers fanouts -> ratsnest / nets(unrouted_only) -> "
+      "autoroute (variants, then the best opens) -> drc -> screenshot of the problem spots -> route / delete / "
+      "move_component -> reshape (F5), refine (F6), optimize (F7) -> drc -> remove_excess_vias, teardrops -> save. "
+      "Procedures run one at a time; a call waits up to wait_s seconds and else returns the state: poll with job.\n"
       "route lays one connection the way the editor's routing tool does: over the topological model, pushing other "
       "nets' wires aside. A connection between pads on different layers needs a via: route to a point, add_via there, "
-      "route on from it.");
+      "route on from it.\n"
+      "High-speed signals: delays tells the signals, the delay rules and which are not kept, with advice; "
+      "serpents_auto lengthens the lagging wires with serpents, serpent makes or changes one; diff_pairs(restore) zips "
+      "the pairs that lie as their rule has them. drc reports the delay rules and the serpents with the clearances.\n"
+      "Copper: zones, add_zone, edit_zone and fill for the copper areas, keepouts and add_keepout, wires_to_copper for "
+      "polygonal routing. Rules: rules shows them, set_rule changes width, clearance and via type for a net, a group "
+      "or all nets. Back to the schematic: swap exchanges equivalent pins and gates, eco lists what the netlist has "
+      "other than the base design's and writes the ECO file of P-CAD.");
 }
 
 // ---------------------------------------------------------------- jobs
@@ -153,6 +162,10 @@ Tools::Tools(MainWindow* w, Server* server) : QObject(server), w_(w), server_(se
   addDocumentTools();
   addQueryTools();
   addEditTools();
+  addCleanupTools();
+  addHiSpeedTools();
+  addAreaTools();
+  addRuleTools();
   addProcedureTools();
   addViewTools();
   // F6 and F7 say when they are done (a chain of them: when the last one is).

@@ -131,6 +131,8 @@ if(XR_BUILD_GUI)
     gui/gl/Renderer.cpp
     gui/mcp/McpServer.cpp
     gui/mcp/McpTools.cpp
+    gui/mcp/McpSignalTools.cpp
+    gui/mcp/McpAreaTools.cpp
     gui/mcp/McpTransports.cpp
     gui/gl/Scene.cpp
     gui/icons.qrc
