@@ -11,6 +11,7 @@
 #include "core/ZoneFill.h"
 #include "core/Swap.h"
 #include "core/Edit.h"
+#include "core/Rules.h"
 #include "io/BoardIO.h"
 #include "io/sexpr/SExpr.h"
 
@@ -472,4 +473,51 @@ TEST(PcadIO, AttributeLabels) {
   EXPECT_EQ((*b4)->labelOf(c4, "Type"), -1);
   EXPECT_GE((*b4)->labelOf(c4, "RefDes"), 0);
   EXPECT_EQ((*b4)->attributeValue(c4, "Type"), "R025");
+}
+
+// What KiCad and P-CAD do not keep — TopoR's rules, the signals, the design's settings — in <file>.xrdesign beside
+// the design: written with it, taken back with it; the rules only when the design has its own (else the classes
+// stand as the format has them).
+TEST(DesignMeta, KeptBesideAKicadAndAPcadDesign) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xr_meta_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  for (const char* name : {"tt.kicad_pcb", "el4134_pcad_ascii.pcb"}) {
+    SCOPED_TRACE(name);
+    auto lb = io::loadBoard(data(name));
+    ASSERT_TRUE(lb) << lb.error();
+    Board& b = **lb;
+    EXPECT_TRUE(b.designMeta.path.empty());
+    const std::string out = utf8Path(dir / name);
+    b.settings.route.teardrops = !b.settings.route.teardrops;
+    b.hispeed.search.present = true;
+    b.hispeed.search.names = {{true, "DP", "DM"}, {false, "+", "-"}};
+    b.hispeed.search.excludedNets = {b.nets[0].name};
+    ASSERT_TRUE(io::saveBoard(b, out));
+    ASSERT_TRUE(std::filesystem::exists(io::designMetaPath(out)));
+    auto back = io::loadBoard(out);
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_EQ((*back)->designMeta.path, io::designMetaPath(out));
+    EXPECT_EQ((*back)->designMeta.error, "");
+    EXPECT_EQ((*back)->hispeed.search, b.hispeed.search);
+    EXPECT_EQ((*back)->settings, b.settings);
+    EXPECT_FALSE((*back)->rules) << "none of its own: the classes are the format's";
+    // Rules of its own.
+    b.rules = rulesFromBoard(b);
+    b.rules->edgeWires = mmToNm(0.77);
+    compileRules(b);
+    ASSERT_TRUE(io::saveBoard(b, out));
+    back = io::loadBoard(out);
+    ASSERT_TRUE(back) << back.error();
+    ASSERT_TRUE((*back)->rules);
+    EXPECT_EQ((*back)->rules->edgeWires, mmToNm(0.77));
+    EXPECT_EQ((*back)->rules->widths.size(), b.rules->widths.size());
+    EXPECT_EQ((*back)->edgeClearance, b.edgeClearance);
+    // A file that does not read: the design as its own file has it, and why.
+    std::ofstream(io::designMetaPath(out), std::ios::binary) << "not xml";
+    back = io::loadBoard(out);
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_NE((*back)->designMeta.error, "");
+    EXPECT_FALSE((*back)->rules);
+  }
+  std::filesystem::remove_all(dir);
 }

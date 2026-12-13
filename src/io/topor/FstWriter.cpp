@@ -75,7 +75,8 @@ struct Writer {
   std::set<std::string> fpNames;
   std::string defaultVia;
 
-  explicit Writer(const Board& board) : b(board) {}
+  bool meta = false;  // the file of a design of another format beside it
+  explicit Writer(const Board& board, bool designMeta = false) : b(board), meta(designMeta) {}
 
   // --- helpers ---
   Vec2 toFst(Vec2 p) const { return {p.x / kNmPerMm, -p.y / kNmPerMm}; }
@@ -1513,6 +1514,7 @@ struct Writer {
     x.textElement("OriginalFormat", "TopoR PCB");
     x.textElement("OriginalFile", ".\\" + b.name + ".fst");
     x.empty("Units", {{"dist", "mm"}, {"time", "ps"}});
+    if (meta) x.empty("XrTopoRDesign", {{"rules", b.rules ? "on" : "off"}});
     x.close();
     x.blank();
     writeLayers();
@@ -1544,8 +1546,10 @@ struct Writer {
     x.blank();
     writeRules();
     x.blank();
-    writeConnectivity();
-    x.blank();
+    if (!meta) {  // (the design's own file has the wires: nothing of them is read back)
+      writeConnectivity();
+      x.blank();
+    }
     x.open("Settings", {{"version", "1.3"}});
     {
       const RouteSettings& rs = b.settings.route;
@@ -1593,5 +1597,7 @@ struct Writer {
 }  // namespace
 
 std::string writeFst(const Board& b) { return Writer(b).run(); }
+
+std::string writeFstMeta(const Board& b) { return Writer(b, true).run(); }
 
 }  // namespace xr::io

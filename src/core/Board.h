@@ -417,6 +417,10 @@ struct JunkRemoved {
 
 struct Board {
   JunkRemoved junkRemoved;  // (of the load; not kept in any file)
+  // (of the load) The file beside the design with what its format does not keep (io/BoardIO.h): read, or why not.
+  struct DesignMeta {
+    std::string path, error;
+  } designMeta;
 
   std::string name;
   std::vector<Layer> layers;

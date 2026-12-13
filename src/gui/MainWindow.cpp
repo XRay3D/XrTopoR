@@ -1095,6 +1095,13 @@ bool MainWindow::openDesign(const QString& file) {
                 tr("Открыт %1: компонентов %2, цепей %3, проводников %4, переходов %5")
                     .arg(QFileInfo(file).fileName(), QString::number(b.components.size()), QString::number(b.nets.size()),
                          QString::number(b.tracks.size()), QString::number(b.vias.size()))});
+  if (!b.designMeta.path.empty())
+    doc_->addLog(b.designMeta.error.empty()
+                     ? LogMessage{LogMessage::Kind::Info, tr("Документ"),
+                                  tr("Правила и сигналы дизайна прочитаны из %1").arg(QFileInfo(QString::fromStdString(b.designMeta.path)).fileName())}
+                     : LogMessage{LogMessage::Kind::Warning, tr("Документ"),
+                                  tr("Не прочитан %1 (правила и сигналы дизайна): %2")
+                                      .arg(QFileInfo(QString::fromStdString(b.designMeta.path)).fileName(), QString::fromStdString(b.designMeta.error))});
   if (b.junkRemoved.netless > 0)
     doc_->addLog({LogMessage::Kind::Warning, tr("Документ"),
                   tr("Удалено дорожек без цепи: %1. Сохраните дизайн, чтобы убрать их из файла.").arg(b.junkRemoved.netless)});
