@@ -206,6 +206,9 @@ std::expected<void, std::string> Document::saveTopologyFile(const QString& board
 }
 
 void Document::setSelection(std::vector<ItemRef> items, std::vector<int> comps) {
+  // Only items that are there: a list kept from before an edit (DRC's messages, the search's) may name some that are not.
+  std::erase_if(items, [&](ItemRef r) { return !itemExists(r); });
+  std::erase_if(comps, [&](int c) { return !board_ || c < 0 || c >= int(board_->components.size()); });
   selection_ = std::move(items);
   selComponents_ = std::move(comps);
   emit selectionChanged();

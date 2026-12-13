@@ -508,7 +508,13 @@ void NetCards::rebuild() {
     if (!editable_) t->setColumnHidden(2, true);
     t->setFixedHeight(std::max(1, model->rowCount() + 1) * t->verticalHeader()->defaultSectionSize() + 4);
     connect(delegate, &ChoiceDelegate::removeRequested, model, &LinksModel::removeLink);
-    connect(model, &LinksModel::edited, this, &NetCards::edited);
+    // The links of all nets are places in the one list of the cluster's pairs: a link added or removed on one net
+    // moves those of the others, so every card reads its places again.
+    connect(model, &LinksModel::edited, this, [this, model] {
+      for (auto& [n, other] : links_)
+        if (other != model) other->reload();
+      emit edited();
+    });
     connect(model, &QAbstractItemModel::modelReset, t, [t, model] {
       t->setFixedHeight(std::max(1, model->rowCount() + 1) * t->verticalHeader()->defaultSectionSize() + 4);
     });

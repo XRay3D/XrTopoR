@@ -12,6 +12,7 @@ add_library(xrcore STATIC
   core/Delay.cpp
   core/DiffPairs.cpp
   core/Edit.cpp
+  core/Files.cpp
   core/HiSpeed.cpp
   core/Padstack.cpp
   core/Rules.cpp

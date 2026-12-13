@@ -1,8 +1,10 @@
 // KiCad .kicad_pcb reader (formats of KiCad 6 .. 11).
 #include <boost/json.hpp>
+#include <charconv>
 #include <filesystem>
 #include <regex>
 
+#include "core/Files.h"
 #include "io/BoardIO.h"
 #include "io/sexpr/SExpr.h"
 
@@ -45,7 +47,9 @@ struct Reader {
     const std::string& a = n->arg(0);
     if (n->kids.size() >= 2 && !n->kids[1].quoted && !a.empty() &&
         r::all_of(a, [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
-      auto it = netCodes.find(std::stoi(a));
+      int code = -1;
+      std::from_chars(a.data(), a.data() + a.size(), code);  // (too long for an int: no code, -1)
+      auto it = netCodes.find(code);
       return it == netCodes.end() ? kNoNet : b.addNet(it->second);
     }
     return b.addNet(a);
@@ -349,8 +353,8 @@ struct Reader {
   }
 
   void readProject(const std::string& pcbPath) {
-    auto pro = std::filesystem::path(pcbPath).replace_extension(".kicad_pro");
-    auto text = readFile(pro.string());
+    auto pro = fsPath(pcbPath).replace_extension(".kicad_pro");
+    auto text = readFile(utf8Path(pro));
     if (!text) return;
     boost::system::error_code ec;
     auto jv = boost::json::parse(*text, ec);

@@ -47,6 +47,7 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
   setFocusPolicy(Qt::StrongFocus);
   setAutoFillBackground(false);
   connect(doc_, &Document::boardReplaced, this, [this] {
+    dropTools();
     views_.clear();
     viewPos_ = -1;
     viewTimer_.invalidate();
@@ -55,6 +56,8 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
     autoFit_ = true;
   });
   connect(doc_, &Document::boardChanged, this, [this] {
+    // An undo, or an edit from elsewhere, may take away the item a route goes from.
+    if (routing_ && routeFrom_ && !doc_->itemExists(*routeFrom_)) cancelTool();
     if (mode_ == Mode::Swap) swapMarks();  // (pads and their nets may be other)
     refresh();
   });
@@ -2397,6 +2400,27 @@ void BoardView::finishDrag() {
   dragBefore_.reset();
   doc_->setSelection(std::move(items), doc_->selectedComponents());
   refresh();
+}
+
+void BoardView::dropTools() {
+  placing_ = false;
+  pasteBefore_.reset();
+  drag_ = Drag::None;
+  dragMoved_ = false;
+  dragBefore_.reset();
+  pendingClick_.reset();
+  fsByModel_ = false;
+  fsWay_.clear();
+  routing_ = false;
+  routeTracks_.clear();
+  routeVias_.clear();
+  routeFrom_.reset();
+  routeTarget_.reset();
+  routeLanding_.reset();
+  pr_ = {};
+  drawPts_.clear();
+  viaStart_.reset();
+  swapPicked_ = -1;
 }
 
 void BoardView::cancelDrag() {

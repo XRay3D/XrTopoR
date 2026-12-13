@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <filesystem>
 
+#include "core/Files.h"
+
 namespace xr::io {
 
 namespace fs = std::filesystem;
@@ -108,15 +110,15 @@ namespace {
 // Windows paths ignore case: an entry finds the file whatever its case on disk.
 std::string matchCase(const fs::path& p) {
   std::error_code ec;
-  if (fs::exists(p, ec) || !fs::is_directory(p.parent_path(), ec)) return p.string();
+  if (fs::exists(p, ec) || !fs::is_directory(p.parent_path(), ec)) return utf8Path(p);
   auto lower = [](std::string s) {
     for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
   };
-  std::string want = lower(p.filename().string());
+  std::string want = lower(utf8Path(p.filename()));
   for (auto& e : fs::directory_iterator(p.parent_path(), ec))
-    if (lower(e.path().filename().string()) == want) return e.path().string();
-  return p.string();
+    if (lower(utf8Path(e.path().filename())) == want) return utf8Path(e.path());
+  return utf8Path(p);
 }
 
 }  // namespace
@@ -129,28 +131,28 @@ std::string resolveProjectPath(const std::string& projectDir, const std::string&
   if (e.size() >= 2 && std::isalpha(static_cast<unsigned char>(e[0])) && e[1] == ':') {
     char drive = char(std::tolower(static_cast<unsigned char>(e[0])));
     std::string rest = e.substr(2);
-    if (drive == 'z') return matchCase(fs::path(rest).lexically_normal());
+    if (drive == 'z') return matchCase(fsPath(rest).lexically_normal());
     const char* env = std::getenv("WINEPREFIX");
-    fs::path wine = !winePrefix.empty() ? fs::path(winePrefix)
-                    : env               ? fs::path(env)
-                                        : fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".wine";
+    fs::path wine = !winePrefix.empty() ? fsPath(winePrefix)
+                    : env               ? fsPath(env)
+                                        : fsPath(std::getenv("HOME") ? std::getenv("HOME") : "") / ".wine";
     std::error_code ec;
     fs::path root = fs::weakly_canonical(wine / "dosdevices" / (std::string(1, drive) + ":"), ec);
-    return matchCase((root / fs::path(rest).relative_path()).lexically_normal());
+    return matchCase((root / fsPath(rest).relative_path()).lexically_normal());
   }
   // Relative: TopoR's ".\/\/\/\x" junk collapses to the file name.
-  fs::path rel(e);
+  fs::path rel = fsPath(e);
   if (e.find("/./") != std::string::npos || e.find("//") != std::string::npos) rel = rel.filename();
-  return matchCase((fs::path(projectDir) / rel).lexically_normal());
+  return matchCase((fsPath(projectDir) / rel).lexically_normal());
 }
 
 std::string projectEntry(const std::string& projectDir, const std::string& absPath) {
-  fs::path rel = fs::path(absPath).lexically_relative(projectDir);
+  fs::path rel = fsPath(absPath).lexically_relative(fsPath(projectDir));
   std::string out;
   if (!rel.empty() && *rel.begin() != "..") {
-    out = ".\\" + rel.string();
+    out = ".\\" + utf8Path(rel);
   } else {
-    out = "Z:" + fs::path(absPath).lexically_normal().string();
+    out = "Z:" + utf8Path(fsPath(absPath).lexically_normal());
   }
   for (auto& c : out)
     if (c == '/') c = '\\';

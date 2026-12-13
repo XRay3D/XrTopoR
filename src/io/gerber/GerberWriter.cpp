@@ -1,5 +1,6 @@
 #include "io/gerber/GerberWriter.h"
 
+#include "core/Files.h"
 #include "core/Padstack.h"
 #include "core/Teardrops.h"
 
@@ -334,7 +335,7 @@ Result<void> writeGerbers(const Board& b, const std::string& dir, const GerberOp
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   for (auto& f : makeGerbers(b, opt))
-    if (auto r = writeFile((std::filesystem::path(dir) / f.name).string(), f.content); !r) return r;
+    if (auto r = writeFile(utf8Path(fsPath(dir) / fsPath(f.name)), f.content); !r) return r;
   return {};
 }
 

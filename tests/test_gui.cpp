@@ -7008,6 +7008,41 @@ TEST(Gui, ClusterDialogEditsLinks) {
   EXPECT_EQ(links->index(0, 0).data(LinksModel::ChoicesRole).toStringList(), (QStringList{"U1-78", "U2-66"}));
 }
 
+// Two nets' cards share the cluster's list of pairs: a link removed on one leaves the other's links its own.
+TEST(Gui, ClusterDialogLinksOfTwoNets) {
+  Fixture f("topor/Example_06/Signals.fst");
+  const HiSpeed& h = f.b().hispeed;
+  ASSERT_TRUE(h.clusterOf("A1"));
+  SignalCluster two = *h.clusterOf("A1");
+  two.nets = {"A1", "A2"};
+  const auto p1 = sig::pinsOfNet(f.b(), "A1"), p2 = sig::pinsOfNet(f.b(), "A2");
+  ASSERT_GE(p1.size(), 2u);
+  ASSERT_GE(p2.size(), 2u);
+  two.pinPairs = {{p1[0], p1[1]}, {p2[0], p2[1]}};
+  ClusterDialog dlg(&f.doc, h, two, ClusterDialog::Mode::Links);
+  LinksModel *a1 = dlg.cards()->links("A1"), *a2 = dlg.cards()->links("A2");
+  ASSERT_TRUE(a1 && a2);
+  ASSERT_EQ(a2->rowCount(), 1);
+  const QString from = a2->index(0, 0).data().toString(), to = a2->index(0, 1).data().toString();
+  a1->removeLink(0);
+  EXPECT_EQ(a1->rowCount(), 0);
+  ASSERT_EQ(a2->rowCount(), 1);
+  EXPECT_EQ(a2->index(0, 0).data().toString(), from);
+  EXPECT_EQ(a2->index(0, 1).data().toString(), to);
+  a2->removeLink(0);
+  EXPECT_TRUE(dlg.cluster().pinPairs.empty());
+}
+
+// A selection naming items that are not there (a DRC message, a search result kept from before an edit) selects
+// only those that are.
+TEST(Gui, SelectionOfItemsThatAreGone) {
+  Fixture f("topor/Example_06/Signals.fst");
+  const int tracks = int(f.b().tracks.size()), comps = int(f.b().components.size());
+  f.doc.setSelection({{ItemType::Track, 0}, {ItemType::Track, tracks + 5}, {ItemType::Via, -1}}, {0, comps + 1});
+  EXPECT_EQ(f.doc.selectedItems(), (std::vector<ItemRef>{{ItemType::Track, 0}}));
+  EXPECT_EQ(f.doc.selectedComponents(), std::vector<int>{0});
+}
+
 // «Настройки поиска сигналов»: the tabs, «Автозаполнение», «По умолчанию».
 TEST(Gui, SearchSettingsDialog) {
   Fixture f("topor/Example_06/Signals.fst");

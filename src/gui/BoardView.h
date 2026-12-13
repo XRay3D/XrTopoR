@@ -202,6 +202,9 @@ class BoardView : public QOpenGLWidget {
   void applyDrag();
   void finishDrag();
   void cancelDrag();
+  // The board was replaced: whatever a tool or a drag holds of the old one (indices, snapshots) is forgotten, not
+  // applied.
+  void dropTools();
 
   struct Pick {
     std::optional<ItemRef> item;

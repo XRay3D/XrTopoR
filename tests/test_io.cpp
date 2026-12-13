@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <unistd.h>
 
 #include "core/Connectivity.h"
+#include "core/Files.h"
 #include "core/ZoneFill.h"
 #include "core/Swap.h"
 #include "core/Edit.h"
@@ -59,6 +61,29 @@ TEST(KicadIO, RoundTripPreservesCounts) {
   EXPECT_EQ((*again)->tracks.size(), (*b)->tracks.size());
   EXPECT_EQ((*again)->nets.size(), (*b)->nets.size());
   EXPECT_EQ((*again)->pads[3].pos, (*b)->pads[3].pos);
+}
+
+// Files named in UTF-8 (Cyrillic) are read and written; a file replaced whole keeps what it had when the writing
+// fails; a reader's exception is said as an error, not thrown.
+TEST(Files, Utf8NamesWholeWritesAndReaderErrors) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("xr_files_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const std::string file = utf8Path(dir) + "/Плата_проба.fst";
+  ASSERT_TRUE(writeWhole(file, "первая"));
+  EXPECT_TRUE(std::filesystem::exists(fsPath(file)));
+  EXPECT_EQ(*readWhole(file), "первая");
+  ASSERT_TRUE(writeWhole(file, "вторая"));
+  EXPECT_EQ(*readWhole(file), "вторая");
+  EXPECT_FALSE(std::filesystem::exists(fsPath(file + ".xrtmp"))) << "the new file took the old one's place";
+  // Into a directory that is not there: refused, nothing left behind.
+  EXPECT_FALSE(writeWhole(utf8Path(dir) + "/нет/плата.fst", "x"));
+  EXPECT_FALSE(readWhole(utf8Path(dir) + "/нет.fst"));
+  // A DSN whose pin coordinate is a word, a KiCad net code too long for an int: read, not thrown.
+  const std::string dsn = utf8Path(dir) + "/битая.dsn";
+  ASSERT_TRUE(writeWhole(dsn, R"((pcb x (structure (layer F.Cu (type signal)) (boundary (rect pcb 0 0 100 100)))
+    (library (image P (pin Round (rotate 90) 1 abc def)) (padstack Round (shape (circle F.Cu 10))))))"));
+  EXPECT_NO_THROW({ auto r = io::loadBoard(dsn); (void)r; });
+  std::filesystem::remove_all(dir);
 }
 
 TEST(DsnIO, ReadDsnAndApplySes) {

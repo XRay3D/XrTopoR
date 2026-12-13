@@ -1,6 +1,7 @@
 #include "core/Edit.h"
 #include "io/BoardIO.h"
 
+#include "core/Files.h"
 #include "core/Padstack.h"
 
 #include <algorithm>
@@ -17,13 +18,13 @@ static std::string lower(std::string s) {
 }
 
 Format detectFormat(const std::string& path) {
-  std::string ext = lower(std::filesystem::path(path).extension().string());
+  std::string ext = lower(utf8Path(fsPath(path).extension()));
   if (ext == ".kicad_pcb") return Format::Kicad;
   if (ext == ".dsn") return Format::Dsn;
   if (ext == ".ses") return Format::Ses;
   if (ext == ".fst") return Format::Fst;
   if (ext == ".pcb") {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(fsPath(path), std::ios::binary);
     if (!f) return Format::Pcad;  // a file to be written
     char buf[16] = {};
     f.read(buf, 11);
@@ -33,37 +34,30 @@ Format detectFormat(const std::string& path) {
   return Format::Unknown;
 }
 
-Result<std::string> readFile(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return std::unexpected("cannot open " + path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+Result<std::string> readFile(const std::string& path) { return readWhole(path); }
 
-Result<void> writeFile(const std::string& path, const std::string& data) {
-  std::ofstream f(path, std::ios::binary);
-  if (!f) return std::unexpected("cannot write " + path);
-  f << data;
-  if (!f) return std::unexpected("write failed: " + path);
-  return {};
-}
+Result<void> writeFile(const std::string& path, const std::string& data) { return writeWhole(path, data); }
 
 Result<BoardPtr> loadBoard(const std::string& path) {
   Format fmt = detectFormat(path);
   auto text = readFile(path);
   if (!text) return std::unexpected(text.error());
   Result<BoardPtr> b;
-  switch (fmt) {
-    case Format::Kicad: b = readKicad(*text, path); break;
-    case Format::Dsn: b = readDsn(*text, path); break;
-    case Format::Pcad: b = readPcad(*text, path); break;
-    case Format::Fst: b = readFst(*text, path); break;
-    default: return std::unexpected("unsupported file format: " + path);
+  // A reader that throws on what it cannot read (a number that is not one) says so like the others do.
+  try {
+    switch (fmt) {
+      case Format::Kicad: b = readKicad(*text, path); break;
+      case Format::Dsn: b = readDsn(*text, path); break;
+      case Format::Pcad: b = readPcad(*text, path); break;
+      case Format::Fst: b = readFst(*text, path); break;
+      default: return std::unexpected("unsupported file format: " + path);
+    }
+  } catch (const std::exception& e) {
+    return std::unexpected(path + ": " + e.what());
   }
   // The crumbs with a loose end go as the design comes in (core/Edit.h; the twins where its model is built).
   if (b) (*b)->junkRemoved = edit::removeJunkTracks(**b, false);
-  if (b && (*b)->name.empty()) (*b)->name = std::filesystem::path(path).stem().string();
+  if (b && (*b)->name.empty()) (*b)->name = utf8Path(fsPath(path).stem());
   // Every pad has a stack: those the reader did not give one share one with the pads alike.
   if (b) buildPadstacksFromPads(**b);
   return b;
@@ -76,14 +70,14 @@ Result<void> saveBoard(const Board& b, const std::string& path) {
       if (!r) return r;
       // The board's net classes live in the project file: an existing one next to the target is kept,
       // otherwise the source board's project is copied, or one is generated from the model.
-      auto pro = std::filesystem::path(path).replace_extension(".kicad_pro");
+      auto pro = fsPath(path).replace_extension(".kicad_pro");
       std::error_code ec;
       if (std::filesystem::exists(pro, ec)) return r;
       if (b.source && b.source->format == SourceDoc::Format::Kicad) {
-        auto srcPro = std::filesystem::path(b.source->path).replace_extension(".kicad_pro");
+        auto srcPro = fsPath(b.source->path).replace_extension(".kicad_pro");
         if (std::filesystem::exists(srcPro, ec) && std::filesystem::copy_file(srcPro, pro, ec)) return r;
       }
-      return writeFile(pro.string(), writeKicadProject(b));
+      return writeFile(utf8Path(pro), writeKicadProject(b));
     }
     case Format::Pcad: {
       auto text = writePcad(b);

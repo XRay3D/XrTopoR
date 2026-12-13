@@ -8,6 +8,7 @@
 #include <map>
 #include <sstream>
 
+#include "core/Files.h"
 #include "topo/Capacity.h"
 
 namespace xr::topo {
@@ -354,20 +355,14 @@ std::expected<void, std::string> saveTopology(Topology& t, const Board& b, const
   json::array allTracks;
   for (const Track& tr : b.tracks) allTracks.push_back(trackJson(b, tr));
   root["tracks"] = std::move(allTracks);
-  std::ofstream out(path, std::ios::binary);
-  if (!out) return std::unexpected("cannot write " + path);
-  out << json::serialize(root) << '\n';
-  if (!out) return std::unexpected("cannot write " + path);
-  return {};
+  return writeWhole(path, json::serialize(root) + '\n');
 }
 
 std::expected<Topology, std::string> loadTopology(const Board& b, const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return std::unexpected("no model file " + path);
-  std::stringstream ss;
-  ss << in.rdbuf();
+  const auto text = readWhole(path);
+  if (!text) return std::unexpected("no model file " + path);
   boost::system::error_code ec;
-  json::value jv = json::parse(ss.str(), ec);
+  json::value jv = json::parse(*text, ec);
   if (ec) return std::unexpected("model file " + path + ": " + ec.message());
   try {
     const json::object& root = jv.as_object();

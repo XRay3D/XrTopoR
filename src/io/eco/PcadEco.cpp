@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 
+#include "core/Files.h"
 #include "core/Swap.h"
 #include "geom/Ranges.h"
 #include "io/Encoding.h"
@@ -190,11 +191,7 @@ std::string pcadEcoText(const std::vector<EcoChange>& changes, const std::string
 }
 
 Result<void> writePcadEco(const std::string& path, const std::vector<EcoChange>& changes, const std::string& program, const std::string& file) {
-  std::ofstream f(path, std::ios::binary);
-  if (!f) return std::unexpected("cannot write " + path);
-  f << pcadEcoText(changes, program, file, std::time(nullptr));
-  if (!f) return std::unexpected("cannot write " + path);
-  return {};
+  return writeWhole(path, pcadEcoText(changes, program, file, std::time(nullptr)));
 }
 
 }  // namespace xr::io

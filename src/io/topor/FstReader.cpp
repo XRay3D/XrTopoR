@@ -13,6 +13,7 @@
 #include <set>
 #include <tuple>
 
+#include "core/Files.h"
 #include "core/Padstack.h"
 #include "core/ZoneFill.h"
 #include "geom/Geometry.h"
@@ -1740,7 +1741,7 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
     for (size_t z = zonesBefore; z < b->zones.size(); ++z) zo.only.push_back(int(z));
     fillZones(*b, zo);
   }
-  if (b->name.empty()) b->name = std::filesystem::path(path).stem().string();
+  if (b->name.empty()) b->name = utf8Path(fsPath(path).stem());
   b->rebuildNetIndex();
   b->updateLabels();
   return b;

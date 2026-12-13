@@ -17,6 +17,9 @@ class SearchPanel : public QWidget {
   SearchPanel(Document* doc, BoardView* view, QWidget* parent = nullptr);
   void focusSearch();
 
+ protected:
+  void showEvent(QShowEvent* e) override;
+
  private:
   void rebuild();
   void select(QTreeWidgetItem* it, bool show);
@@ -24,6 +27,7 @@ class SearchPanel : public QWidget {
   BoardView* view_;
   QLineEdit* filter_;
   QTreeWidget* tree_;
+  bool stale_ = false;  // the board changed since the list was made
 };
 
 }  // namespace xr::gui

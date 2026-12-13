@@ -1,5 +1,6 @@
 // Specctra DSN reader (as exported by KiCad, P-CAD, Altium...).
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 
 #include "core/Padstack.h"
@@ -155,7 +156,9 @@ struct Reader {
           ip.rotate = p->kids[2].num(0);
           // (pin ps (rotate r) name x y): the rotate list occupies argument slot 1
           ip.name = p->kids.size() > 3 ? p->kids[3].text : "";
-          ip.pos = {p->kids.size() > 4 ? std::stod(p->kids[4].text) : 0, p->kids.size() > 5 ? std::stod(p->kids[5].text) : 0};
+          // (strtod: a word where a number should be reads as 0, as Node::num does)
+          ip.pos = {p->kids.size() > 4 ? std::strtod(p->kids[4].text.c_str(), nullptr) : 0,
+                    p->kids.size() > 5 ? std::strtod(p->kids[5].text.c_str(), nullptr) : 0};
         } else {
           ip.name = p->arg(i);
           ip.pos = {p->num(i + 1), p->num(i + 2)};
