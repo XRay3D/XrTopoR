@@ -54,6 +54,7 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
     cycleSeed_ = -1;
     fitBoard();
     autoFit_ = true;
+    refresh();  // (a view's change alone draws the scene it has: this one is of another board)
   });
   connect(doc_, &Document::boardChanged, this, [this] {
     // An undo, or an edit from elsewhere, may take away the item a route goes from.
@@ -91,7 +92,7 @@ void BoardView::fitBoard() {
   if (!bb.valid()) { setView({}, 1e-5); refresh(); return; }
   bb = bb.inflated(2 * kNmPerMm);
   setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
-  refresh();
+  update();
 }
 
 void BoardView::setView(Vec2 centre, double scale) {
@@ -114,7 +115,7 @@ void BoardView::fitAll() {
   if (!bb.valid()) return;
   bb = bb.inflated(2 * kNmPerMm);
   setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
-  refresh();
+  update();
 }
 
 QString BoardView::benchmark(int frames) {
@@ -208,19 +209,19 @@ QString BoardView::benchmark(int frames) {
 void BoardView::centerAtCursor() {
   pushView();
   setView(cursor_, scale_);
-  refresh();
+  update();
 }
 
 void BoardView::centerOn(Vec2 p, double widthMm) {
   pushView();
   setView(p, widthMm > 0 ? width() / (widthMm * kNmPerMm) : scale_);
-  refresh();
+  update();
 }
 
 void BoardView::zoomBy(double factor) {
   pushView();
   setView(center_, scale_ * factor);
-  refresh();
+  update();
 }
 
 void BoardView::resizeEvent(QResizeEvent* e) {
@@ -232,7 +233,7 @@ void BoardView::resizeEvent(QResizeEvent* e) {
       setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
     }
   }
-  refresh();
+  update();
 }
 
 // ---------------------------------------------------------------- layers / picking
@@ -452,6 +453,8 @@ static BBox padBox(const Pad& p) {
   return around(p.pos.v(), h);  // (twice the half size: a pad's shape on another layer may be larger)
 }
 
+// The board's scenes are in nanometres: a change of the view (pan, zoom, fit, size) is update() alone, the scenes as
+// they are drawn anew where it puts them. refresh() is for a change of what is drawn.
 void BoardView::refresh() {
   sceneDirty_ = true;
   update();
@@ -1136,7 +1139,7 @@ void BoardView::prevView() {
   setView(views_[size_t(viewPos_)].center, views_[size_t(viewPos_)].scale);
   --viewPos_;
   viewTimer_.invalidate();
-  refresh();
+  update();
 }
 
 void BoardView::nextView() {
@@ -1144,7 +1147,7 @@ void BoardView::nextView() {
   ++viewPos_;
   setView(views_[size_t(viewPos_ + 1)].center, views_[size_t(viewPos_ + 1)].scale);
   viewTimer_.invalidate();
-  refresh();
+  update();
 }
 
 void BoardView::mouseMoveEvent(QMouseEvent* e) {
@@ -1301,7 +1304,7 @@ void BoardView::wheelEvent(QWheelEvent* e) {
   setView(center_, scale_ * f);
   Vec2 after = toWorld(e->position());
   setView(center_ + (before - after), scale_);
-  refresh();
+  update();
 }
 
 void BoardView::keyPressEvent(QKeyEvent* e) {

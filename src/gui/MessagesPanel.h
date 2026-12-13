@@ -30,12 +30,20 @@ class MessagesPanel : public QWidget {
  signals:
   void drcSettingsRequested();
 
+ protected:
+  void showEvent(QShowEvent* e) override;
+
  private:
+  // The edits of a procedure, its lines of output and the DRC come in many signals: the list is made once after
+  // them, and only while the window is seen (a hidden one is made when it is shown).
+  void schedule();
   void rebuild();
+  void fill();
   void activate(QTreeWidgetItem* it);
   Document* doc_;
   BoardView* view_;
   QTreeWidget* tree_;
+  bool stale_ = true, queued_ = false;
 };
 
 }  // namespace xr::gui

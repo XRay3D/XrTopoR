@@ -2049,9 +2049,11 @@ TEST(Gui, ShapeEditor) {
 TEST(Gui, MessagesWindow) {
   Fixture f("tt.kicad_pcb");
   MessagesPanel messages(&f.doc, &f.view);
+  messages.show();
   auto* tree = messages.findChild<QTreeWidget*>();
   ASSERT_TRUE(tree);
   auto texts = [&] {
+    QCoreApplication::processEvents();  // (the list is made once after the signals of a turn)
     QStringList t;
     for (int i = 0; i < tree->topLevelItemCount(); ++i) t << tree->topLevelItem(i)->text(0);
     return t.join("\n");
@@ -2063,6 +2065,32 @@ TEST(Gui, MessagesWindow) {
   EXPECT_TRUE(texts().contains("Не разведена цепь")) << texts().toStdString();
   f.doc.setDrc({});
   EXPECT_TRUE(texts().contains("DRC: нарушений нет"));
+  // Many lines of output make the list once; an open group stays open.
+  int made = 0;
+  QObject::connect(tree->model(), &QAbstractItemModel::modelReset, [&] { ++made; });
+  for (int i = 0; i < 50; ++i) f.doc.addLog({LogMessage::Kind::Info, "Проба", QString("строка %1").arg(i)});
+  auto find = [&](const QString& start) -> QTreeWidgetItem* {
+    for (int i = 0; i < tree->topLevelItemCount(); ++i)
+      if (tree->topLevelItem(i)->text(0).startsWith(start)) return tree->topLevelItem(i);
+    return nullptr;
+  };
+  QCoreApplication::processEvents();
+  EXPECT_EQ(made, 1);
+  ASSERT_TRUE(find("Проба (50)"));
+  find("Проба (50)")->setExpanded(true);
+  f.doc.addLog({LogMessage::Kind::Info, "Проба", "ещё"});
+  QCoreApplication::processEvents();
+  ASSERT_TRUE(find("Проба (51)"));
+  EXPECT_TRUE(find("Проба (51)")->isExpanded());
+  // A hidden window is not made; it is when shown.
+  messages.hide();
+  made = 0;
+  f.doc.clearLog();
+  QCoreApplication::processEvents();
+  EXPECT_EQ(made, 0);
+  EXPECT_TRUE(find("Проба"));
+  messages.show();
+  EXPECT_FALSE(find("Проба"));
 }
 
 // «Поиск»: the filter narrows each kind of object.
@@ -6450,9 +6478,11 @@ TEST(Gui, DelayViolationIsShownInMessages) {
   Fixture f("topor/Example_06/Signals.fst");
   f.doc.setUnit(Unit::Mm);
   MessagesPanel panel(&f.doc, &f.view);
+  panel.show();
   auto* tree = panel.findChild<QTreeWidget*>();
   ASSERT_TRUE(tree);
   auto delayItems = [&] {
+    QCoreApplication::processEvents();
     std::vector<QTreeWidgetItem*> out;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
       if (tree->topLevelItem(i)->text(0).startsWith("Предупреждение 2003: ")) out.push_back(tree->topLevelItem(i));
@@ -6495,9 +6525,11 @@ TEST(Gui, DelayViolationIsShownInMessages) {
 TEST(Gui, SerpentConflictIsShownInMessages) {
   Fixture f("topor/Example_06/Signals.fst");
   MessagesPanel panel(&f.doc, &f.view);
+  panel.show();
   auto* tree = panel.findChild<QTreeWidget*>();
   ASSERT_TRUE(tree);
   auto group = [&]() -> QTreeWidgetItem* {
+    QCoreApplication::processEvents();
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
       if (tree->topLevelItem(i)->text(0).startsWith("Топологическая ошибка: пересечение со змейкой")) return tree->topLevelItem(i);
     return nullptr;
@@ -6534,14 +6566,17 @@ TEST(Gui, SerpentConflictIsShownInMessages) {
 TEST(Gui, MessageFilterHidesTheUntickedCategories) {
   Fixture f("topor/Example_03/arz_2L.fst");
   MessagesPanel panel(&f.doc, &f.view);
+  panel.show();
   auto* tree = panel.findChild<QTreeWidget*>();
   auto drcRows = [&] {
+    QCoreApplication::processEvents();
     int n = 0;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
       if (tree->topLevelItem(i)->text(0).startsWith("Нарушение DRC")) n += tree->topLevelItem(i)->childCount();
     return n;
   };
   auto hasText = [&](const QString& part) {
+    QCoreApplication::processEvents();
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
       if (tree->topLevelItem(i)->text(0).contains(part)) return true;
     return false;

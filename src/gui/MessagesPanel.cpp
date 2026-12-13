@@ -1,6 +1,8 @@
 #include "gui/MessagesPanel.h"
 
 #include <QMenu>
+#include <QScrollBar>
+#include <QSet>
 #include <QPainter>
 #include <QPixmap>
 #include <QVBoxLayout>
@@ -175,10 +177,10 @@ MessagesPanel::MessagesPanel(Document* doc, BoardView* view, QWidget* parent) : 
   tree_->setRootIsDecorated(true);
   tree_->setContextMenuPolicy(Qt::CustomContextMenu);
   lay->addWidget(tree_);
-  connect(doc_, &Document::boardReplaced, this, &MessagesPanel::rebuild);
-  connect(doc_, &Document::boardChanged, this, &MessagesPanel::rebuild);
-  connect(doc_, &Document::drcChanged, this, &MessagesPanel::rebuild);
-  connect(doc_, &Document::logChanged, this, &MessagesPanel::rebuild);
+  connect(doc_, &Document::boardReplaced, this, &MessagesPanel::schedule);
+  connect(doc_, &Document::boardChanged, this, &MessagesPanel::schedule);
+  connect(doc_, &Document::drcChanged, this, &MessagesPanel::schedule);
+  connect(doc_, &Document::logChanged, this, &MessagesPanel::schedule);
   connect(tree_, &QTreeWidget::itemDoubleClicked, this, &MessagesPanel::activate);
   connect(tree_, &QWidget::customContextMenuRequested, this, [this](QPoint p) {
     QMenu m(this);
@@ -188,12 +190,38 @@ MessagesPanel::MessagesPanel(Document* doc, BoardView* view, QWidget* parent) : 
     m.addAction(tr("Настройки DRC"), this, &MessagesPanel::drcSettingsRequested);
     m.exec(tree_->viewport()->mapToGlobal(p));
   });
-  rebuild();
+}
+
+void MessagesPanel::schedule() {
+  stale_ = true;
+  if (queued_ || !isVisible()) return;
+  queued_ = true;
+  QMetaObject::invokeMethod(this, [this] {
+    queued_ = false;
+    if (stale_ && isVisible()) rebuild();
+  }, Qt::QueuedConnection);
+}
+
+void MessagesPanel::showEvent(QShowEvent* e) {
+  QWidget::showEvent(e);
+  if (stale_) rebuild();
 }
 
 void MessagesPanel::rebuild() {
+  stale_ = false;
+  // The groups open stay open (known by their text without the count), the list where it was scrolled to.
+  QSet<QString> open;
+  for (int i = 0; i < tree_->topLevelItemCount(); ++i)
+    if (QTreeWidgetItem* g = tree_->topLevelItem(i); g->isExpanded()) open.insert(g->toolTip(0));
+  const int scrolled = tree_->verticalScrollBar()->value();
   tree_->clear();
-  if (!doc_->hasBoard()) return;
+  if (doc_->hasBoard()) fill();
+  for (int i = 0; i < tree_->topLevelItemCount(); ++i)
+    if (QTreeWidgetItem* g = tree_->topLevelItem(i); open.contains(g->toolTip(0))) g->setExpanded(true);
+  tree_->verticalScrollBar()->setValue(scrolled);
+}
+
+void MessagesPanel::fill() {
   const Board& b = *doc_->board();
   QIcon icon = bullet();
   auto group = [&](const QString& text, const QColor& c, int count) {
@@ -307,14 +335,16 @@ void MessagesPanel::activate(QTreeWidgetItem* it) {
   Vec2 pos{it->data(0, PosX).toDouble(), it->data(0, PosY).toDouble()};
   view_->centerOn(pos, 10);
   // The objects of the message are highlighted.
+  // (the list may be of a moment before: the indices are checked)
   if (QVariant d = it->data(0, DrcIndex); d.isValid()) {
+    if (d.toInt() < 0 || d.toInt() >= int(doc_->drc().size())) return;
     const DrcViolation& v = doc_->drc()[size_t(d.toInt())];
     std::vector<ItemRef> items{v.a};
     if (v.hasB) items.push_back(v.b);
     std::erase_if(items, [](ItemRef r) { return r.index < 0; });
     doc_->setSelection(std::move(items), {});
-  } else if (QVariant n = it->data(0, NetIndex); n.isValid()) {
-    doc_->setHighlightedNet(n.toInt());
+  } else if (QVariant n = it->data(0, NetIndex); n.isValid() && doc_->hasBoard()) {
+    if (n.toInt() >= 0 && n.toInt() < int(doc_->board()->nets.size())) doc_->setHighlightedNet(n.toInt());
   }
 }
 
