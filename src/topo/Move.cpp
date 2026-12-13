@@ -479,8 +479,19 @@ int insertOwner(Topology& t, Owner o, bool lawson) {
   const int owner = int(t.owners.size());
   t.owners.push_back(std::move(o));
   const Owner& O = t.owners[owner];
-  for (LayerMesh& m : t.layers)
+  // The owner's lists on every layer, its clearance among them, before its vertices go in: the edges about a new
+  // vertex are measured as it is put in (they read the clearance of their ends).
+  for (LayerMesh& m : t.layers) {
     if (int(m.ownerVerts.size()) <= owner) m.ownerVerts.resize(owner + 1);
+    if (int(m.ownerClr.size()) <= owner) m.ownerClr.resize(owner + 1, 0);
+    // The clearance its net keeps on the layer: as another owner of the net has it, else the widest known.
+    double clr = 0;
+    for (int oi = 0; oi < owner; ++oi)
+      if (t.owners[oi].net == O.net) { clr = m.ownerClr[oi]; break; }
+    if (clr == 0)
+      for (int oi = 0; oi < owner; ++oi) clr = std::max(clr, m.ownerClr[oi]);
+    m.ownerClr[owner] = clr;
+  }
   std::vector<std::pair<LayerMesh*, int>> made;
   bool ok = true;
   for (LayerMesh& m : t.layers) {
@@ -492,19 +503,11 @@ int insertOwner(Topology& t, Owner o, bool lawson) {
   if (!ok) {
     for (auto [m, v] : made) removeVertex(t, *m, v, lawson);
     t.owners.pop_back();
-    for (LayerMesh& m : t.layers)
+    for (LayerMesh& m : t.layers) {
       if (int(m.ownerVerts.size()) > owner) m.ownerVerts.resize(owner);
+      if (int(m.ownerClr.size()) > owner) m.ownerClr.resize(owner);
+    }
     return -1;
-  }
-  for (LayerMesh& m : t.layers) {
-    if (int(m.ownerClr.size()) <= owner) m.ownerClr.resize(owner + 1, 0);
-    // The clearance its net keeps on the layer: as another owner of the net has it, else the widest known.
-    double clr = 0;
-    for (int oi = 0; oi < owner; ++oi)
-      if (t.owners[oi].net == O.net && oi < int(m.ownerClr.size())) { clr = m.ownerClr[oi]; break; }
-    if (clr == 0)
-      for (double c : m.ownerClr) clr = std::max(clr, c);
-    m.ownerClr[owner] = clr;
   }
   return owner;
 }

@@ -1089,6 +1089,9 @@ TEST(Topo, InsertAndRemoveVertexRoundTrip) {
       if (k % 10 == 0) {
         ASSERT_EQ(t.check(), std::vector<std::string>{}) << "after insert " << k;
         EXPECT_TRUE(t.findCrossings(m).empty()) << "after insert " << k;
+        // The edges about the new vertex measured with its clearance (it was set after they were: read past the
+        // end of the list — F5 aborted in a debug build).
+        EXPECT_EQ(staleCapacities(t), std::vector<std::string>{}) << "after insert " << k;
       }
       ASSERT_TRUE(topo::removeOwner(t, oi, lawson)) << "remove " << k;
       if (k % 10 == 0) ASSERT_EQ(t.check(), std::vector<std::string>{}) << "after remove " << k;
