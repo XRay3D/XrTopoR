@@ -110,6 +110,11 @@ ProgramSettingsDialog::ProgramSettingsDialog(Commands* cmds, QWidget* parent) : 
   auto showUrl = [mcpUrl, this] { mcpUrl->setText(QString("http://127.0.0.1:%1/mcp").arg(mcpPort_->value())); };
   showUrl();
   connect(mcpPort_, &QSpinBox::valueChanged, this, showUrl);
+  mcpToken_ = new QCheckBox(tr("Требовать токен (заголовок Authorization: Bearer)"));
+  mcpToken_->setChecked(AppSettings::mcpTokenRequired());
+  mcpToken_->setToolTip(tr("Токен лежит в файле %1, читать его может только владелец. Он закрывает сервер от других "
+                           "пользователей этого компьютера.").arg(QDir::toNativeSeparators(AppSettings::mcpTokenFile())));
+  mv->addWidget(mcpToken_);
   auto* mnote = new QLabel(tr("<i>Только с этого компьютера (127.0.0.1). Агент открывает, правит и сохраняет файлы; "
                               "каждая его правка отменяется как обычная.</i>"));
   mnote->setWordWrap(true);
@@ -264,6 +269,7 @@ bool ProgramSettingsDialog::applyAndClose() {
   AppSettings::setOpenLastProject(openLast_->isChecked());
   AppSettings::setMcpEnabled(mcpOn_->isChecked());
   AppSettings::setMcpPort(mcpPort_->value());
+  AppSettings::setMcpTokenRequired(mcpToken_->isChecked());
   QSettings s;
   s.setValue("schemes/defaultColor", colorScheme_->currentText());
   s.setValue("schemes/defaultView", viewScheme_->currentText());

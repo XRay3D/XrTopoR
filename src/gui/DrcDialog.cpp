@@ -174,7 +174,7 @@ void DrcDialog::save() const {
   s.setValue("drc/reportPath", reportPath_->text());
 }
 
-int DrcDialog::run(Document* doc, QWidget* parent, std::optional<bool> components) {
+int DrcDialog::run(Document* doc, std::optional<bool> components) {
   if (!doc->hasBoard()) return 0;
   QSettings s;
   DrcOptions o;
@@ -207,8 +207,9 @@ int DrcDialog::run(Document* doc, QWidget* parent, std::optional<bool> component
       for (const QString& a : delayAdvice(*doc->board(), doc->unit(), x)) text += "    " + a + "\n";
     }
     for (auto& x : serpentConflicts(*doc->board())) text += describeSerpentConflict(*doc->board(), x) + "\n";
+    // (in the messages, not a box: the check is also an agent's, and a box would hold its call until someone closed it)
     if (auto r = io::writeFile(s.value("drc/reportPath").toString().toStdString(), text.toStdString()); !r)
-      QMessageBox::warning(parent, QObject::tr("Отчет DRC"), QString::fromStdString(r.error()));
+      doc->addLog({LogMessage::Kind::Warning, QObject::tr("Отчет DRC"), QObject::tr("Отчет DRC не записан: %1").arg(QString::fromStdString(r.error()))});
   }
   int n = int(v.size() + delays.size());
   doc->setDrc(std::move(v));

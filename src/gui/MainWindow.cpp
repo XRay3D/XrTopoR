@@ -183,6 +183,20 @@ mcp::Server* MainWindow::mcpServer() {
 
 bool MainWindow::startMcpHttp(quint16 port, QString* error) {
   if (!mcpHttp_) mcpHttp_ = new mcp::HttpTransport(mcpServer(), this);
+  if (AppSettings::mcpTokenRequired()) {
+    const QString token = AppSettings::mcpToken();
+    if (token.isEmpty()) {  // (a server open to all is not what was asked for)
+      const QString text = tr("MCP-сервер не запущен: не удалось записать токен в %1").arg(AppSettings::mcpTokenFile());
+      doc_->addLog({LogMessage::Kind::Warning, tr("MCP-сервер"), text});
+      showHint(text, 10000);
+      if (error) *error = text;
+      stopMcpHttp();
+      return false;
+    }
+    mcpHttp_->setToken(token.toLatin1());
+  } else {
+    mcpHttp_->setToken({});
+  }
   if (mcpHttp_->listening() && (port == 0 || mcpHttp_->port() == port)) return true;
   if (mcpHttp_->listen(port)) {
     doc_->addLog({LogMessage::Kind::Info, tr("MCP-сервер"), tr("MCP-сервер слушает %1").arg(mcpHttp_->url())});
@@ -1156,7 +1170,10 @@ bool MainWindow::openLastFile() {
   if (!AppSettings::openLastProject()) return false;
   auto recent = AppSettings::recentFiles();
   if (recent.empty() || !QFileInfo::exists(recent.front().path)) return false;
-  return openFile(recent.front().path);
+  if (openFile(recent.front().path)) return true;
+  // A file that does not read is not tried again at the next start (it stays on the disk, and opens by hand).
+  AppSettings::removeRecentFile(recent.front().path);
+  return false;
 }
 
 void MainWindow::open() {
@@ -1351,7 +1368,7 @@ void MainWindow::runDrc() {
   if (!doc_->hasBoard()) return;
   DrcDialog dlg(doc_, this);
   if (dlg.exec() != QDialog::Accepted) return;
-  int n = DrcDialog::run(doc_, this);
+  int n = DrcDialog::run(doc_);
   showHint(tr("DRC: нарушений — %1").arg(n));
 }
 

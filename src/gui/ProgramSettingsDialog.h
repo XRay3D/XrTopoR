@@ -38,6 +38,7 @@ class ProgramSettingsDialog : public QDialog {
   QCheckBox* openLast_;
   QCheckBox* mcpOn_;
   QSpinBox* mcpPort_;
+  QCheckBox* mcpToken_;
   QComboBox* colorScheme_;
   QComboBox* viewScheme_;
   QLineEdit* search_;

@@ -16,6 +16,9 @@ description: Разводка печатных плат в XrTopoR (клоне T
   - в репозитории лежит `.mcp.json` с `http://127.0.0.1:7417/mcp`; вне репозитория:
     `claude mcp add --transport http xrtopor http://127.0.0.1:7417/mcp` (это делает пользователь);
   - клиент, который сам запускает процесс: `xrtopor --mcp-stdio файл` (с `QT_QPA_PLATFORM=offscreen` — без окна).
+  - ответ 401 — включено «Требовать токен»: токен в `~/.config/XrTopoR/XrTopoR/mcp-token` (Linux; путь — в подсказке галочки), клиенту нужен заголовок
+    `Authorization: Bearer <токен>`; в `.mcp.json` — `"headers": {"Authorization": "Bearer ${XRTOPOR_MCP_TOKEN}"}`
+    и переменная окружения с содержимым файла (это настраивает пользователь).
 - Сборка: `~/build/XrTopoR-release/apps/xrtopor`. Без окна (`offscreen`) работают все инструменты, снимок тоже.
 - Свой экземпляр для проверок запускать на отдельном порту, в отдельном `XDG_CONFIG_HOME` из scratchpad, и
   останавливать по PID процесса на этом порту (`ss -ltnp`), не `pkill xrtopor` — там же может работать редактор

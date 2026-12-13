@@ -52,6 +52,13 @@ bool mcpEnabled();
 void setMcpEnabled(bool on);
 int mcpPort();
 void setMcpPort(int port);
+// A token the HTTP server asks for (`Authorization: Bearer <token>`), off unless asked for: it keeps out the processes
+// of other users of the computer (one of the same user reads the file as the client does). The token is made once
+// and kept in a file only its owner reads.
+bool mcpTokenRequired();
+void setMcpTokenRequired(bool on);
+QString mcpTokenFile();
+QString mcpToken();  // made and written if there is none yet; empty if it cannot be
 
 // New releases (gui/UpdateCheck): looked for at start-up unless turned off; a release is announced once.
 bool checkUpdates();

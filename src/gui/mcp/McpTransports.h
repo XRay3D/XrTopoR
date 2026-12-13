@@ -25,6 +25,8 @@ class HttpTransport : public QObject {
   quint16 port() const;
   QString url() const;  // http://127.0.0.1:<port>/mcp
   QString error() const { return error_; }
+  // Non-empty: a request without `Authorization: Bearer <token>` is answered 401.
+  void setToken(const QByteArray& token) { token_ = token; }
 
  private:
   void readFrom(QTcpSocket* s);
@@ -33,6 +35,7 @@ class HttpTransport : public QObject {
   Server* server_;
   QTcpServer* tcp_;
   QString error_;
+  QByteArray token_;
   QHash<QTcpSocket*, QByteArray> buffers_;
 };
 

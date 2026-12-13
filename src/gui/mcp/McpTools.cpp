@@ -1350,7 +1350,7 @@ void Tools::addProcedureTools() {
                   NEED_BOARD;
                   topo::Topology::assignIds(b);
                   Document* doc = w_->document();
-                  DrcDialog::run(doc, w_, a.contains("components") ? std::optional<bool>(a.value("components").toBool()) : std::nullopt);
+                  DrcDialog::run(doc, a.contains("components") ? std::optional<bool>(a.value("components").toBool()) : std::nullopt);
                   QSet<QString> only;
                   for (auto v : a.value("types").toArray()) only.insert(v.toString().toLower());
                   auto wanted = [&](const QString& type) { return only.isEmpty() || only.contains(type); };

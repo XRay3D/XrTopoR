@@ -24,6 +24,7 @@ const char* reason(int status) {
     case 200: return "OK";
     case 202: return "Accepted";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -37,6 +38,14 @@ bool localOrigin(const QByteArray& origin) {
   if (origin.isEmpty() || origin == "null") return origin.isEmpty();
   QString host = QUrl(QString::fromLatin1(origin)).host();
   return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+}
+
+// The token compared in a time that does not tell how much of it was right.
+bool sameToken(const QByteArray& given, const QByteArray& token) {
+  if (given.size() != token.size()) return false;
+  unsigned char diff = 0;
+  for (qsizetype i = 0; i < token.size(); ++i) diff |= uchar(given[i]) ^ uchar(token[i]);
+  return diff == 0;
 }
 
 }  // namespace
@@ -91,6 +100,13 @@ void HttpTransport::readFrom(QTcpSocket* s) {
     reply(s, 403, R"({"error":"origin not allowed"})");
     return;
   }
+  if (!token_.isEmpty()) {
+    const QByteArray auth = headers.value("authorization");
+    if (!auth.toLower().startsWith("bearer ") || !sameToken(auth.mid(7).trimmed(), token_)) {
+      reply(s, 401, R"({"error":"token required"})");
+      return;
+    }
+  }
   if (path != "/mcp" && path != "/") {
     reply(s, 404, {});
     return;
@@ -110,6 +126,7 @@ void HttpTransport::readFrom(QTcpSocket* s) {
 void HttpTransport::reply(QTcpSocket* s, int status, const QByteArray& body, const QByteArray& type) {
   QByteArray head = "HTTP/1.1 " + QByteArray::number(status) + ' ' + reason(status) + "\r\n";
   if (status == 405) head += "Allow: POST\r\n";
+  if (status == 401) head += "WWW-Authenticate: Bearer\r\n";
   if (!body.isEmpty()) head += "Content-Type: " + type + "\r\n";
   head += "Content-Length: " + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n";
   s->write(head + body);

@@ -469,8 +469,8 @@ QString AutorouteWindow::saveVariant(const RoutingVariant& v) {
   b.zones = v.zones;
   QString base = QFileInfo(doc_->path()).completeBaseName();
   QString file = projectDir_() + "/" + base + "_" + QString(v.name).replace(' ', '_') + ".fst";
-  if (auto r = io::saveBoard(b, file.toStdString()); !r) {
-    QMessageBox::warning(this, windowTitle(), QString::fromStdString(r.error()));
+  if (auto r = io::saveBoard(b, file.toStdString()); !r) {  // (in the messages: an agent's variant opened would wait on a box)
+    doc_->addLog({LogMessage::Kind::Warning, tr("Автотрассировка"), tr("Вариант не сохранён: %1").arg(QString::fromStdString(r.error()))});
     return {};
   }
   return file;

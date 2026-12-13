@@ -1,6 +1,10 @@
 #include "gui/AppSettings.h"
 
+#include <QDir>
 #include <QFileInfo>
+#include <QRandomGenerator>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <algorithm>
 #include <QSettings>
 
@@ -130,6 +134,26 @@ bool mcpEnabled() { return QSettings().value("mcp/enabled", false).toBool(); }
 void setMcpEnabled(bool on) { QSettings().setValue("mcp/enabled", on); }
 int mcpPort() { return std::clamp(QSettings().value("mcp/port", kDefaultMcpPort).toInt(), 1, 65535); }
 void setMcpPort(int port) { QSettings().setValue("mcp/port", port); }
+bool mcpTokenRequired() { return QSettings().value("mcp/tokenRequired", false).toBool(); }
+void setMcpTokenRequired(bool on) { QSettings().setValue("mcp/tokenRequired", on); }
+QString mcpTokenFile() { return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/mcp-token"; }
+
+QString mcpToken() {
+  const QString path = mcpTokenFile();
+  if (QFile f(path); f.open(QIODevice::ReadOnly)) {
+    const QString kept = QString::fromLatin1(f.readAll()).trimmed();
+    if (kept.size() >= 32) return kept;
+  }
+  QByteArray bytes(32, Qt::Uninitialized);
+  for (char& c : bytes) c = char(QRandomGenerator::system()->bounded(256));
+  const QString token = QString::fromLatin1(bytes.toHex());
+  QDir().mkpath(QFileInfo(path).absolutePath());
+  QSaveFile f(path);
+  if (!f.open(QIODevice::WriteOnly)) return {};
+  f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);  // (before a byte of it is written)
+  f.write(token.toLatin1() + '\n');
+  return f.commit() ? token : QString();
+}
 
 bool checkUpdates() { return QSettings().value("updates/check", true).toBool(); }
 void setCheckUpdates(bool on) { QSettings().setValue("updates/check", on); }

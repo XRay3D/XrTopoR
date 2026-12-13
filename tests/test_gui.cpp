@@ -5075,6 +5075,13 @@ TEST(Mcp, Http) {
   EXPECT_TRUE(post(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").startsWith("HTTP/1.1 202"));
   EXPECT_TRUE(post(R"({"jsonrpc":"2.0","id":1,"method":"ping"})", "Origin: http://evil.example\r\n").startsWith("HTTP/1.1 403"));
   EXPECT_TRUE(post(R"({"jsonrpc":"2.0","id":1,"method":"ping"})", "Origin: http://localhost:5173\r\n").startsWith("HTTP/1.1 200"));
+  // With a token, a request without it (or with another) is refused.
+  http.setToken("0123456789abcdef0123456789abcdef");
+  const QByteArray ping = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
+  EXPECT_TRUE(post(ping).startsWith("HTTP/1.1 401"));
+  EXPECT_TRUE(post(ping, "Authorization: Bearer 0123456789abcdef0123456789abcdee\r\n").startsWith("HTTP/1.1 401"));
+  EXPECT_TRUE(post(ping, "Authorization: Bearer 0123456789abcdef\r\n").startsWith("HTTP/1.1 401"));
+  EXPECT_TRUE(post(ping, "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n").startsWith("HTTP/1.1 200"));
 }
 
 // The tools on the open design: a connection laid and undone, the autorouter waited for, DRC, Save As — the edits in

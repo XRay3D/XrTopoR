@@ -20,7 +20,7 @@ class DrcDialog : public QDialog {
   explicit DrcDialog(Document* doc, QWidget* parent = nullptr);
   // Runs the checks with the dialog's settings (also used for F9 without the dialog).
   // `components`: the clearance between components checked or not, whatever the settings say (unset: as they say).
-  static int run(Document* doc, QWidget* parent = nullptr, std::optional<bool> components = {});
+  static int run(Document* doc, std::optional<bool> components = {});
 
  private:
   void save() const;
