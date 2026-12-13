@@ -16,6 +16,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMenuBar>
+#include <QLocale>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressDialog>
@@ -56,6 +57,7 @@
 #include "gui/ModeBar.h"
 #include "gui/ProgramSettingsDialog.h"
 #include "gui/ProjectPanel.h"
+#include "gui/Recovery.h"
 #include "gui/ToporConfig.h"
 #include "io/BoardIO.h"
 #include "io/Report.h"
@@ -546,6 +548,7 @@ QDockWidget* MainWindow::addDock(const QString& objectName, const QString& title
 
 void MainWindow::buildDocks() {
   projectPanel_ = new ProjectPanel(doc_, this);
+  recovery_ = new Recovery(doc_, this);
   connect(projectPanel_, &ProjectPanel::openRequested, this, [this](const QString& p) {
     if (maybeSave()) openFile(p);
   });
@@ -1053,7 +1056,19 @@ bool MainWindow::openFile(const QString& path) {
 }
 
 bool MainWindow::openDesign(const QString& file) {
-  auto r = io::loadBoard(file.toStdString());
+  // TopoR's «Восстановление данных»: a copy of unsaved work a crash left, newer than the file, is offered instead.
+  // (Not to an MCP client: the copy stays for the user.)
+  QString from = file;
+  if (const QString copy = recovery_->leftOver(file); !copy.isEmpty() && !quietError_) {
+    const auto answer = QMessageBox::question(
+        this, tr("Восстановление данных"),
+        tr("Работа над «%1» не была сохранена: программа завершилась аварийно. Есть копия, сохранённая автоматически "
+           "%2.\n\nВосстановить её? («Нет» — открыть файл, копия будет удалена.)")
+            .arg(QFileInfo(file).fileName(), QLocale().toString(QFileInfo(copy).lastModified(), QLocale::ShortFormat)));
+    if (answer == QMessageBox::Yes) from = copy;
+    else recovery_->drop(file);
+  }
+  auto r = io::loadBoard(from.toStdString());
   if (!r) {
     warn(tr("Открыть"), QString::fromStdString(r.error()));
     return false;
@@ -1061,8 +1076,19 @@ bool MainWindow::openDesign(const QString& file) {
   // A design with no model of its own that still fits (from another system; a file whose routing was written
   // twice): its model will be built from the tracks, and the tracks lying exactly on another are junk there.
   topo::Topology::assignIds(**r);
-  if (!topo::loadTopology(**r, topo::sidecarPath(file.toStdString()))) (*r)->junkRemoved.twins += edit::removeJunkTracks(**r).twins;
+  auto model = topo::loadTopology(**r, topo::sidecarPath(from.toStdString()));
+  if (!model) (*r)->junkRemoved.twins += edit::removeJunkTracks(**r).twins;
+  const bool recovered = from != file;
+  if (recovered && (*r)->source) (*r)->source->path = QFileInfo(file).absoluteFilePath().toStdString();
   doc_->setBoard(std::move(*r), QFileInfo(file).absoluteFilePath());
+  if (recovered) {
+    // The file's own model is of the file: the copy's is taken.
+    if (model) doc_->setTopology(std::make_unique<topo::Topology>(std::move(*model)));
+    doc_->undoStack()->resetClean();  // unsaved until saved
+    doc_->addLog({LogMessage::Kind::Warning, tr("Документ"),
+                  tr("Восстановлена копия от %1: сохраните дизайн, чтобы записать её в файл.")
+                      .arg(QLocale().toString(QFileInfo(from).lastModified(), QLocale::ShortFormat))});
+  }
   showHint(tr("Открыт %1").arg(file));
   const Board& b = *doc_->board();
   doc_->addLog({LogMessage::Kind::Info, tr("Документ"),

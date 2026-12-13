@@ -116,6 +116,7 @@ if(XR_BUILD_GUI)
     gui/ModeBar.cpp
     gui/ProgramSettingsDialog.cpp
     gui/Project.cpp
+    gui/Recovery.cpp
     gui/ProjectPanel.cpp
     gui/PropertiesPanel.cpp
     gui/Schemes.cpp

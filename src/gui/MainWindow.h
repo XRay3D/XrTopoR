@@ -34,6 +34,7 @@ class AutorouteWindow;
 class DisplayPanel;
 class ModeBar;
 class ProjectPanel;
+class Recovery;
 
 class MainWindow : public QMainWindow {
   Q_OBJECT
@@ -49,6 +50,7 @@ class MainWindow : public QMainWindow {
   // Takes over an installed TopoR's settings (hotkeys, panels, recent projects, start-up).
   bool importToporSettings(const QString& cfg, bool interactive = true);
   Commands* commands() const { return cmds_; }
+  Recovery* recovery() const { return recovery_; }
   BoardView* view() const { return view_; }
   Document* document() const { return doc_; }
 
@@ -146,6 +148,7 @@ class MainWindow : public QMainWindow {
   ModeBar* modeBar_ = nullptr;
   ModeBar* autoBar_ = nullptr;
   ProjectPanel* projectPanel_ = nullptr;
+  Recovery* recovery_ = nullptr;  // the unsaved work kept against a crash
   std::optional<Project> project_;
   DisplayPanel* display_ = nullptr;
   AutorouteWindow* autoroute_ = nullptr;

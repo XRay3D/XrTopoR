@@ -78,6 +78,7 @@
 #include "gui/mcp/McpTools.h"
 #include "gui/mcp/McpTransports.h"
 #include "gui/MessagesPanel.h"
+#include "gui/Recovery.h"
 #include "gui/SignalDialogs.h"
 #include "gui/SignalsPage.h"
 #include "gui/SettingsDialogs.h"
@@ -802,6 +803,98 @@ TEST(Gui, TeardropsToggleIsKeptAndUndone) {
   ASSERT_TRUE(w.openFile(dir.filePath("AMK.fst")));
   EXPECT_TRUE(drops->isChecked());
   EXPECT_GT(w.document()->teardrops().size(), 400u);
+}
+
+// «Восстановление данных»: unsaved work is copied now and then; the copy goes with a normal end, a crash leaves it,
+// and the design opened next is offered it — «Да»: the work as it was, unsaved; «Нет»: the file, the copy gone.
+TEST(Gui, UnsavedWorkRecoveredAfterACrash) {
+  app();
+  QTemporaryDir dir, stash;
+  const QString file = dir.filePath("Arcs.fst");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_04/Arcs_master_f5f7.fst")), file));
+  const QString folder = Recovery::folderOf(file), copy = folder + "/Arcs.fst";
+  size_t vias = 0;
+  {
+    MainWindow w;
+    ASSERT_TRUE(w.openFile(file));
+    Document& doc = *w.document();
+    vias = doc.board()->vias.size();
+    ASSERT_GT(vias, 0u);
+    QSignalSpy written(w.recovery(), &Recovery::written);
+    w.recovery()->writeNow();
+    EXPECT_FALSE(w.recovery()->writing()) << "nothing to write: the design is its file";
+    auto was = doc.beginEdit();
+    doc.board()->vias.pop_back();
+    doc.commitEdit(was, "via");
+    w.recovery()->writeNow();
+    ASSERT_TRUE(written.wait(20000));
+    ASSERT_TRUE(QFileInfo::exists(copy));
+    // Another editor with the design open neither writes nor offers its copy.
+    Document other;
+    Recovery second(&other);
+    EXPECT_TRUE(second.leftOver(file).isEmpty());
+    // What a crash would leave.
+    for (const QFileInfo& f : QDir(folder).entryInfoList(QDir::Files))
+      if (f.fileName() != "lock") ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), stash.filePath(f.fileName())));
+  }
+  EXPECT_FALSE(QFileInfo::exists(folder)) << "a normal end takes the copy away";
+  auto crash = [&] {
+    QDir().mkpath(folder);
+    for (const QFileInfo& f : QDir(stash.path()).entryInfoList(QDir::Files)) {
+      QFile::remove(folder + "/" + f.fileName());
+      ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), folder + "/" + f.fileName()));
+    }
+    QFile c(copy);
+    ASSERT_TRUE(c.open(QIODevice::ReadWrite));
+    c.setFileTime(QFileInfo(file).lastModified().addSecs(60), QFileDevice::FileModificationTime);
+  };
+  auto answer = [](QMessageBox::StandardButton b) {
+    QTimer::singleShot(0, [b] {
+      auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+      ASSERT_TRUE(box);
+      EXPECT_EQ(box->windowTitle(), "Восстановление данных");
+      box->button(b)->click();
+    });
+  };
+  crash();
+  {
+    MainWindow w;
+    answer(QMessageBox::Yes);
+    ASSERT_TRUE(w.openFile(file));
+    Document& doc = *w.document();
+    EXPECT_EQ(doc.board()->vias.size(), vias - 1);
+    EXPECT_EQ(doc.path(), QFileInfo(file).absoluteFilePath());
+    EXPECT_FALSE(doc.undoStack()->isClean()) << "unsaved until saved";
+    EXPECT_TRUE(QFileInfo::exists(copy)) << "kept until saved";
+    ASSERT_TRUE(w.saveAs(file));
+    EXPECT_FALSE(QFileInfo::exists(copy));
+    auto saved = io::loadBoard(file.toStdString());
+    ASSERT_TRUE(saved);
+    EXPECT_EQ((*saved)->vias.size(), vias - 1);
+  }
+  // A copy older than the file (saved since) is not offered.
+  crash();
+  {
+    QFile c(copy);
+    ASSERT_TRUE(c.open(QIODevice::ReadWrite));
+    c.setFileTime(QFileInfo(file).lastModified().addSecs(-60), QFileDevice::FileModificationTime);
+  }
+  {
+    MainWindow w;
+    ASSERT_TRUE(w.openFile(file));  // (no question: one would hold the test)
+    EXPECT_TRUE(w.document()->undoStack()->isClean());
+    EXPECT_FALSE(QFileInfo::exists(copy));
+  }
+  // «Нет»: the file as it is, the copy gone.
+  crash();
+  {
+    MainWindow w;
+    answer(QMessageBox::No);
+    ASSERT_TRUE(w.openFile(file));
+    EXPECT_EQ(w.document()->board()->vias.size(), vias - 1) << "(the file was saved with it)";
+    EXPECT_TRUE(w.document()->undoStack()->isClean());
+    EXPECT_FALSE(QFileInfo::exists(copy));
+  }
 }
 
 // «Инструменты > Восстановить дифф. пары проводников» with TopoR's three messages: no differential signals; none
