@@ -3621,6 +3621,29 @@ TEST(Gui, SceneHasARecordAnObject) {
   EXPECT_EQ(r::count_if(s.arcs, [&](const gl::ArcRec& a) { return a.cx == nm(20) && a.halfSweep > 3.14f; }), 1) << "the rim: its circle, no fill";
 }
 
+// «Цвета цепей»: a wire drawn in its net's colour, which follows the colour changed and the net renamed.
+TEST(Gui, WiresInTheirNetsColours) {
+  RouteBoard f;
+  XR_NEEDS_GL(f.view);
+  f.wire(RouteBoard::mm(20, 15), RouteBoard::mm(30, 15)).width = mmToNm(2);
+  DisplayControl& d = f.doc.display();
+  d.colorNets = d.colorizeWire = true;
+  d.netColors = {{"N", 0xff0000}};
+  f.doc.invalidate();
+  auto like = [](QColor a, QColor b) { return std::abs(a.red() - b.red()) <= 2 && std::abs(a.green() - b.green()) <= 2 && std::abs(a.blue() - b.blue()) <= 2; };
+  auto onWire = [&] {
+    f.view.refresh();
+    return f.view.picture().pixelColor(f.at(RouteBoard::mm(25, 15)));
+  };
+  EXPECT_TRUE(like(onWire(), QColor(0xff, 0, 0))) << onWire().name().toStdString();
+  d.netColors = {{"N", 0x00ff00}};
+  EXPECT_TRUE(like(onWire(), QColor(0, 0xff, 0))) << onWire().name().toStdString();
+  auto before = f.doc.beginEdit();
+  f.b->nets[size_t(f.n)].name = "M";
+  f.doc.commitEdit(before, "rename");
+  EXPECT_TRUE(like(onWire(), f.doc.layerColor(f.top))) << "no colour of its own now";
+}
+
 // An arc on the screen is the arc: far in, the copper ends at the radius and half the width from the centre at any
 // angle, its ends are round, and nothing is drawn of the circle beyond the sweep.
 TEST(Gui, ArcsAreDrawnAsArcs) {

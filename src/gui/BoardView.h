@@ -232,6 +232,22 @@ class BoardView : public QOpenGLWidget {
   void frameNow();
   void drawLabels(QPainter& p);
   std::optional<QColor> netColor(int net, bool enabledForKind) const;
+  // What every object of a scene asks: the nets' colours by number (by name they were a search of the list for each
+  // one), the settings of the wires (by name in a map, a string made for each). Made ready before a scene is built.
+  struct SceneLookups {
+    quint64 revision = ~quint64(0);
+    std::vector<NetColor> colorsFrom;
+    std::vector<std::optional<QRgb>> netColors;
+    bool thin = false, flexFix = true;
+    QColor background;
+  };
+  mutable SceneLookups lookups_;
+  struct LabelPads {
+    quint64 revision = ~quint64(0);
+    size_t count = 0;
+    double largest = 0;  // the largest of the pads' smaller sides, nm
+  } labelPads_;
+  void prepareScene() const;
   bool componentVisible(int ci) const;
   // A text is shown with «Тексты», a component's label with its component and «Ярлыки» of its kind.
   bool textShown(const Text& t) const;

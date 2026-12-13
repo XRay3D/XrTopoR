@@ -16,6 +16,7 @@ struct LayerDisplay {
 };
 
 struct NetColor {
+  bool operator==(const NetColor&) const = default;
   std::string net;
   uint32_t color = 0xff0000;
 };

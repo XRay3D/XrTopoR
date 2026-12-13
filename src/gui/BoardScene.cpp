@@ -38,17 +38,14 @@ constexpr gl::Stroke kHair{0, 0.5f};  // a line one pixel wide
 
 // A wire: as wide as it is, or a pixel in the thin-wire mode.
 void BoardView::sceneTrack(gl::SceneBuilder& sb, const Track& t, const QColor& c) const {
-  const bool thin = doc_->display().flag("showThinWires", false);
-  sb.track(t, thin ? kHair : gl::Stroke{double(t.width) / 2}, col(c));
+  sb.track(t, lookups_.thin ? kHair : gl::Stroke{double(t.width) / 2}, col(c));
 }
 
 // The flexible fixation («гибкая фиксация»): a dashed centre line in the background's colour over the wire (over a
 // thin one the line itself comes out dashed).
 void BoardView::sceneFlexFix(gl::SceneBuilder& sb, const Track& t) const {
-  const DisplayControl& d = doc_->display();
-  if (!doc_->board()->flexFixed(t.net) || !d.flag("showFlexFix")) return;
-  const bool thin = d.flag("showThinWires", false);
-  sb.track(t, thin ? gl::Stroke{0, 0.5f, 0, -2} : gl::Stroke{double(t.width) / 6, 0, 1, -2}, col(doc_->color("background", 0x030b10)));
+  if (!lookups_.flexFix || !doc_->board()->flexFixed(t.net)) return;
+  sb.track(t, lookups_.thin ? gl::Stroke{0, 0.5f, 0, -2} : gl::Stroke{double(t.width) / 6, 0, 1, -2}, col(lookups_.background));
 }
 
 // The lines as the board lays them out (Board::textLayout), each in the style's font with its cell (ascent and
@@ -224,6 +221,7 @@ void BoardView::sceneLayer(gl::SceneBuilder& sb, LayerId l) const {
 void BoardView::buildBoardScene(gl::SceneData& out) const {
   out.clear();
   if (!doc_->hasBoard()) return;
+  prepareScene();
   gl::SceneBuilder sb(out);
   const Board& b = *doc_->board();
   const DisplayControl& d = doc_->display();
@@ -318,6 +316,7 @@ void BoardView::buildBoardScene(gl::SceneData& out) const {
 void BoardView::buildHighlightScene(gl::SceneData& out) const {
   out.clear();
   if (!doc_->hasBoard()) return;
+  prepareScene();
   gl::SceneBuilder sb(out);
   const Board& b = *doc_->board();
   const DisplayControl& d = doc_->display();
@@ -403,6 +402,7 @@ void BoardView::buildHighlightScene(gl::SceneData& out) const {
 void BoardView::buildOverlayScene(gl::SceneData& out) const {
   out.clear();
   if (!doc_->hasBoard()) return;
+  prepareScene();
   gl::SceneBuilder sb(out);
   const Board& b = *doc_->board();
   if (mode_ == Mode::Select)

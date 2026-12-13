@@ -20,6 +20,7 @@
 #include <map>
 #include <numeric>
 #include <ranges>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "core/Parallel.h"
@@ -534,12 +535,26 @@ void BoardView::drawTools(QPainter& p) {
 }
 
 // Special colour of a net («Цепи» tab), if any and enabled for this kind of object.
-std::optional<QColor> BoardView::netColor(int net, bool enabledForKind) const {
+void BoardView::prepareScene() const {
   const DisplayControl& d = doc_->display();
-  if (net < 0 || !d.colorNets || !enabledForKind) return std::nullopt;
-  const std::string& name = doc_->board()->nets[net].name;
-  for (auto& nc : d.netColors)
-    if (nc.net == name) return QColor::fromRgb(QRgb(nc.color));
+  SceneLookups& s = lookups_;
+  s.thin = d.flag("showThinWires", false);
+  s.flexFix = d.flag("showFlexFix");
+  s.background = doc_->color("background", 0x030b10);
+  const Board& b = *doc_->board();
+  if (s.revision == doc_->revision() && s.colorsFrom == d.netColors && s.netColors.size() == b.nets.size()) return;
+  s.revision = doc_->revision();
+  s.colorsFrom = d.netColors;
+  std::unordered_map<std::string_view, QRgb> byName;
+  for (const NetColor& nc : d.netColors) byName.try_emplace(nc.net, QRgb(nc.color));  // (the first of a name, as before)
+  s.netColors.assign(b.nets.size(), std::nullopt);
+  for (size_t n = 0; n < b.nets.size(); ++n)
+    if (auto it = byName.find(b.nets[n].name); it != byName.end()) s.netColors[n] = it->second;
+}
+
+std::optional<QColor> BoardView::netColor(int net, bool enabledForKind) const {
+  if (net < 0 || !doc_->display().colorNets || !enabledForKind || net >= int(lookups_.netColors.size())) return std::nullopt;
+  if (const auto& c = lookups_.netColors[size_t(net)]) return QColor::fromRgb(*c);
   return std::nullopt;
 }
 
@@ -590,10 +605,22 @@ void BoardView::drawLabels(QPainter& p) {
   }
   // Pin names and nets inside pads big enough on screen.
   bool names = d.flag("showPinsName"), nets = d.flag("showPinsNet");
-  if (names || nets) {
+  // (none is big enough when the largest is not: the pads in view are asked of the index only when one may be)
+  if (labelPads_.revision != doc_->revision() || labelPads_.count != b.pads.size()) {
+    labelPads_ = {doc_->revision(), b.pads.size(), 0};
+    for (const Pad& pad : b.pads) labelPads_.largest = std::max(labelPads_.largest, double(std::min(pad.shape.w, pad.shape.h)));
+  }
+  if ((names || nets) && px(labelPads_.largest) >= 14) {
     const LayerMask vis = visibleCopper();
     const QColor nameColor = doc_->color("pinsName", 0xbad3ef), netColor = doc_->color("pinsNet", 0xbad3ef);
-    for (auto& pad : b.pads) {
+    std::vector<int> inView;
+    doc_->index().query(view, vis, [&](ItemRef r) {
+      if (r.type == ItemType::Pad) inView.push_back(r.index);
+    });
+    r::sort(inView);  // (in the board's order, as before: one label over another the same way)
+    inView.erase(std::unique(inView.begin(), inView.end()), inView.end());
+    for (int pi : inView) {
+      const Pad& pad = b.pads[size_t(pi)];
       double size = px(double(std::min(pad.shape.w, pad.shape.h)));
       if (size < 14 || !(pad.copper & vis) || !view.intersects(padBox(pad))) continue;
       if (pad.component >= 0 && !componentVisible(pad.component)) continue;
