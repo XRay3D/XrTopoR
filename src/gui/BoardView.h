@@ -331,6 +331,16 @@ class BoardView : public QOpenGLWidget {
   QPointF cyclePos_{-1e9, -1e9};
   std::vector<ItemRef> cycleSkipItems_;
   std::vector<int> cycleSkipComps_;
+  // What a click looks for besides the index, kept until the board changes (the document's revision) or the layers
+  // shown do: the components' frames by their visible drawings, the texts' boxes (laid out with their fonts).
+  struct PickCache {
+    quint64 revision = ~quint64(0);
+    std::vector<char> shown;
+    std::vector<BBox> components;
+    std::vector<std::array<Vec2, 4>> texts;
+  };
+  mutable PickCache pickCache_;
+  const PickCache& pickCache() const;
   bool cyclePending_ = false;
   void cycleTook(const Pick& pk);
   bool placing_ = false;                // a pasted fragment follows the cursor

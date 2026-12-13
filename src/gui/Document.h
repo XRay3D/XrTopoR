@@ -102,6 +102,7 @@ class Document : public QObject {
   Q_OBJECT
  public:
   explicit Document(QObject* parent = nullptr);
+  static constexpr int kUndoLimit = 300;  // steps of undo kept (each holds the parts of the board its edit changed)
 
   Board* board() const { return board_.get(); }
   bool hasBoard() const { return board_ != nullptr; }
@@ -158,8 +159,9 @@ class Document : public QObject {
   std::expected<void, std::string> saveTopologyFile(const QString& boardPath);
 
   // Selection
-  std::vector<ItemRef> selectedItems() const { return selection_; }
-  std::vector<int> selectedComponents() const { return selComponents_; }
+  // (references: a loop over them must not change the selection)
+  const std::vector<ItemRef>& selectedItems() const { return selection_; }
+  const std::vector<int>& selectedComponents() const { return selComponents_; }
   void setSelection(std::vector<ItemRef> items, std::vector<int> comps);
   void clearSelection() { setSelection({}, {}); }
   bool itemExists(ItemRef r) const;  // the item a reference names is there (its index within its list)
@@ -193,6 +195,7 @@ class Document : public QObject {
  signals:
   void boardReplaced();
   void boardChanged();
+  void highlightChanged();  // the nets lit (the board's marks; the properties stay as they are)
   void selectionChanged();
   void layersChanged();
   void drcChanged();

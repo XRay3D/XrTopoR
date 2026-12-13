@@ -140,6 +140,7 @@ struct Serpent {
 // conductors (Track::zip naming this) lie at offset() either side of it. pSide: on which side of the axis
 // the positive net's conductor runs, +1 left of the travel from the first piece's start, -1 right.
 struct ZippedWire {
+  bool operator==(const ZippedWire&) const = default;  // (an undo step keeps only the lists its edit changed)
   bool fixed = false;
   LayerId layer = 0;
   int pair = -1;  // into HiSpeed::diffSignals

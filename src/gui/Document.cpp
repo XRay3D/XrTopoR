@@ -19,25 +19,77 @@ namespace xr::gui {
 
 namespace {
 
+// The parts of a snapshot, each with its place on the board. An undo step keeps of its two snapshots only the parts
+// its edit changed: the rest is the board's as it is whenever the step is taken back or done again (the steps go in
+// their order), and a step that moved one via does not hold the board twice.
+struct Part {
+  bool (*same)(const EditSnapshot&, const EditSnapshot&);
+  void (*drop)(EditSnapshot&);
+  void (*put)(const EditSnapshot&, Board&);
+};
+
+template <auto S, auto B>
+constexpr Part part() {
+  return {[](const EditSnapshot& x, const EditSnapshot& y) { return x.*S == y.*S; },
+          [](EditSnapshot& x) { x.*S = std::remove_cvref_t<decltype(x.*S)>{}; },  // (moved from: the memory goes)
+          [](const EditSnapshot& x, Board& b) { b.*B = x.*S; }};
+}
+
+const Part kParts[] = {
+    part<&EditSnapshot::components, &Board::components>(), part<&EditSnapshot::pads, &Board::pads>(),
+    part<&EditSnapshot::tracks, &Board::tracks>(),         part<&EditSnapshot::vias, &Board::vias>(),
+    part<&EditSnapshot::zones, &Board::zones>(),           part<&EditSnapshot::keepouts, &Board::keepouts>(),
+    part<&EditSnapshot::texts, &Board::texts>(),           part<&EditSnapshot::graphics, &Board::graphics>(),
+    part<&EditSnapshot::outline, &Board::outline>(),
+    {[](const EditSnapshot& x, const EditSnapshot& y) { return x.nets == y.nets; },
+     [](EditSnapshot& x) { x.nets = {}; },
+     [](const EditSnapshot& x, Board& b) {
+       b.nets = x.nets;
+       b.rebuildNetIndex();  // (nets taken out or put back: a name is looked up under its number of this state)
+     }},
+    part<&EditSnapshot::padstacks, &Board::padstacks>(),   part<&EditSnapshot::textStyles, &Board::textStyles>(),
+    part<&EditSnapshot::zips, &Board::zips>(),             part<&EditSnapshot::settings, &Board::settings>(),
+    part<&EditSnapshot::serpents, &Board::serpents>(),     part<&EditSnapshot::hispeed, &Board::hispeed>(),
+    part<&EditSnapshot::rules, &Board::rules>(),
+    {[](const EditSnapshot& x, const EditSnapshot& y) { return x.placement == y.placement; },
+     [](EditSnapshot& x) { x.placement = {}; },
+     [](const EditSnapshot& x, Board& b) {
+       for (size_t l = 0; l < b.layers.size() && l < x.placement.size(); ++l) b.layers[l].placement = x.placement[l];
+     }},
+};
+static_assert(std::size(kParts) <= 32);
+
 class SnapshotCommand : public QUndoCommand {
  public:
   SnapshotCommand(Document* doc, EditSnapshot before, EditSnapshot after, const QString& title)
-      : QUndoCommand(title), doc_(doc), before_(std::move(before)), after_(std::move(after)) {}
-  void undo() override { apply(before_, after_); }
+      : QUndoCommand(title), doc_(doc), before_(std::move(before)), after_(std::move(after)), rules_(before_.rulesDiffer(after_)) {
+    for (size_t i = 0; i < std::size(kParts); ++i) {
+      if (!kParts[i].same(before_, after_)) {
+        changed_ |= 1u << i;
+        continue;
+      }
+      kParts[i].drop(before_);
+      kParts[i].drop(after_);
+    }
+  }
+  void undo() override { apply(before_); }
   void redo() override {
     if (first_) {  // the edit is already applied when the command is pushed
       first_ = false;
       return;
     }
-    apply(after_, before_);
+    apply(after_);
   }
 
  private:
-  void apply(const EditSnapshot& s, const EditSnapshot& from) {
+  void apply(const EditSnapshot& s) {
     if (!doc_->hasBoard()) return;
-    s.apply(*doc_->board());
-    if (s.rulesDiffer(from)) {  // a net taken out or put back, the rules or the signals other: compiled again
-      if (doc_->board()->rules) compileRules(*doc_->board());
+    Board& b = *doc_->board();
+    const EditSnapshot from = EditSnapshot::take(b);  // the board the model matched
+    for (size_t i = 0; i < std::size(kParts); ++i)
+      if (changed_ & (1u << i)) kParts[i].put(s, b);
+    if (rules_) {  // a net taken out or put back, the rules or the signals other: compiled again
+      if (b.rules) compileRules(b);
       doc_->invalidateModel();
     }
     doc_->invalidate();
@@ -47,12 +99,17 @@ class SnapshotCommand : public QUndoCommand {
   }
   Document* doc_;
   EditSnapshot before_, after_;
+  bool rules_;
+  uint32_t changed_ = 0;
   bool first_ = true;
 };
 
 }  // namespace
 
-Document::Document(QObject* parent) : QObject(parent) { installTextMeasure(); }
+Document::Document(QObject* parent) : QObject(parent) {
+  installTextMeasure();
+  undo_.setUndoLimit(kUndoLimit);
+}
 
 void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   board_ = std::move(b);
@@ -282,7 +339,7 @@ void Document::setHighlightedNets(std::vector<int> nets) {
   std::erase(nets, kNoNet);
   if (nets == highlightNets_) return;
   highlightNets_ = std::move(nets);
-  emit selectionChanged();
+  emit highlightChanged();
 }
 
 void Document::setDrc(std::vector<DrcViolation> v) {

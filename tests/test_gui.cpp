@@ -7138,6 +7138,45 @@ TEST(Gui, ClusterDialogLinksOfTwoNets) {
   EXPECT_TRUE(dlg.cluster().pinPairs.empty());
 }
 
+// Steps of undo in different parts of the board (a via, a width, a net's name), taken back and done again in turn:
+// each step keeps only what its edit changed, the rest is the board's as it is.
+TEST(Gui, UndoStepsOfDifferentParts) {
+  Fixture f("astable.kicad_pcb");
+  ASSERT_FALSE(f.b().tracks.empty());
+  auto state = [&] {
+    const Board& b = f.b();
+    return std::tuple{b.tracks, b.vias, b.nets, b.components};
+  };
+  auto e = f.doc.beginEdit();  // (it gives the tracks their ids)
+  const auto s0 = state();
+  f.doc.board()->vias.push_back(Via{});
+  f.doc.board()->vias.back().pos = {mmToNm(1), mmToNm(1)};
+  f.doc.board()->vias.back().diameter = mmToNm(0.6);
+  f.doc.board()->vias.back().drill = mmToNm(0.3);
+  f.doc.commitEdit(e, "via");
+  const auto s1 = state();
+  e = f.doc.beginEdit();
+  f.doc.board()->tracks[0].width += mmToNm(0.1);
+  f.doc.commitEdit(e, "width");
+  const auto s2 = state();
+  e = f.doc.beginEdit();
+  f.doc.board()->nets[0].name += "_x";
+  f.doc.commitEdit(e, "net");
+  const auto s3 = state();
+  QUndoStack& u = *f.doc.undoStack();
+  u.undo();
+  EXPECT_TRUE(state() == s2);
+  u.undo();
+  EXPECT_TRUE(state() == s1);
+  u.undo();
+  EXPECT_TRUE(state() == s0);
+  u.redo();
+  EXPECT_TRUE(state() == s1);
+  u.redo();
+  u.redo();
+  EXPECT_TRUE(state() == s3);
+}
+
 // A selection naming items that are not there (a DRC message, a search result kept from before an edit) selects
 // only those that are.
 TEST(Gui, SelectionOfItemsThatAreGone) {

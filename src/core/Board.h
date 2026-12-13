@@ -52,6 +52,7 @@ struct NetClass {
 };
 
 struct Net {
+  bool operator==(const Net&) const = default;  // (an undo step keeps only the lists its edit changed)
   std::string name;
   int netClass = 0;
   // TopoR's flexible fixation («гибкая фиксация»): the net's topology is fixed — which way its wires go round
@@ -114,6 +115,7 @@ enum class CornerHandling : std::uint8_t { None, Rounding, Chamfer };
 enum PadCorner : std::uint8_t { kCornerLB = 1, kCornerRB = 2, kCornerRT = 4, kCornerLT = 8, kCornersAll = 15 };
 
 struct PadShape {
+  bool operator==(const PadShape&) const = default;
   PadShapeKind kind = PadShapeKind::Circle;
   Coord w = 0, h = 0;      // full size
   double rratio = 0;       // RoundRect corner radius = rratio * min(w, h)
@@ -164,6 +166,7 @@ struct Padstack {
 };
 
 struct Pad {
+  bool operator==(const Pad&) const = default;  // (an undo step keeps only the lists its edit changed)
   std::string number;
   int component = -1;
   int net = kNoNet;
@@ -201,6 +204,7 @@ enum class GraphicKind { Line, Arc, Circle, Rect, Poly };
 // A drawn figure: a board outline's piece, a detail, a keepout's figure, a copper area's shape. Rectangles and
 // circles stay what they are (TopoR edits them as such); a polygon's sides may be arcs, as TopoR's contours.
 struct Graphic {
+  bool operator==(const Graphic&) const = default;  // (an undo step keeps only the lists its edit changed)
   GraphicKind kind = GraphicKind::Line;
   LayerId layer = -1;
   Vec2 a, b, m;           // Line: a-b; Arc: a (start), m (mid), b (end); Circle: a centre, b on circle; Rect: a-b
@@ -247,6 +251,7 @@ struct Attribute {
 };
 
 struct Component {
+  bool operator==(const Component&) const = default;  // (an undo step keeps only the lists its edit changed)
   std::string ref;
   std::string value;
   std::string footprint;
@@ -263,6 +268,7 @@ struct Component {
 };
 
 struct Track {
+  bool operator==(const Track&) const = default;  // (an undo step keeps only the lists its edit changed)
   Point a, b;
   std::optional<Point> mid;  // set for arcs (KiCad-style start/mid/end)
   Coord width = 0;
@@ -279,6 +285,7 @@ struct Track {
 };
 
 struct Via {
+  bool operator==(const Via&) const = default;  // (an undo step keeps only the lists its edit changed)
   Point pos;
   Coord diameter = 0;
   Coord drill = 0;
@@ -293,12 +300,14 @@ enum class PadConnection { Thermal, Solid, None };
 
 // How a copper area joins the pads (or the vias) of its net.
 struct ZoneThermal {
+  bool operator==(const ZoneThermal&) const = default;
   PadConnection connection = PadConnection::Thermal;
   Coord gap = 0, spoke = 0;  // the barrier and the spokes; 0: the fill's default
   double angle = 0;          // of the spokes, degrees from the pad's axes (TopoR's 45)
 };
 
 struct Zone {
+  bool operator==(const Zone&) const = default;  // (an undo step keeps only the lists its edit changed)
   int net = kNoNet;
   LayerId layer = 0;
   std::string name;
@@ -332,6 +341,7 @@ struct Zone {
 // cutout of every copper area there) —, a placement keepout keeps components off a side. Its shape is a closed
 // figure (an area: a polygon, a rectangle, a disc) or open lines, arcs and circles (a barrier wires may not cross).
 struct Keepout {
+  bool operator==(const Keepout&) const = default;  // (an undo step keeps only the lists its edit changed)
   enum class Role { Route, Place } role = Role::Route;
   bool wires = true, vias = true;  // routing: what is kept out
   bool pour = false;               // routing: the pours only (wires and vias then false)
@@ -360,6 +370,7 @@ struct TextStyle {
 enum class TextAlign { LT, CT, RT, LM, CM, RM, LB, CB, RB };
 
 struct Text {
+  bool operator==(const Text&) const = default;  // (an undo step keeps only the lists its edit changed)
   std::string text;  // lines parted by "\n" (TopoR writes "\r\n")
   Vec2 pos;
   double angle = 0;  // degrees, counter-clockwise on screen

@@ -20,6 +20,7 @@
 #include <map>
 #include <numeric>
 #include <ranges>
+#include <unordered_set>
 
 #include "core/Parallel.h"
 #include "core/Prof.h"
@@ -64,6 +65,7 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
   });
   // The selection and the DRC's marks are a scene of their own: the board's stays as it is.
   connect(doc_, &Document::selectionChanged, this, &BoardView::refreshMarks);
+  connect(doc_, &Document::highlightChanged, this, &BoardView::refreshMarks);
   connect(doc_, &Document::appearanceChanged, this, qOverload<>(&QWidget::update));
   connect(doc_, &Document::layersChanged, this, [this] {
     // The 45° routing mode follows «Привязка к углу» of the display settings.
@@ -256,6 +258,24 @@ Vec2 BoardView::snapped(Vec2 w) const {
   return {std::round(w.x / d.gridX) * d.gridX, std::round(w.y / d.gridY) * d.gridY};
 }
 
+const BoardView::PickCache& BoardView::pickCache() const {
+  const Board& b = *doc_->board();
+  std::vector<char> shown(b.layers.size());
+  for (LayerId l = 0; l < LayerId(b.layers.size()); ++l) shown[size_t(l)] = layerVisible(l);
+  PickCache& c = pickCache_;
+  if (c.revision == doc_->revision() && c.shown == shown && c.components.size() == b.components.size() &&
+      c.texts.size() == b.texts.size())
+    return c;
+  c.revision = doc_->revision();
+  c.shown = std::move(shown);
+  c.components.resize(b.components.size());
+  for (int ci = 0; ci < int(b.components.size()); ++ci)
+    c.components[size_t(ci)] = componentBounds(b, ci, [&](LayerId l) { return l >= 0 && l < LayerId(c.shown.size()) && c.shown[size_t(l)]; });
+  c.texts.resize(b.texts.size());
+  for (size_t i = 0; i < b.texts.size(); ++i) c.texts[i] = b.textBox(b.texts[i]);
+  return c;
+}
+
 BoardView::Pick BoardView::pick(QPointF screen) const {
   Pick pk;
   if (!doc_->hasBoard()) return pk;
@@ -318,11 +338,12 @@ BoardView::Pick BoardView::pick(QPointF screen) const {
     }
     return pk;
   }
+  const PickCache& cache = pickCache();
   // Texts in their box; keepouts and board drawings (outline, details) near their lines.
   if (filter & SelTexts)
     for (int i = int(b.texts.size()) - 1; i >= 0; --i) {
       const Text& t = b.texts[i];
-      auto c = b.textBox(t);
+      const auto& c = cache.texts[size_t(i)];
       if (layerVisible(t.layer) && textShown(t) && pointInPolygon(w, {c.begin(), c.end()}) && !passed({ItemType::Text, i})) {
         pk.item = ItemRef{ItemType::Text, i};
         return pk;
@@ -366,7 +387,7 @@ BoardView::Pick BoardView::pick(QPointF screen) const {
   if ((filter & SelComponents) && d.flag("showComponents"))
     for (int ci = 0; ci < int(b.components.size()); ++ci) {
       if (!componentVisible(ci) || r::contains(cycleSkipComps_, ci)) continue;
-      BBox bb = componentBounds(b, ci, [&](LayerId l) { return l >= 0 && layerVisible(l); });
+      const BBox& bb = cache.components[size_t(ci)];
       if (bb.valid() && bb.inflated(tol).contains(b.components[ci].toLocal(w))) {
         pk.component = ci;
         return pk;
@@ -877,6 +898,29 @@ void BoardView::clickSelect(const Pick& pk, Qt::KeyboardModifiers mods) {
   doc_->setSelection(std::move(items), std::move(comps));
 }
 
+namespace {
+
+// Items without repeats in the order they came: the list with a set beside it (a search of the list for each one was
+// quadratic in a frame over the whole board).
+class ItemList {
+ public:
+  explicit ItemList(std::vector<ItemRef> start = {}) {
+    for (ItemRef r : start) add(r);
+  }
+  static uint64_t key(ItemRef r) { return uint64_t(uint32_t(r.type)) << 32 | uint32_t(r.index); }
+  bool contains(ItemRef r) const { return seen_.contains(key(r)); }
+  void add(ItemRef r) {
+    if (seen_.insert(key(r)).second) items_.push_back(r);
+  }
+  std::vector<ItemRef> take() { return std::move(items_); }
+
+ private:
+  std::vector<ItemRef> items_;
+  std::unordered_set<uint64_t> seen_;
+};
+
+}  // namespace
+
 void BoardView::selectInFrame(QRectF screenRect, bool crossing, bool add) {
   const Board& b = *doc_->board();
   const DisplayControl& d = doc_->display();
@@ -890,11 +934,12 @@ void BoardView::selectInFrame(QRectF screenRect, bool crossing, bool add) {
     if (crossing) return bb.intersects(box);
     return box.contains({bb.minX, bb.minY}) && box.contains({bb.maxX, bb.maxY});
   };
-  auto items = add ? doc_->selectedItems() : std::vector<ItemRef>{};
-  auto comps = add ? doc_->selectedComponents() : std::vector<int>{};
-  auto addItem = [&](ItemRef r) {
-    if (!r::contains(items, r)) items.push_back(r);
-  };
+  ItemList items(add ? doc_->selectedItems() : std::vector<ItemRef>{});
+  std::vector<int> comps = add ? doc_->selectedComponents() : std::vector<int>{};
+  std::vector<char> compTaken(b.components.size(), 0);
+  for (int c : comps)
+    if (c >= 0 && c < int(compTaken.size())) compTaken[size_t(c)] = 1;
+  auto addItem = [&](ItemRef r) { items.add(r); };
   if ((filter & SelWires) && d.flag("showWires"))
     for (int i = 0; i < int(b.tracks.size()); ++i)
       if (layerVisible(b.tracks[i].layer) && hit(itemBBox(b, {ItemType::Track, i}))) addItem({ItemType::Track, i});
@@ -912,7 +957,10 @@ void BoardView::selectInFrame(QRectF screenRect, bool crossing, bool add) {
       if (!componentVisible(ci)) continue;
       BBox bb;
       for (int pi : b.components[ci].pads) bb.add(b.pads[pi].shapeGeom().bbox());
-      if (hit(bb) && !r::contains(comps, ci)) comps.push_back(ci);
+      if (hit(bb) && !compTaken[size_t(ci)]) {
+        compTaken[size_t(ci)] = 1;
+        comps.push_back(ci);
+      }
     }
   if (filter & SelTexts)
     for (int i = 0; i < int(b.texts.size()); ++i)
@@ -930,7 +978,7 @@ void BoardView::selectInFrame(QRectF screenRect, bool crossing, bool add) {
       if (box.contains({bb.minX, bb.minY}) && box.contains({bb.maxX, bb.maxY})) addItem({ItemType::Detail, i});
     }
   }
-  doc_->setSelection(std::move(items), std::move(comps));
+  doc_->setSelection(items.take(), std::move(comps));
 }
 
 std::vector<ItemRef> BoardView::wireOf(int track) const {
@@ -1022,28 +1070,29 @@ std::vector<ItemRef> BoardView::wireOf(int track) const {
 
 void BoardView::selectWire() {
   if (!doc_->hasBoard()) return;
-  std::vector<ItemRef> items;
+  ItemList items;
   for (ItemRef r : doc_->selectedItems())
-    if (r.type == ItemType::Track)
-      for (ItemRef w : wireOf(r.index))
-        if (!r::contains(items, w)) items.push_back(w);
-  if (!items.empty()) doc_->setSelection(std::move(items), {});
+    if (r.type == ItemType::Track && !items.contains(r))  // (a track of a wire taken already: the same wire)
+      for (ItemRef w : wireOf(r.index)) items.add(w);
+  if (std::vector<ItemRef> all = items.take(); !all.empty()) doc_->setSelection(std::move(all), {});
 }
 
 void BoardView::selectNet() {
   if (!doc_->hasBoard()) return;
   const Board& b = *doc_->board();
-  std::vector<int> nets;
+  std::vector<char> nets(b.nets.size(), 0);
+  bool any = false;
   for (ItemRef r : doc_->selectedItems())
-    if (int n = itemNet(b, r); n >= 0 && !r::contains(nets, n)) nets.push_back(n);
-  if (nets.empty()) return;
+    if (int n = itemNet(b, r); n >= 0 && n < int(nets.size())) any = nets[size_t(n)] = 1;
+  if (!any) return;
+  auto mine = [&](int net) { return net >= 0 && net < int(nets.size()) && nets[size_t(net)]; };
   std::vector<ItemRef> items;
   for (int i = 0; i < int(b.tracks.size()); ++i)
-    if (r::contains(nets, b.tracks[i].net)) items.push_back({ItemType::Track, i});
+    if (mine(b.tracks[i].net)) items.push_back({ItemType::Track, i});
   for (int i = 0; i < int(b.vias.size()); ++i)
-    if (r::contains(nets, b.vias[i].net)) items.push_back({ItemType::Via, i});
+    if (mine(b.vias[i].net)) items.push_back({ItemType::Via, i});
   for (int i = 0; i < int(b.pads.size()); ++i)
-    if (r::contains(nets, b.pads[i].net)) items.push_back({ItemType::Pad, i});
+    if (mine(b.pads[i].net)) items.push_back({ItemType::Pad, i});
   doc_->setSelection(std::move(items), {});
 }
 
@@ -3097,24 +3146,26 @@ void BoardView::invertSelection() {
   const Board& b = *doc_->board();
   const DisplayControl& d = doc_->display();
   uint32_t filter = doc_->selectionFilter();
-  auto items = doc_->selectedItems();
-  auto comps = doc_->selectedComponents();
+  const ItemList items(doc_->selectedItems());
+  std::vector<char> comps(b.components.size(), 0);
+  for (int c : doc_->selectedComponents())
+    if (c >= 0 && c < int(comps.size())) comps[size_t(c)] = 1;
   std::vector<ItemRef> ni;
   std::vector<int> nc;
   if ((filter & SelWires) && d.flag("showWires"))
     for (int i = 0; i < int(b.tracks.size()); ++i)
-      if (layerVisible(b.tracks[i].layer) && !r::contains(items, ItemRef{ItemType::Track, i}))
+      if (layerVisible(b.tracks[i].layer) && !items.contains(ItemRef{ItemType::Track, i}))
         ni.push_back({ItemType::Track, i});
   if ((filter & SelVias) && d.flag("showVias"))
     for (int i = 0; i < int(b.vias.size()); ++i)
-      if (!r::contains(items, ItemRef{ItemType::Via, i})) ni.push_back({ItemType::Via, i});
+      if (!items.contains(ItemRef{ItemType::Via, i})) ni.push_back({ItemType::Via, i});
   if ((filter & SelCoppers) && d.flag("showCoppers"))
     for (int i = 0; i < int(b.zones.size()); ++i)
-      if (layerVisible(b.zones[i].layer) && !r::contains(items, ItemRef{ItemType::Zone, i}))
+      if (layerVisible(b.zones[i].layer) && !items.contains(ItemRef{ItemType::Zone, i}))
         ni.push_back({ItemType::Zone, i});
   if (filter & SelComponents)
     for (int i = 0; i < int(b.components.size()); ++i)
-      if (componentVisible(i) && !r::contains(comps, i)) nc.push_back(i);
+      if (componentVisible(i) && !comps[size_t(i)]) nc.push_back(i);
   doc_->setSelection(std::move(ni), std::move(nc));
 }
 
