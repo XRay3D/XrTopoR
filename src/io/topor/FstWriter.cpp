@@ -76,7 +76,9 @@ struct Writer {
   std::string defaultVia;
 
   bool meta = false;  // the file of a design of another format beside it
-  explicit Writer(const Board& board, bool designMeta = false) : b(board), meta(designMeta) {}
+  std::function<void(xml::Writer&)> more;  // ... its own elements at the end
+  explicit Writer(const Board& board, bool designMeta = false, std::function<void(xml::Writer&)> extra = {})
+      : b(board), meta(designMeta), more(std::move(extra)) {}
 
   // --- helpers ---
   Vec2 toFst(Vec2 p) const { return {p.x / kNmPerMm, -p.y / kNmPerMm}; }
@@ -1588,6 +1590,10 @@ struct Writer {
       x.emptyList("MessageFilter", at);
       x.close();
     }
+    if (more) {
+      x.blank();
+      more(x);
+    }
     x.close();
     std::string out = "\xEF\xBB\xBF" + std::move(x).str();
     return out;
@@ -1598,6 +1604,6 @@ struct Writer {
 
 std::string writeFst(const Board& b) { return Writer(b).run(); }
 
-std::string writeFstMeta(const Board& b) { return Writer(b, true).run(); }
+std::string writeFstMeta(const Board& b, const std::function<void(xml::Writer&)>& more) { return Writer(b, true, more).run(); }
 
 }  // namespace xr::io

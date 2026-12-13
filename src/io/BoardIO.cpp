@@ -3,7 +3,6 @@
 
 #include "core/Files.h"
 #include "core/Padstack.h"
-#include "core/Rules.h"
 #include "io/topor/Fst.h"
 
 #include <algorithm>
@@ -70,36 +69,10 @@ Result<BoardPtr> loadBoard(const std::string& path) {
       (*b)->designMeta.path = metaPath;
       auto meta = readFile(metaPath);
       if (!meta) (*b)->designMeta.error = meta.error();
-      else if (auto r = applyDesignMeta(**b, *meta, metaPath); !r) (*b)->designMeta.error = r.error();
+      else if (auto r = applyDesignMeta(**b, *meta, metaPath, fmt); !r) (*b)->designMeta.error = r.error();
     }
   }
   return b;
-}
-
-std::string designMetaPath(const std::string& path) { return path + ".xrdesign"; }
-
-bool keepsDesignMeta(Format f) { return f == Format::Kicad || f == Format::Pcad || f == Format::Dsn; }
-
-std::string writeDesignMeta(const Board& b) { return writeFstMeta(b); }
-
-Result<void> applyDesignMeta(Board& b, const std::string& text, const std::string& path) {
-  Result<BoardPtr> doc;
-  try {
-    doc = readFst(text, path);
-  } catch (const std::exception& e) {
-    return std::unexpected(path + ": " + e.what());
-  }
-  if (!doc) return std::unexpected(doc.error());
-  Board& m = **doc;
-  // The rules: those of the design's own (else the design's net classes, as its format has them now, stand). The
-  // parts name the nets, the components and the layers: they apply to the board as its file has it.
-  const bool ownRules = text.find(kFstMetaRulesOn) != std::string::npos;
-  if (ownRules && m.rules) b.rules = std::move(m.rules);
-  b.hispeed = std::move(m.hispeed);
-  b.settings = std::move(m.settings);
-  if (m.display) b.display = std::move(m.display);
-  if (b.rules) compileRules(b);
-  return {};
 }
 
 static Result<void> saveDesign(const Board& b, const std::string& path) {

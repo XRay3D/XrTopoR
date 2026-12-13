@@ -1,6 +1,9 @@
 #pragma once
 // TopoR PCB file format 1.2.0 (.fst): UTF-8 XML, coordinates in mm (or mil), Y axis up.
+#include <functional>
 #include <string>
+
+#include "io/xml/Xml.h"
 
 #include "io/BoardIO.h"
 
@@ -10,7 +13,7 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path);
 std::string writeFst(const Board& b);
 // The board's file of what its own format does not keep (io/BoardIO.h: writeDesignMeta): a TopoR document whose
 // header says whether the rules are the design's own (TopoR's, edited here) or made up from its net classes.
-std::string writeFstMeta(const Board& b);
-inline constexpr std::string_view kFstMetaRulesOn = "<XrTopoRDesign rules=\"on\"";
+// `more`: the elements of the program's own at the end of the document.
+std::string writeFstMeta(const Board& b, const std::function<void(xml::Writer&)>& more);
 
 }  // namespace xr::io

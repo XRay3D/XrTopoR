@@ -23,13 +23,15 @@ Result<BoardPtr> loadBoard(const std::string& path);
 Result<void> saveBoard(const Board& b, const std::string& path);
 
 // What a design's own format does not keep — TopoR's rules (when the design has its own), the signals, the
-// design's settings, its display — in a file beside it, <file>.xrdesign: written with a KiCad, P-CAD or Specctra
-// design (saveBoard), taken in as it is read (loadBoard). The file is a TopoR document of the whole board; only
-// those parts of it are read back, the board itself is the design's file (edited elsewhere since, it stays so).
+// design's settings, its display, the layers' and the nets' flags, the locks, the serpents and the zipped sections
+// of the differential pairs — in a file beside it, <file>.xrdesign (io/DesignMeta.cpp): written with a KiCad, P-CAD
+// or Specctra design (saveBoard), taken in as it is read (loadBoard). The board itself is the design's file: edited
+// elsewhere since, it stays so, and what of the file's objects is not found as it was is not given back.
 std::string designMetaPath(const std::string& path);
 bool keepsDesignMeta(Format f);  // the formats that need it
 std::string writeDesignMeta(const Board& b);
-Result<void> applyDesignMeta(Board& b, const std::string& text, const std::string& path);
+// `design`: the format of the design's file (the locks KiCad keeps are its own).
+Result<void> applyDesignMeta(Board& b, const std::string& text, const std::string& path, Format design);
 
 // Format-specific entry points
 Result<BoardPtr> readKicad(const std::string& text, const std::string& path);

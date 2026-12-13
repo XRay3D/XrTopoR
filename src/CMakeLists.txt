@@ -32,6 +32,7 @@ target_link_libraries(xrcore PUBLIC xrgeom Boost::headers)
 
 add_library(xrio STATIC
   io/BoardIO.cpp
+  io/DesignMeta.cpp
   io/Encoding.cpp
   io/Report.cpp
   io/kicad/KicadReader.cpp

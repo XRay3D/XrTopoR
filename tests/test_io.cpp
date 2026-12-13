@@ -492,6 +492,11 @@ TEST(DesignMeta, KeptBesideAKicadAndAPcadDesign) {
     b.hispeed.search.present = true;
     b.hispeed.search.names = {{true, "DP", "DM"}, {false, "+", "-"}};
     b.hispeed.search.excludedNets = {b.nets[0].name};
+    // Locks: KiCad's own (written into its file), P-CAD's beside it.
+    const bool locked0 = !b.components[0].locked;
+    b.components[0].locked = locked0;
+    ASSERT_FALSE(b.vias.empty());
+    b.vias.back().locked = true;
     ASSERT_TRUE(io::saveBoard(b, out));
     ASSERT_TRUE(std::filesystem::exists(io::designMetaPath(out)));
     auto back = io::loadBoard(out);
@@ -501,6 +506,8 @@ TEST(DesignMeta, KeptBesideAKicadAndAPcadDesign) {
     EXPECT_EQ((*back)->hispeed.search, b.hispeed.search);
     EXPECT_EQ((*back)->settings, b.settings);
     EXPECT_FALSE((*back)->rules) << "none of its own: the classes are the format's";
+    EXPECT_EQ((*back)->components[0].locked, locked0);
+    EXPECT_EQ(r::count_if((*back)->vias, &Via::locked), r::count_if(b.vias, &Via::locked));
     // Rules of its own.
     b.rules = rulesFromBoard(b);
     b.rules->edgeWires = mmToNm(0.77);
@@ -518,6 +525,78 @@ TEST(DesignMeta, KeptBesideAKicadAndAPcadDesign) {
     ASSERT_TRUE(back) << back.error();
     EXPECT_NE((*back)->designMeta.error, "");
     EXPECT_FALSE((*back)->rules);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+// The serpents, the zipped sections of the differential pairs, the nets' and the layers' flags, the locks and the
+// tracks edited by hand of a design saved as KiCad (it keeps the locks itself) and as Specctra (it does not): given
+// back from the file beside it, onto the tracks as the design's file has them.
+TEST(DesignMeta, SerpentsZipsFlagsAndLocks) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xr_meta_objects_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  auto lb = io::loadBoard(data("topor/Example_06/Signals.fst"));
+  ASSERT_TRUE(lb) << lb.error();
+  Board& b = **lb;
+  ASSERT_GT(b.serpents.size(), 50u);
+  ASSERT_FALSE(b.zips.empty());
+  // (nets a Specctra file names: those of the pins)
+  const std::string fixedNet = b.nets[size_t(b.zips[0].netP)].name, unroutedNet = b.nets[size_t(b.zips[0].netN)].name;
+  b.nets[size_t(b.zips[0].netP)].flexFixed = true;
+  b.nets[size_t(b.zips[0].netN)].route = false;
+  const LayerId top = b.copperLayers().front();
+  b.layers[size_t(top)].placement = true;
+  b.components[0].locked = true;
+  b.vias[0].locked = true;
+  int plain = -1;
+  for (int i = 0; i < int(b.tracks.size()) && plain < 0; ++i)
+    if (b.tracks[size_t(i)].serp < 0 && b.tracks[size_t(i)].zip < 0 && !b.tracks[size_t(i)].locked) plain = i;
+  ASSERT_GE(plain, 0);
+  b.tracks[size_t(plain)].locked = true;
+  b.tracks[size_t(plain)].edited = true;
+  auto count = [](const Board& x, auto&& pred) { return r::count_if(x.tracks, pred); };
+  for (const char* ext : {".kicad_pcb", ".dsn"}) {
+    SCOPED_TRACE(ext);
+    const std::string out = utf8Path(dir / (std::string("signals") + ext));
+    ASSERT_TRUE(io::saveBoard(b, out));
+    auto back = io::loadBoard(out);
+    ASSERT_TRUE(back) << back.error();
+    const Board& c = **back;
+    EXPECT_EQ(c.designMeta.error, "");
+    ASSERT_EQ(c.serpents.size(), b.serpents.size());
+    ASSERT_EQ(c.zips.size(), b.zips.size());
+    for (int s = 0; s < int(b.serpents.size()); ++s) {
+      EXPECT_EQ(c.serpents[size_t(s)], b.serpents[size_t(s)]);
+      EXPECT_EQ(count(c, [&](const Track& t) { return t.serp == s; }), count(b, [&](const Track& t) { return t.serp == s; })) << "serpent " << s;
+    }
+    // (the layers and the nets are numbered as the file has them)
+    auto copper = [](const Board& x, LayerId l) { return x.layers[size_t(l)].copperIndex; };
+    for (int z = 0; z < int(b.zips.size()); ++z) {
+      const ZippedWire &zc = c.zips[size_t(z)], &zb = b.zips[size_t(z)];
+      EXPECT_EQ(zc.fixed, zb.fixed);
+      EXPECT_EQ(copper(c, zc.layer), copper(b, zb.layer));
+      EXPECT_EQ(zc.pair, zb.pair);
+      EXPECT_EQ(c.nets[size_t(zc.netP)].name, b.nets[size_t(zb.netP)].name);
+      EXPECT_EQ(c.nets[size_t(zc.netN)].name, b.nets[size_t(zb.netN)].name);
+      EXPECT_EQ(zc.pSide, zb.pSide);
+      EXPECT_EQ(zc.condWidth, zb.condWidth);
+      EXPECT_EQ(zc.gap, zb.gap);
+      ASSERT_EQ(zc.axis.size(), zb.axis.size());
+      for (size_t k = 0; k < zb.axis.size(); ++k) {
+        EXPECT_EQ(zc.axis[k].a, zb.axis[k].a);
+        EXPECT_EQ(zc.axis[k].b, zb.axis[k].b);
+        EXPECT_EQ(zc.axis[k].serp, zb.axis[k].serp);
+        EXPECT_EQ(copper(c, zc.axis[k].layer), copper(b, zb.axis[k].layer));
+      }
+      EXPECT_EQ(count(c, [&](const Track& t) { return t.zip == z; }), count(b, [&](const Track& t) { return t.zip == z; })) << "zip " << z;
+    }
+    EXPECT_TRUE(c.nets[size_t(c.findNet(fixedNet))].flexFixed);
+    EXPECT_FALSE(c.nets[size_t(c.findNet(unroutedNet))].route);
+    EXPECT_TRUE(c.layers[size_t(c.copperByIndex(0))].placement);
+    EXPECT_TRUE(c.components[size_t(c.findComponent(b.components[0].ref))].locked);
+    EXPECT_EQ(r::count_if(c.vias, &Via::locked), r::count_if(b.vias, &Via::locked));
+    EXPECT_EQ(count(c, [](const Track& t) { return t.locked; }), count(b, [](const Track& t) { return t.locked; }));
+    EXPECT_EQ(count(c, [](const Track& t) { return t.edited; }), 1);
   }
   std::filesystem::remove_all(dir);
 }

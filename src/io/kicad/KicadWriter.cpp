@@ -80,6 +80,7 @@ void appendRouting(const Board& b, const NetStyle& st, Node& root) {
     n.add(xyNode("at", v.pos.v()));
     n.add(numNode("size", double(v.diameter)));
     n.add(numNode("drill", double(v.drill)));
+    if (v.locked) n.add(strNode("locked", "yes")).kids[1].quoted = false;
     Node ls = Node::list("layers");
     auto cu = b.copperLayers();
     LayerId first = -1, last = -1;
@@ -255,6 +256,16 @@ std::string patchSource(const Board& b) {
     Node& fp = root.kids[b.source->componentNodes[ci]];
     const Component& c = b.components[ci];
     if (const Node* l = fp.find("layer"); l && (l->arg(0) == "B.Cu") != (c.side == Side::Bottom)) flipFootprint(fp);
+    // Locked as here: «(locked yes)» after the name (KiCad 6 and 7 wrote the word alone there).
+    if (fp.kids.size() >= 2) {
+      for (size_t i = fp.kids.size(); i-- > 2;)  // (past the head and the name)
+        if (fp.kids[i].is("locked") || (!fp.kids[i].isList && fp.kids[i].text == "locked")) fp.kids.erase(fp.kids.begin() + ptrdiff_t(i));
+      if (c.locked) {
+        Node l = strNode("locked", "yes");
+        l.kids[1].quoted = false;
+        fp.kids.insert(fp.kids.begin() + 2, std::move(l));
+      }
+    }
     if (Node* at = fp.find("at")) setAt(*at, c.pos.v(), c.angle, true);
     if (Node* tf = fp.find("transform")) {
       if (Node* t = tf->find("translate")) {
@@ -496,6 +507,7 @@ std::string generate(const Board& b) {
     const Component& c = kb.components[ci];
     Node fp = Node::list("footprint");
     fp.addAtom(c.footprint.empty() ? "xrtopor:" + c.ref : c.footprint, true);
+    if (c.locked) fp.add(strNode("locked", "yes")).kids[1].quoted = false;
     fp.add(strNode("layer", c.side == Side::Bottom ? "B.Cu" : "F.Cu"));
     Node at;
     setAt(at, c.pos.v(), c.angle, true);
