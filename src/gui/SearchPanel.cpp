@@ -138,7 +138,7 @@ void SearchPanel::select(QTreeWidgetItem* it, bool show) {
           if (!at) at = b.pads[p].pos.v();
         }
       doc_->setSelection(std::move(items), {});
-      doc_->setHighlightedNet(i, Document::Lit::ForALook);  // (after the selection: it would put the light out)
+      doc_->setHighlightedNet(i);  // (after the selection: it puts the light out)
       break;
     }
     case KPin:

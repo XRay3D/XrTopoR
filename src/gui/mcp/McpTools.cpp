@@ -1517,8 +1517,8 @@ void Tools::addViewTools() {
                     for (int i = 0; i < int(b.vias.size()); ++i)
                       if (net >= 0 && b.vias[size_t(i)].net == net) items.push_back({ItemType::Via, i});
                   }
-                  w_->document()->setHighlightedNet(net);
                   w_->document()->setSelection(items, comps);
+                  w_->document()->setHighlightedNet(net);  // (after the selection: it puts the light out)
                   reply(Result::json(QJsonObject{{"selected", int(items.size() + comps.size())}}));
                 }});
 

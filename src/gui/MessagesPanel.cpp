@@ -344,7 +344,7 @@ void MessagesPanel::activate(QTreeWidgetItem* it) {
     std::erase_if(items, [](ItemRef r) { return r.index < 0; });
     doc_->setSelection(std::move(items), {});
   } else if (QVariant n = it->data(0, NetIndex); n.isValid() && doc_->hasBoard()) {
-    if (n.toInt() >= 0 && n.toInt() < int(doc_->board()->nets.size())) doc_->setHighlightedNet(n.toInt(), Document::Lit::ForALook);
+    if (n.toInt() >= 0 && n.toInt() < int(doc_->board()->nets.size())) doc_->setHighlightedNet(n.toInt());
   }
 }
 

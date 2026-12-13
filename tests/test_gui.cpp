@@ -2186,8 +2186,8 @@ TEST(Gui, MessagesWindow) {
   EXPECT_FALSE(find("Проба"));
 }
 
-// A net lit by its message, as by a search, is lit for a look: a click in the open puts it out. «Подсветить» of the
-// signals stays.
+// A net lit by its message, as by a search, as any light, goes out with a click in the open, another object picked
+// or Esc.
 TEST(Gui, ANetLitByItsMessageGoesOutOnAClick) {
   Fixture f("tt.kicad_pcb");
   MessagesPanel messages(&f.doc, &f.view);
@@ -2215,10 +2215,11 @@ TEST(Gui, ANetLitByItsMessageGoesOutOnAClick) {
   ASSERT_FALSE(f.doc.highlightedNets().empty());
   f.doc.setSelection({{ItemType::Pad, 0}}, {});
   EXPECT_TRUE(f.doc.highlightedNets().empty());
-  // Lit to stay, the net stays.
-  f.doc.setHighlightedNet(net);
+  // Esc, nothing selected.
   f.doc.clearSelection();
-  EXPECT_EQ(f.doc.highlightedNets(), std::vector<int>{net});
+  f.doc.setHighlightedNet(net);
+  f.view.cancelTool();
+  EXPECT_TRUE(f.doc.highlightedNets().empty());
 }
 
 // «Поиск»: the filter narrows each kind of object.
@@ -7186,6 +7187,15 @@ TEST(Gui, SignalsAreHighlightedAndDeleted) {
   std::vector<int> want{s.f.b().findNet("A0"), s.f.b().findNet("SDCLK"), s.f.b().findNet("SDCLK_B")};
   r::sort(want);
   EXPECT_EQ(nets, want);
+  // Put out on the board as any light: Esc, a click in the open.
+  s.f.view.cancelTool();
+  EXPECT_TRUE(s.f.doc.highlightedNets().empty());
+  s.action("highlight")->click();
+  ASSERT_FALSE(s.f.doc.highlightedNets().empty());
+  const BBox bb = s.f.b().bbox();
+  s.f.look({bb.maxX + 50 * kNmPerMm, bb.maxY + 50 * kNmPerMm}, 10);
+  QTest::mouseClick(&s.f.view, Qt::LeftButton, Qt::NoModifier, s.f.at(s.f.c));
+  EXPECT_TRUE(s.f.doc.highlightedNets().empty());
   s.e()->selectIds({"s:A0"});
   s.action("remove")->click();
   EXPECT_EQ(treeTexts(s.e())[0], "Все сигналы (39)");
