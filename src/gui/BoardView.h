@@ -49,7 +49,7 @@ class BoardView : public QOpenGLWidget {
   RouteAngle routeAngle() const { return angle_; }
   bool ratsnestVisible() const;
   bool onlyActiveLayer() const;
-  bool isRouting() const { return routing_; }
+  bool isRouting() const { return route_.on; }
   // The way of the wire being dragged in Freestyle, as it is drawn dashed (empty: no drag, or no way).
   const std::vector<Track>& freestyleWay() const { return fsWay_; }
   int freestyleCastled() const { return fsCastled_; }
@@ -118,7 +118,7 @@ class BoardView : public QOpenGLWidget {
   void cancelTool();
   void finishRoute();
   void routeAddVia();      // via + layer change while routing
-  Coord routeWidth() const { return routeWidth_; }  // the width of the track being laid
+  Coord routeWidth() const { return route_.width; }  // the width of the track being laid
   void toggleLayer();      // L: while routing, a via to the next copper layer
   void viaKey();           // V: a via while routing, otherwise the via tool
   void routeUndoLast();    // Backspace: drops the last routed segment (and its via)
@@ -394,54 +394,24 @@ class BoardView : public QOpenGLWidget {
   topo::FreestyleTarget fsTarget_;
   Vec2 fsLast_;
   std::optional<EditSnapshot> pasteBefore_;
-  // routing
-  bool routing_ = false;
+  // routing (BoardRoute.cpp)
   bool routeFilterSet_ = false;  // the first click of the tool turned «Проводники» on in the selection filter
   std::shared_ptr<const topo::RouteSketch> sketch_;
   const std::vector<Track>& shownTracks() const { return sketch_ ? sketch_->tracks : doc_->board()->tracks; }
   const std::vector<Via>& shownVias() const { return sketch_ ? sketch_->vias : doc_->board()->vias; }
-  int routeNet_ = kNoNet;
-  LayerId routeLayer_ = 0;
-  Coord routeWidth_ = 0;
-  // The width was not the rule's: taken from the track the routing started at, or set by hand (W). It is kept on
-  // the next layer too; the rule's width follows the layer only when it is the rule's.
-  bool routeWidthOwn_ = false;
-  // The width a route starting there continues with: the track's own; at a pad or via, that of the tracks of the net
-  // that leave it on the layer, when they are of one width; else the rule's.
-  Coord routeWidthAt(const Pick& pk, LayerId layer) const;
-  std::vector<Track> routeTracks_;
-  std::vector<Via> routeVias_;
-  Vec2 routeLast_;
-  std::optional<Vec2> routeDir_;  // direction of the last segment (for tangent arcs)
-  // TopoR's target and suggested path: the nearest point of what the net has not joined yet on the routing layer
-  // (a pad, a via, a place on a wire), nearest by the way to it over the model's triangles, and that way
-  // (dashed, as it will be laid); none found: a pointer. Q takes the next of the groups not joined.
-  std::optional<ItemRef> routeFrom_;
-  int targetIndex_ = 0;
   // Where a route ends on what is not joined yet: the wire `track` (-1: a pad, a via) is split there.
   struct RouteLanding {
     Vec2 at;
     int track = -1;
   };
-  std::optional<RouteLanding> routeTarget_, routeLanding_;
-  std::vector<Track> routeMoved_;  // what finishRoute puts on the board for the tracks, when the wire goes the model's way
-  std::vector<Track> routeHint_;
-  std::vector<Track> routeHintBoard_;  // the board's tracks with the wires that make room for it moved over («;» lays them)
-  void updateRouteHint();
-  int routeFromCluster() const;
-  // The connection under the world point `w`, within a few pixels: a pad's or a via's centre, a wire's end or the
-  // nearest point of its line or arc, of the routing layer and not joined to where the route began.
-  std::optional<RouteLanding> routeMagnet(Vec2 w) const;
-  void routeLand(const RouteLanding& at);  // the last segment to `at`, and the route is finished
   // A differential pair laid by hand (TopoR's «Ручная прокладка дифф. пары»): from a pad of a pair's net and its
   // partner, the conductors converge to the clasp the second click places; the pair is laid as one wire (its
-  // axis in routeTracks_, as wide as the pair) up to a pad of the pair, where a clasp ends it and the conductors
+  // axis in Route::tracks, as wide as the pair) up to a pad of the pair, where a clasp ends it and the conductors
   // go to that pad and its partner; V: a clasp, two vias, a clasp on the next layer.
-  bool routePair_ = false;  // the mode's variant
   struct PairRoute {
     int pair = -1, netP = kNoNet, netN = kNoNet;
     Coord w = 0, gap = 0;
-    bool clasp = false;     // the section's first clasp placed: routeTracks_ is its axis from routeLast_ on
+    bool clasp = false;     // the section's first clasp placed: Route::tracks is its axis from Route::last on
     Vec2 fromP, fromN;      // where the section's conductors start from (the pads, or the vias of a change of layer)
     int pSide = 0;          // the positive conductor's side of the axis, from the first section's start
     struct Section {
@@ -452,7 +422,41 @@ class BoardView : public QOpenGLWidget {
     };
     std::vector<Section> done;
     std::vector<Via> vias;
-  } pr_;
+  };
+  // The route being laid (routeStart sets it, a cancel or another board drops it whole).
+  struct Route {
+    bool on = false;
+    int net = kNoNet;
+    LayerId layer = 0;
+    Coord width = 0;
+    // The width was not the rule's: taken from the track the routing started at, or set by hand (W). It is kept on
+    // the next layer too; the rule's width follows the layer only when it is the rule's.
+    bool widthOwn = false;
+    std::vector<Track> tracks;
+    std::vector<Via> vias;
+    Vec2 last;
+    std::optional<Vec2> dir;  // direction of the last segment (for tangent arcs)
+    // TopoR's target and suggested path: the nearest point of what the net has not joined yet on the routing layer
+    // (a pad, a via, a place on a wire), nearest by the way to it over the model's triangles, and that way
+    // (dashed, as it will be laid); none found: a pointer. Q takes the next of the groups not joined.
+    std::optional<ItemRef> from;
+    int targetIndex = 0;
+    std::optional<RouteLanding> target, landing;
+    std::vector<Track> moved;  // what finishRoute puts on the board for the tracks, when the wire goes the model's way
+    std::vector<Track> hint;
+    std::vector<Track> hintBoard;  // the board's tracks with the wires that make room for it moved over («;» lays them)
+    PairRoute pair;
+  } route_;
+  // The width a route starting there continues with: the track's own; at a pad or via, that of the tracks of the net
+  // that leave it on the layer, when they are of one width; else the rule's.
+  Coord routeWidthAt(const Pick& pk, LayerId layer) const;
+  void updateRouteHint();
+  int routeFromCluster() const;
+  // The connection under the world point `w`, within a few pixels: a pad's or a via's centre, a wire's end or the
+  // nearest point of its line or arc, of the routing layer and not joined to where the route began.
+  std::optional<RouteLanding> routeMagnet(Vec2 w) const;
+  void routeLand(const RouteLanding& at);  // the last segment to `at`, and the route is finished
+  bool routePair_ = false;  // the mode's variant: a differential pair
   void pairStart(const Pick& pk);
   void pairAddPoint(Vec2 at, const Pick& pk);
   void pairAddVia();

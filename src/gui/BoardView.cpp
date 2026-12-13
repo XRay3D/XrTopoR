@@ -60,7 +60,7 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
   });
   connect(doc_, &Document::boardChanged, this, [this] {
     // An undo, or an edit from elsewhere, may take away the item a route goes from.
-    if (routing_ && routeFrom_ && !doc_->itemExists(*routeFrom_)) cancelTool();
+    if (route_.on && route_.from && !doc_->itemExists(*route_.from)) cancelTool();
     if (mode_ == Mode::Swap) swapMarks();  // (pads and their nets may be other)
     refresh();
   });
@@ -239,16 +239,7 @@ void BoardView::resizeEvent(QResizeEvent* e) {
   update();
 }
 
-// ---------------------------------------------------------------- layers / picking
-
-bool BoardView::layerVisible(LayerId l) const { return doc_->layerVisible(l); }
-
-LayerMask BoardView::visibleCopper() const {
-  LayerMask m = 0;
-  for (LayerId l : doc_->board()->copperLayers())
-    if (layerVisible(l)) m |= LayerMask(1) << l;
-  return m;
-}
+// ---------------------------------------------------------------- layers (picking and selecting: BoardPick.cpp)
 
 bool BoardView::ratsnestVisible() const { return doc_->hasBoard() && doc_->display().flag("showNetLines"); }
 bool BoardView::onlyActiveLayer() const { return doc_->hasBoard() && doc_->display().flag("showActiveLayerOnly", false); }
@@ -257,197 +248,6 @@ Vec2 BoardView::snapped(Vec2 w) const {
   if (!doc_->hasBoard() || !doc_->display().alignToGrid) return w;
   const DisplayControl& d = doc_->display();
   return {std::round(w.x / d.gridX) * d.gridX, std::round(w.y / d.gridY) * d.gridY};
-}
-
-const BoardView::PickCache& BoardView::pickCache() const {
-  const Board& b = *doc_->board();
-  std::vector<char> shown(b.layers.size());
-  for (LayerId l = 0; l < LayerId(b.layers.size()); ++l) shown[size_t(l)] = layerVisible(l);
-  PickCache& c = pickCache_;
-  if (c.revision == doc_->revision() && c.shown == shown && c.components.size() == b.components.size() &&
-      c.texts.size() == b.texts.size())
-    return c;
-  c.revision = doc_->revision();
-  c.shown = std::move(shown);
-  c.components.resize(b.components.size());
-  for (int ci = 0; ci < int(b.components.size()); ++ci)
-    c.components[size_t(ci)] = componentBounds(b, ci, [&](LayerId l) { return l >= 0 && l < LayerId(c.shown.size()) && c.shown[size_t(l)]; });
-  c.texts.resize(b.texts.size());
-  for (size_t i = 0; i < b.texts.size(); ++i) c.texts[i] = b.textBox(b.texts[i]);
-  return c;
-}
-
-BoardView::Pick BoardView::pick(QPointF screen) const {
-  Pick pk;
-  if (!doc_->hasBoard()) return pk;
-  const Board& b = *doc_->board();
-  const DisplayControl& d = doc_->display();
-  uint32_t filter = doc_->selectionFilter();
-  Vec2 w = toWorld(screen);
-  pk.snap = snapped(w);
-  double tol = 4.0 / scale_;  // 4 px
-  BBox q;
-  q.add(w);
-  LayerMask vis = visibleCopper();
-  // Prefer the active layer, then anything visible; vias > the pad under the cursor > tracks > pads
-  // nearby (a click inside a pad takes its component, not the wire ending there).
-  double best = std::numeric_limits<double>::max();
-  int bestRank = 99;
-  auto passed = [&](ItemRef r) { return r::contains(cycleSkipItems_, r); };
-  auto consider = [&](ItemRef r, int rank) {
-    if (passed(r)) return;
-    if (r.type == ItemType::Pad && (filter & SelComponents) && r::contains(cycleSkipComps_, b.pads[r.index].component)) return;
-    for (auto& s : itemShapes(b, r)) {
-      double dist = s.distance(w);
-      if (dist > tol) continue;
-      if (r.type == ItemType::Pad && dist > 0) rank = 3;
-      bool active = itemLayers(b, r) & (LayerMask(1) << doc_->activeLayer());
-      int rk = rank + (active ? 0 : 10);
-      if (rk < bestRank || (rk == bestRank && dist < best)) {
-        best = dist;
-        bestRank = rk;
-        pk.item = r;
-      }
-    }
-  };
-  bool pads = (filter & (SelPins | SelComponents)) && d.flag("showMetalPads");
-  doc_->index().query(q.inflated(tol), vis, [&](ItemRef r) {
-    switch (r.type) {
-      case ItemType::Via:
-        if ((filter & SelVias) && d.flag("showVias")) consider(r, 0);
-        break;
-      case ItemType::Track:
-        if ((filter & SelWires) && d.flag("showWires")) consider(r, 2);
-        break;
-      case ItemType::Pad:
-        if (pads) consider(r, 1);
-        break;
-      default: break;  // areas and drawings are picked below
-    }
-  });
-  if (pk.item) {
-    if (pk.item->type == ItemType::Pad) {
-      pk.component = filter & SelComponents ? b.pads[pk.item->index].component : -1;
-      pk.snap = b.pads[pk.item->index].pos.v();
-    } else if (pk.item->type == ItemType::Via) {
-      pk.snap = b.vias[pk.item->index].pos.v();
-    } else {
-      const Track& t = b.tracks[pk.item->index];
-      if ((t.a.v() - w).len() < tol * 2) pk.snap = t.a.v();
-      else if ((t.b.v() - w).len() < tol * 2) pk.snap = t.b.v();
-      else if (!t.isArc()) pk.snap = closestPointOnSegment(w, t.a.v(), t.b.v());
-    }
-    return pk;
-  }
-  const PickCache& cache = pickCache();
-  // Texts in their box; keepouts and board drawings (outline, details) near their lines.
-  if (filter & SelTexts)
-    for (int i = int(b.texts.size()) - 1; i >= 0; --i) {
-      const Text& t = b.texts[i];
-      const auto& c = cache.texts[size_t(i)];
-      if (layerVisible(t.layer) && textShown(t) && pointInPolygon(w, {c.begin(), c.end()}) && !passed({ItemType::Text, i})) {
-        pk.item = ItemRef{ItemType::Text, i};
-        return pk;
-      }
-    }
-  {
-    double bd = tol;
-    auto edgeDist = [&](const Shape& sh) {
-      if (sh.kind != Shape::Kind::Polygon) return std::abs(sh.distance(w));
-      double m = std::numeric_limits<double>::max();
-      for (size_t k = 0; k < sh.poly.size(); ++k)
-        m = std::min(m, distPointSegment(w, sh.poly[k], sh.poly[(k + 1) % sh.poly.size()]));
-      return m;
-    };
-    if (filter & SelKeepouts)
-      for (int i = 0; i < int(b.keepouts.size()); ++i) {
-        if (!keepoutVisible(b.keepouts[i]) || passed({ItemType::Keepout, i})) continue;
-        for (auto& sh : b.keepouts[i].shapes())
-          if (double dd = edgeDist(sh); dd <= bd) {
-            bd = dd;
-            pk.item = ItemRef{ItemType::Keepout, i};
-          }
-      }
-    for (int i = 0; i < int(b.graphics.size()); ++i) {
-      LayerId l = b.graphics[i].layer;
-      if (l < 0 || l >= LayerId(b.layers.size())) continue;
-      bool edge = b.layers[l].kind == LayerKind::Edge;
-      if (edge ? !(filter & SelBoard) || !d.flag("showBoardOutline") : !(filter & SelMechDetails) || !layerVisible(l)) continue;
-      // Drawings lying on one another (TopoR's contour beside the outline's lines): the selected one is taken.
-      if (passed({ItemType::Detail, i})) continue;
-      bool chosen = r::contains(doc_->selectedItems(), ItemRef{ItemType::Detail, i});
-      for (auto& sh : itemShapes(b, {ItemType::Detail, i}))
-        if (double dd = std::max(0.0, sh.distance(w)); dd < bd || (dd == bd && (chosen || !pk.item))) {
-          bd = dd;
-          pk.item = ItemRef{ItemType::Detail, i};
-        }
-    }
-    if (pk.item) return pk;
-  }
-  // Component by the rectangle round its pads and visible drawings, in its own frame (turned with it).
-  if ((filter & SelComponents) && d.flag("showComponents"))
-    for (int ci = 0; ci < int(b.components.size()); ++ci) {
-      if (!componentVisible(ci) || r::contains(cycleSkipComps_, ci)) continue;
-      const BBox& bb = cache.components[size_t(ci)];
-      if (bb.valid() && bb.inflated(tol).contains(b.components[ci].toLocal(w))) {
-        pk.component = ci;
-        return pk;
-      }
-    }
-  // Copper area under the cursor (the active layer first).
-  if ((filter & SelCoppers) && d.flag("showCoppers")) {
-    int best = -1;
-    for (int zi = 0; zi < int(b.zones.size()); ++zi) {
-      const Zone& z = b.zones[zi];
-      if (!layerVisible(z.layer) || z.outline.size() < (z.open() ? 2u : 3u) || passed({ItemType::Zone, zi})) continue;
-      // A poured area is taken by its copper, an unpoured one by its contour alone: its inside is empty board, and a
-      // click there meant what lies there (the areas of a board with its pours taken off covered everything).
-      bool hit = false;
-      if (!z.filled.empty()) {
-        hit = r::any_of(z.filled, [&](const Polyline& f) { return pointInPolygon(w, f); });
-      } else {
-        // (By the outline's line, as wide as it is drawn.)
-        const size_t sides = z.open() ? z.outline.size() - 1 : z.outline.size();
-        for (size_t k = 0; k < sides && !hit; ++k)
-          hit = distPointSegment(w, z.outline[k], z.outline[(k + 1) % z.outline.size()]) <= tol + double(z.lineWidth) / 2;
-      }
-      if (!hit) continue;
-      // The active layer's first; of two there the smaller (the one inside the other).
-      auto rank = [&](int i) { return std::pair(b.zones[size_t(i)].layer != doc_->activeLayer(), std::abs(polygonArea(b.zones[size_t(i)].outline))); };
-      if (best < 0 || rank(zi) < rank(best)) best = zi;
-    }
-    if (best >= 0) pk.item = ItemRef{ItemType::Zone, best};
-  }
-  // A keepout's area by its inside, when nothing else is there (its border was looked for above): the smallest.
-  if (!pk.item && (filter & SelKeepouts)) {
-    double least = std::numeric_limits<double>::max();
-    for (int i = 0; i < int(b.keepouts.size()); ++i) {
-      if (!keepoutVisible(b.keepouts[i]) || passed({ItemType::Keepout, i})) continue;
-      for (const Graphic& g : b.keepouts[i].shape) {
-        if (!Keepout::isArea(g)) continue;
-        const Polyline loop = g.path();
-        if (loop.size() < 3 || !pointInPolygon(w, loop)) continue;
-        if (const double area = std::abs(polygonArea(loop)); area < least) {
-          least = area;
-          pk.item = ItemRef{ItemType::Keepout, i};
-        }
-      }
-    }
-  }
-  return pk;
-}
-
-bool BoardView::componentVisible(int ci) const {
-  const DisplayControl& d = doc_->display();
-  if (!d.flag("showComponents")) return false;
-  return doc_->board()->components[ci].side == Side::Bottom ? d.flag("showCompBot") : d.flag("showCompTop");
-}
-
-bool BoardView::textShown(const Text& t) const {
-  const DisplayControl& d = doc_->display();
-  if (!t.isLabel()) return d.flag("showTexts");
-  if (t.component >= int(doc_->board()->components.size()) || !componentVisible(t.component)) return false;
-  return d.flag(t.attr == "RefDes" ? "showLabelRefDes" : t.attr == "PartName" ? "showLabelPartName" : "showLabelOther");
 }
 
 // ---------------------------------------------------------------- painting
@@ -486,7 +286,7 @@ void BoardView::drawTools(QPainter& p) {
     p.setBrush(Qt::NoBrush);
     for (Vec2 v : viaSites(snapped(cursor_))) p.drawEllipse(toScreen(v), std::max(r, 2.0), std::max(r, 2.0));
   }
-  if (routing_ && !routePair_)
+  if (route_.on && !routePair_)
     if (auto magnet = routeMagnet(cursor_)) {  // the place a click ends the route on
       p.setPen(QPen(Qt::white, 1.5));
       p.setBrush(Qt::NoBrush);
@@ -556,15 +356,6 @@ std::optional<QColor> BoardView::netColor(int net, bool enabledForKind) const {
   if (net < 0 || !doc_->display().colorNets || !enabledForKind || net >= int(lookups_.netColors.size())) return std::nullopt;
   if (const auto& c = lookups_.netColors[size_t(net)]) return QColor::fromRgb(*c);
   return std::nullopt;
-}
-
-bool BoardView::keepoutVisible(const Keepout& k) const {
-  const DisplayControl& d = doc_->display();
-  if (!d.flag("showKeepouts")) return false;
-  if (k.role == Keepout::Role::Place) return d.flag("showPlaceKeepouts", false);
-  if (!d.flag("showRouteKeepouts")) return false;
-  LayerMask lm = k.layers ? k.layers : doc_->board()->allCopperMask();
-  return (lm & visibleCopper()) != 0;
 }
 
 // The labels in pixels: component names, pin names and nets. A label is laid out once and kept (a text drawn into a
@@ -798,11 +589,11 @@ void BoardView::mousePressEvent(QMouseEvent* e) {
     }
     case Mode::Route: {
       if (routePair_) {
-        if (!routing_) pairStart(pk);
-        else pairAddPoint(constrained(routeLast_, w), pk);
+        if (!route_.on) pairStart(pk);
+        else pairAddPoint(constrained(route_.last, w), pk);
         break;
       }
-      if (!routing_) {
+      if (!route_.on) {
         // A wire is begun from copper of a net of the netlist — a wire, a pad, a via, a copper area — and from
         // nothing else: a click in the open, or on copper of no net, begins none.
         const bool copper = pk.item && (pk.item->type == ItemType::Track || pk.item->type == ItemType::Pad || pk.item->type == ItemType::Via || pk.item->type == ItemType::Zone);
@@ -812,7 +603,7 @@ void BoardView::mousePressEvent(QMouseEvent* e) {
         }
         routeStart(pk, pk.snap);
       } else if (auto m = routeMagnet(toWorld(e->position()))) routeLand(*m);
-      else routeAddPoint(constrained(routeLast_, pk.item && itemNet(*doc_->board(), *pk.item) == routeNet_ ? pk.snap : w), pk);
+      else routeAddPoint(constrained(route_.last, pk.item && itemNet(*doc_->board(), *pk.item) == route_.net ? pk.snap : w), pk);
       break;
     }
     case Mode::Via: {
@@ -877,266 +668,6 @@ void BoardView::mousePressEvent(QMouseEvent* e) {
     }
   }
   refresh();
-}
-
-void BoardView::cycleTook(const Pick& pk) {
-  if (pk.component >= 0) cycleSkipComps_.push_back(pk.component);
-  else if (pk.item) cycleSkipItems_.push_back(*pk.item);
-}
-
-void BoardView::clickSelect(const Pick& pk, Qt::KeyboardModifiers mods) {
-  bool add = mods & (Qt::ShiftModifier | Qt::ControlModifier);
-  auto items = add ? doc_->selectedItems() : std::vector<ItemRef>{};
-  auto comps = add ? doc_->selectedComponents() : std::vector<int>{};
-  auto toggle = [&](auto& list, auto v) {
-    if (auto it = r::find(list, v); it != list.end()) list.erase(it);
-    else list.push_back(v);
-  };
-  if (pk.item && pk.item->type == ItemType::Track && doc_->board()->tracks[pk.item->index].zip >= 0) {
-    // A conductor of a zipped section: the whole section, as a wire (X: both nets, then the piece alone).
-    const bool had = r::contains(items, *pk.item);
-    for (ItemRef r : sectionTracks(doc_->board()->tracks[pk.item->index].zip)) {
-      std::erase(items, r);
-      if (!had) items.push_back(r);
-    }
-    cycleSeed_ = pk.item->index;
-    cycleLevel_ = 1;
-  } else if (pk.item && pk.item->type == ItemType::Track && doc_->board()->tracks[pk.item->index].serp >= 0) {
-    // A piece of a serpent: the serpent whole, an object of its own (X: the wire, then the net).
-    const int serp = doc_->board()->tracks[pk.item->index].serp;
-    const bool had = r::contains(items, *pk.item);
-    for (int i = 0; i < int(doc_->board()->tracks.size()); ++i) {
-      if (doc_->board()->tracks[size_t(i)].serp != serp) continue;
-      std::erase(items, ItemRef{ItemType::Track, i});
-      if (!had) items.push_back({ItemType::Track, i});
-    }
-    cycleSeed_ = pk.item->index;
-    cycleLevel_ = 0;
-  } else if (pk.item && pk.item->type != ItemType::Pad) {
-    toggle(items, *pk.item);
-    cycleSeed_ = pk.item->type == ItemType::Track ? pk.item->index : -1;
-    cycleLevel_ = 0;
-  } else if (pk.component >= 0) {
-    toggle(comps, pk.component);
-    if (pk.item && !add) items.push_back(*pk.item);
-  } else if (pk.item) {
-    toggle(items, *pk.item);  // a pad alone (components filtered out)
-  }
-  doc_->setSelection(std::move(items), std::move(comps));
-}
-
-namespace {
-
-// Items without repeats in the order they came: the list with a set beside it (a search of the list for each one was
-// quadratic in a frame over the whole board).
-class ItemList {
- public:
-  explicit ItemList(std::vector<ItemRef> start = {}) {
-    for (ItemRef r : start) add(r);
-  }
-  static uint64_t key(ItemRef r) { return uint64_t(uint32_t(r.type)) << 32 | uint32_t(r.index); }
-  bool contains(ItemRef r) const { return seen_.contains(key(r)); }
-  void add(ItemRef r) {
-    if (seen_.insert(key(r)).second) items_.push_back(r);
-  }
-  std::vector<ItemRef> take() { return std::move(items_); }
-
- private:
-  std::vector<ItemRef> items_;
-  std::unordered_set<uint64_t> seen_;
-};
-
-}  // namespace
-
-void BoardView::selectInFrame(QRectF screenRect, bool crossing, bool add) {
-  const Board& b = *doc_->board();
-  const DisplayControl& d = doc_->display();
-  uint32_t filter = doc_->selectionFilter();
-  BBox box;
-  box.add(toWorld(screenRect.topLeft()));
-  box.add(toWorld(screenRect.bottomRight()));
-  // Window (left to right): objects entirely inside; crossing (right to left): touched ones too.
-  auto hit = [&](const BBox& bb) {
-    if (!bb.valid()) return false;
-    if (crossing) return bb.intersects(box);
-    return box.contains({bb.minX, bb.minY}) && box.contains({bb.maxX, bb.maxY});
-  };
-  ItemList items(add ? doc_->selectedItems() : std::vector<ItemRef>{});
-  std::vector<int> comps = add ? doc_->selectedComponents() : std::vector<int>{};
-  std::vector<char> compTaken(b.components.size(), 0);
-  for (int c : comps)
-    if (c >= 0 && c < int(compTaken.size())) compTaken[size_t(c)] = 1;
-  auto addItem = [&](ItemRef r) { items.add(r); };
-  if ((filter & SelWires) && d.flag("showWires"))
-    for (int i = 0; i < int(b.tracks.size()); ++i)
-      if (layerVisible(b.tracks[i].layer) && hit(itemBBox(b, {ItemType::Track, i}))) addItem({ItemType::Track, i});
-  if ((filter & SelVias) && d.flag("showVias"))
-    for (int i = 0; i < int(b.vias.size()); ++i)
-      if (hit(itemBBox(b, {ItemType::Via, i}))) addItem({ItemType::Via, i});
-  if ((filter & SelCoppers) && d.flag("showCoppers"))
-    for (int i = 0; i < int(b.zones.size()); ++i) {
-      BBox bb;
-      for (auto& v : b.zones[i].outline) bb.add(v);
-      if (layerVisible(b.zones[i].layer) && hit(bb)) addItem({ItemType::Zone, i});
-    }
-  if (filter & SelComponents)
-    for (int ci = 0; ci < int(b.components.size()); ++ci) {
-      if (!componentVisible(ci)) continue;
-      BBox bb;
-      for (int pi : b.components[ci].pads) bb.add(b.pads[pi].shapeGeom().bbox());
-      if (hit(bb) && !compTaken[size_t(ci)]) {
-        compTaken[size_t(ci)] = 1;
-        comps.push_back(ci);
-      }
-    }
-  if (filter & SelTexts)
-    for (int i = 0; i < int(b.texts.size()); ++i)
-      if (layerVisible(b.texts[i].layer) && textShown(b.texts[i]) && hit(itemBBox(b, {ItemType::Text, i}))) addItem({ItemType::Text, i});
-  if (filter & SelKeepouts)
-    for (int i = 0; i < int(b.keepouts.size()); ++i)
-      if (keepoutVisible(b.keepouts[i]) && hit(itemBBox(b, {ItemType::Keepout, i}))) addItem({ItemType::Keepout, i});
-  for (int i = 0; i < int(b.graphics.size()); ++i) {
-    LayerId l = b.graphics[i].layer;
-    if (l < 0 || l >= LayerId(b.layers.size())) continue;
-    bool edge = b.layers[l].kind == LayerKind::Edge;
-    // TopoR: drawings are taken by a frame only when wholly inside it.
-    if (edge ? (filter & SelBoard) && d.flag("showBoardOutline") : (filter & SelMechDetails) && layerVisible(l)) {
-      BBox bb = itemBBox(b, {ItemType::Detail, i});
-      if (box.contains({bb.minX, bb.minY}) && box.contains({bb.maxX, bb.maxY})) addItem({ItemType::Detail, i});
-    }
-  }
-  doc_->setSelection(items.take(), std::move(comps));
-}
-
-std::vector<ItemRef> BoardView::wireOf(int track) const {
-  // A wire as TopoR selects it: same-net tracks of one layer joined end to end, up to a pad, a via
-  // or a junction where several tracks meet (none of those is part of it). A conductor of a zipped pair:
-  // the whole section, both conductors (X once more takes both nets).
-  const Board& b = *doc_->board();
-  const Track& t0 = b.tracks[track];
-  if (t0.zip >= 0) {
-    std::vector<ItemRef> out;
-    for (int i = 0; i < int(b.tracks.size()); ++i)
-      if (b.tracks[i].zip == t0.zip) out.push_back({ItemType::Track, i});
-    return out;
-  }
-  const int net = t0.net;
-  const LayerId layer = t0.layer;
-  const LayerMask lm = LayerMask(1) << layer;
-  // The copper of the net the point lies in: a pad or a via (-1: none). The wire runs on inside it
-  // up to the connection point (the segments within one pad or via are part of the wire).
-  auto copperAt = [&](Vec2 p) -> std::pair<ItemType, int> {
-    for (int i = 0; i < int(b.pads.size()); ++i) {
-      const Pad& pad = b.pads[i];
-      if (pad.net == net && (pad.copper & lm) && pad.shapeGeom().contains(p)) return {ItemType::Pad, i};
-    }
-    for (int i = 0; i < int(b.vias.size()); ++i) {
-      const Via& v = b.vias[i];
-      if (v.net == net && v.onLayer(layer) && (v.pos.v() - p).len() <= v.diameter / 2.0) return {ItemType::Via, i};
-    }
-    return {ItemType::Track, -1};
-  };
-  // The vertices of the track graph: ends glued within 10 % of the width. Tracks shorter than that are the
-  // vertex itself and no branch of it; by a tolerance of half a width the short pieces of a serpentine and the
-  // tangents between arcs all met in one point, and the wire stopped there as at a junction.
-  std::vector<char> mine(b.tracks.size(), 0);
-  mine[track] = 1;
-  const topo::WireGraph g = topo::wireGraph(b, mine);
-  auto endOf = [&](const Track& t, int e) { return e ? t.b.v() : t.a.v(); };
-  // Ends that meet by no more than half a width: a free end of the graph, with one other track there.
-  auto touching = [&](Vec2 p, double tol) {
-    std::vector<int> ts;
-    for (int ti = 0; ti < int(b.tracks.size()); ++ti) {
-      const Track& t = b.tracks[ti];
-      if (t.net != net || t.layer != layer) continue;
-      if ((t.a.v() - p).len() <= tol || (t.b.v() - p).len() <= tol) ts.push_back(ti);
-    }
-    return ts;
-  };
-  std::vector<char> seen(b.tracks.size(), 0);
-  std::vector<ItemRef> out;
-  auto take = [&](int ti) {
-    seen[ti] = 1;
-    out.push_back({ItemType::Track, ti});
-  };
-  std::vector<std::pair<int, int>> todo{{track, 0}, {track, 1}};  // (track, the end to go on from)
-  take(track);
-  while (!todo.empty()) {
-    auto [ti, e] = todo.back();
-    todo.pop_back();
-    const Vec2 p = endOf(b.tracks[ti], e);
-    const int v = g.vid[ti][e];
-    int degree = 0;  // of the tracks that are more than the vertex (a loop round a via counts twice)
-    std::vector<int> others;
-    for (int o : g.ends[v])
-      if (!g.tiny[o]) {
-        ++degree;
-        if (o != ti && !r::contains(others, o)) others.push_back(o);
-      }
-    if (degree > 2) continue;  // a junction
-    if (degree <= 2)
-      for (int o : g.ends[v])
-        if (g.tiny[o] && !seen[o]) take(o);
-    if (!g.tiny[ti] && degree == 1) {
-      auto nb = touching(p, b.tracks[ti].width / 2.0);
-      if (nb.size() == 2) others.push_back(nb[0] == ti ? nb[1] : nb[0]);
-    }
-    const auto copper = copperAt(p);
-    for (int o : others) {
-      if (seen[o]) continue;
-      const Track& t = b.tracks[o];
-      const int nearEnd = g.vid[o][0] == v ? 0 : g.vid[o][1] == v ? 1 : (t.a.v() - p).len() <= (t.b.v() - p).len() ? 0 : 1;
-      const int farEnd = 1 - nearEnd;
-      if (copper.second >= 0 && copperAt(endOf(t, farEnd)) != copper) continue;  // leaves the pad or via: not this wire
-      take(o);
-      todo.push_back({o, farEnd});
-    }
-  }
-  return out;
-}
-
-void BoardView::selectWire() {
-  if (!doc_->hasBoard()) return;
-  ItemList items;
-  for (ItemRef r : doc_->selectedItems())
-    if (r.type == ItemType::Track && !items.contains(r))  // (a track of a wire taken already: the same wire)
-      for (ItemRef w : wireOf(r.index)) items.add(w);
-  if (std::vector<ItemRef> all = items.take(); !all.empty()) doc_->setSelection(std::move(all), {});
-}
-
-void BoardView::selectNet() {
-  if (!doc_->hasBoard()) return;
-  const Board& b = *doc_->board();
-  std::vector<char> nets(b.nets.size(), 0);
-  bool any = false;
-  for (ItemRef r : doc_->selectedItems())
-    if (int n = itemNet(b, r); n >= 0 && n < int(nets.size())) any = nets[size_t(n)] = 1;
-  if (!any) return;
-  auto mine = [&](int net) { return net >= 0 && net < int(nets.size()) && nets[size_t(net)]; };
-  std::vector<ItemRef> items;
-  for (int i = 0; i < int(b.tracks.size()); ++i)
-    if (mine(b.tracks[i].net)) items.push_back({ItemType::Track, i});
-  for (int i = 0; i < int(b.vias.size()); ++i)
-    if (mine(b.vias[i].net)) items.push_back({ItemType::Via, i});
-  for (int i = 0; i < int(b.pads.size()); ++i)
-    if (mine(b.pads[i].net)) items.push_back({ItemType::Pad, i});
-  doc_->setSelection(std::move(items), {});
-}
-
-void BoardView::cycleSelection() {
-  if (!doc_->hasBoard()) return;
-  auto items = doc_->selectedItems();
-  if (items.size() == 1 && items[0].type == ItemType::Track && cycleLevel_ != 1) {
-    cycleSeed_ = items[0].index;
-    cycleLevel_ = 1;
-    selectWire();
-  } else if (cycleLevel_ == 1 && cycleSeed_ >= 0) {
-    cycleLevel_ = 2;
-    selectNet();
-  } else if (cycleLevel_ == 2 && cycleSeed_ >= 0 && cycleSeed_ < int(doc_->board()->tracks.size())) {
-    cycleLevel_ = 0;
-    doc_->setSelection({{ItemType::Track, cycleSeed_}}, {});
-  }
 }
 
 void BoardView::startMeasure(MeasureKind k) {
@@ -1294,7 +825,7 @@ void BoardView::mouseMoveEvent(QMouseEvent* e) {
   }
   if (mode_ == Mode::Select && !panning_ && !frameStart_)
     setCursor(markerAt(pos) ? Qt::SizeAllCursor : Qt::ArrowCursor);
-  if (routing_ || mode_ == Mode::Measure || (mode_ == Mode::Draw && !drawPts_.empty()) || (mode_ == Mode::Via && viaStart_))
+  if (route_.on || mode_ == Mode::Measure || (mode_ == Mode::Draw && !drawPts_.empty()) || (mode_ == Mode::Via && viaStart_))
     update();  // (the tools are drawn over the board's picture)
   lastMouse_ = pos;
 }
@@ -1312,12 +843,12 @@ void BoardView::mouseReleaseEvent(QMouseEvent* e) {
       finishShape();  // a polygon or line ends with the right button
       return;
     }
-    if (mode_ == Mode::Route && routing_) {
+    if (mode_ == Mode::Route && route_.on) {
       // TopoR: the wire ends where it is (what was entered stays), the tool stays for the next one.
       finishRoute();
       return;
     }
-    if (routing_ || mode_ == Mode::Route || mode_ == Mode::Measure || mode_ == Mode::Draw || mode_ == Mode::Text) {
+    if (route_.on || mode_ == Mode::Route || mode_ == Mode::Measure || mode_ == Mode::Draw || mode_ == Mode::Text) {
       // In a tool the right button ends it, as TopoR's «Вернуться в основной режим».
       emit contextMenuRequested(e->globalPosition().toPoint());
       return;
@@ -1354,7 +885,7 @@ void BoardView::mouseDoubleClickEvent(QMouseEvent* e) {
       cyclePending_ = false;
     }
   }
-  if (mode_ == Mode::Route && routing_ && e->button() == Qt::LeftButton) finishRoute();
+  if (mode_ == Mode::Route && route_.on && e->button() == Qt::LeftButton) finishRoute();
   if (mode_ == Mode::Draw && e->button() == Qt::LeftButton) finishShape();
 }
 
@@ -1386,7 +917,7 @@ void BoardView::startFreestyle(topo::Push push) {
 }
 
 void BoardView::setMode(Mode m) {
-  if (routing_) cancelTool();
+  if (route_.on) cancelTool();
   if (drag_ != Drag::None) cancelDrag();
   mode_ = m;
   if (m == Mode::Route) routeFilterSet_ = false;
@@ -2475,13 +2006,7 @@ void BoardView::dropTools() {
   pendingClick_.reset();
   fsByModel_ = false;
   fsWay_.clear();
-  routing_ = false;
-  routeTracks_.clear();
-  routeVias_.clear();
-  routeFrom_.reset();
-  routeTarget_.reset();
-  routeLanding_.reset();
-  pr_ = {};
+  route_ = {};
   drawPts_.clear();
   viaStart_.reset();
   swapPicked_ = -1;
@@ -2518,27 +2043,27 @@ void BoardView::cancelDrag() {
 void BoardView::changeTrackWidth() {
   if (!doc_->hasBoard()) return;
   Board& b = *doc_->board();
-  Coord cur = routing_ ? routeWidth_ : 0;
+  Coord cur = route_.on ? route_.width : 0;
   std::vector<int> nets;
-  LayerId layer = routing_ ? routeLayer_ : doc_->activeCopper();
-  if (routing_) nets.push_back(routeNet_);
+  LayerId layer = route_.on ? route_.layer : doc_->activeCopper();
+  if (route_.on) nets.push_back(route_.net);
   for (ItemRef r : doc_->selectedItems())
     if (r.type == ItemType::Track) {
       cur = b.tracks[r.index].width;
       layer = b.tracks[r.index].layer;
       if (!r::contains(nets, b.tracks[r.index].net)) nets.push_back(b.tracks[r.index].net);
     }
-  if (!routing_ && nets.empty()) return;
-  if (!routing_ && r::any_of(doc_->selectedItems(), [&](ItemRef r) { return r.type == ItemType::Track && b.tracks[r.index].zip >= 0; })) {
+  if (!route_.on && nets.empty()) return;
+  if (!route_.on && r::any_of(doc_->selectedItems(), [&](ItemRef r) { return r.type == ItemType::Track && b.tracks[r.index].zip >= 0; })) {
     emit status(tr("Ширина проводников застёгнутой дифф. пары задаётся правилом волнового сопротивления"));
     return;
   }
   std::erase(nets, kNoNet);
   auto w = askTrackWidth(this, doc_, nets, layer, cur > 0 ? cur : b.netClasses[0].trackWidth);
   if (!w) return;
-  if (routing_) {
-    routeWidth_ = *w;
-    routeWidthOwn_ = true;
+  if (route_.on) {
+    route_.width = *w;
+    route_.widthOwn = true;
     refresh();
     return;
   }
@@ -2781,11 +2306,8 @@ void BoardView::cancelTool() {
     cancelDrag();
     return;
   }
-  if (routing_) {
-    routing_ = false;
-    routeTracks_.clear();
-    routeVias_.clear();
-    pr_ = {};
+  if (route_.on) {
+    route_ = {};
     emit status(tr("Прокладка отменена"));
     refresh();
     return;
@@ -2810,173 +2332,11 @@ void BoardView::cancelTool() {
   else doc_->clearSelection();
 }
 
-// ---------------------------------------------------------------- routing tool
-
-Coord BoardView::routeWidthAt(const Pick& pk, LayerId layer) const {
-  const Board& b = *doc_->board();
-  const int net = pk.item ? itemNet(b, *pk.item) : kNoNet;
-  const Coord rule = b.trackWidth(net, layer);
-  if (!pk.item) return rule;
-  if (pk.item->type == ItemType::Track) {
-    const Track& t = b.tracks[size_t(pk.item->index)];
-    return t.layer == layer && t.zip < 0 && t.width > 0 ? t.width : rule;
-  }
-  if (pk.item->type != ItemType::Pad && pk.item->type != ItemType::Via) return rule;
-  std::optional<Coord> one;
-  for (const Shape& s : itemShapes(b, *pk.item, 0, layer))
-    for (const Track& t : b.tracks) {
-      if (t.net != net || t.layer != layer || t.zip >= 0) continue;
-      if (s.distance(t.a.v()) > 0 && s.distance(t.b.v()) > 0) continue;
-      if (one && *one != t.width) return rule;  // (of several widths: none of them is the one)
-      one = t.width;
-    }
-  return one.value_or(rule);
-}
-
-void BoardView::routeStart(const Pick& pk, Vec2 at) {
-  Board& b = *doc_->board();
-  routing_ = true;
-  routeFrom_ = pk.item;
-  targetIndex_ = 0;
-  routeNet_ = pk.item ? itemNet(b, *pk.item) : kNoNet;
-  routeLayer_ = doc_->activeCopper();
-  if (pk.item) {
-    LayerMask lm = itemLayers(b, *pk.item);
-    if (!((lm >> routeLayer_) & 1))
-      for (LayerId l : b.copperLayers())
-        if ((lm >> l) & 1) { routeLayer_ = l; break; }
-  }
-  doc_->setActiveLayer(routeLayer_);
-  routeWidth_ = routeWidthAt(pk, routeLayer_);
-  routeWidthOwn_ = routeWidth_ != b.trackWidth(routeNet_, routeLayer_);
-  routeTracks_.clear();
-  routeVias_.clear();
-  routeLast_ = at;
-  routeDir_.reset();
-  updateRouteHint();
-  emit status(tr("Прокладка цепи %1 на слое %2: «;» — проложить до ближайшего соединения, Q — другая цель, V — переход, "
-                 "Backspace — отменить, Enter или правая кнопка — завершить; щелчок у проводника, контакта или перехода цепи завершает")
-                  .arg(routeNet_ >= 0 ? QString::fromStdString(b.nets[routeNet_].name) : tr("(без цепи)"),
-                       QString::fromStdString(b.layers[routeLayer_].name)));
-}
-
-Vec2 BoardView::constrained(Vec2 from, Vec2 to) const {
-  if (angle_ != RouteAngle::Deg45) return to;
-  Vec2 d = to - from;
-  double ang = std::atan2(d.y, d.x);
-  double q = std::round(ang / (kPi / 4)) * (kPi / 4);
-  double len = d.len();
-  // Project onto the nearest 45-degree direction.
-  Vec2 dir{std::cos(q), std::sin(q)};
-  return snappedOnLine(from + dir * (d.dot(dir) > 0 ? d.dot(dir) : len), dir);
-}
-
-// A point held to a line through `p` along `dir`, with the grid on: where the line crosses the grid line nearest
-// `p` — both coordinates on the grid when the line goes through a grid point, the free one at least when not.
-Vec2 BoardView::snappedOnLine(Vec2 p, Vec2 dir) const {
-  if (!doc_->hasBoard() || !doc_->display().alignToGrid || dir.len2() == 0) return p;
-  Vec2 g = snapped(p);
-  dir = dir.normalized();
-  if (std::abs(dir.y) < 1e-9) return {g.x, p.y};
-  if (std::abs(dir.x) < 1e-9) return {p.x, g.y};
-  Vec2 byX = p + dir * ((g.x - p.x) / dir.x), byY = p + dir * ((g.y - p.y) / dir.y);
-  return (byX - p).len2() <= (byY - p).len2() ? byX : byY;
-}
-
-std::optional<Track> BoardView::makeSegment(Vec2 from, Vec2 to) const {
-  if ((to - from).len2() < 1) return std::nullopt;
-  Track t;
-  t.a = Point(from);
-  t.b = Point(to);
-  t.width = routeWidth_;
-  t.layer = routeLayer_;
-  t.net = routeNet_;
-  if (angle_ == RouteAngle::Arc && routeDir_) {
-    // Arc tangent to the previous segment: centre on the normal at `from`.
-    Vec2 d = *routeDir_;
-    Vec2 n = d.perp();
-    Vec2 e = to - from;
-    double denom = 2 * n.dot(e);
-    if (std::abs(denom) > 1e-3 * e.len()) {
-      double k = e.len2() / denom;
-      Vec2 c = from + n * k;
-      double r = std::abs(k);
-      Vec2 mid = c + ((from + to) * 0.5 - c).normalized() * r;
-      if (((from + to) * 0.5 - c).len() < 1) mid = c + d * r;  // half circle
-      t.mid = Point(mid);
-    }
-  }
-  return t;
-}
-
-double BoardView::rubberMargin(const Track& t) const {
-  const Board& b = *doc_->board();
-  double worst = std::numeric_limits<double>::max();
-  // Capsule(s) of the rubber segment.
-  auto pts = t.path();
-  for (size_t i = 1; i < pts.size(); ++i) {
-    Shape s = Shape::capsule(pts[i - 1], pts[i], t.width / 2.0);
-    worst = std::min(worst, shapeMargin(b, doc_->index(), s, LayerMask(1) << t.layer, t.net));
-  }
-  return worst;
-}
-
-void BoardView::routeAddPoint(Vec2 at, const Pick& pk) {
-  auto seg = makeSegment(routeLast_, at);
-  if (seg) {
-    routeTracks_.push_back(*seg);
-    Vec2 dir = seg->isArc() ? (seg->b.v() - seg->mid->v()).normalized() : (seg->b.v() - seg->a.v()).normalized();
-    if (seg->isArc()) {
-      // Tangent at the arc end: perpendicular to the radius.
-      auto g = ArcGeom::fromThreePoints(seg->a.v(), seg->mid->v(), seg->b.v());
-      Vec2 rad = seg->b.v() - g.center;
-      dir = (g.sweep > 0 ? rad.perp() : -rad.perp()).normalized();
-    }
-    routeDir_ = dir;
-    routeLast_ = at;
-    updateRouteHint();
-  }
-  // Clicking an item of the same net ends the route on it.
-  if (pk.item && routeNet_ != kNoNet && itemNet(*doc_->board(), *pk.item) == routeNet_ && pk.item->type != ItemType::Track)
-    finishRoute();
-  refresh();
-}
-
-void BoardView::routeAddVia() {
-  if (!routing_) return;
-  if (routePair_) {
-    pairAddVia();
-    return;
-  }
-  Board& b = *doc_->board();
-  const NetClass& nc = b.classOf(routeNet_);
-  Via v;
-  v.pos = Point(routeLast_);
-  v.net = routeNet_;
-  v.diameter = nc.viaDiameter;
-  v.drill = nc.viaDrill;
-  v.layers = b.allCopperMask();
-  routeVias_.push_back(v);
-  routeDir_.reset();
-  routeLayer_ = nextCopper(routeLayer_);
-  if (!routeWidthOwn_) routeWidth_ = b.trackWidth(routeNet_, routeLayer_);
-  doc_->setActiveLayer(routeLayer_);
-  updateRouteHint();
-  refresh();
-}
-
-LayerId BoardView::nextCopper(LayerId l) const {
-  auto cu = doc_->board()->copperLayers();
-  auto it = r::find(cu, l);
-  return it == cu.end() ? cu.front() : cu[size_t(it - cu.begin() + 1) % cu.size()];
-}
-
-void BoardView::toggleLayer() {
-  if (routing_) routeAddVia();
-}
+// ---------------------------------------------------------------- layers, nets and the clipboard of the selection
+// (the routing tool: BoardRoute.cpp)
 
 void BoardView::changeLayer() {
-  if (routing_) {
+  if (route_.on) {
     routeAddVia();
     return;
   }
@@ -3168,224 +2528,9 @@ void BoardView::paste() {
   refresh();
 }
 
-void BoardView::invertSelection() {
-  if (!doc_->hasBoard()) return;
-  const Board& b = *doc_->board();
-  const DisplayControl& d = doc_->display();
-  uint32_t filter = doc_->selectionFilter();
-  const ItemList items(doc_->selectedItems());
-  std::vector<char> comps(b.components.size(), 0);
-  for (int c : doc_->selectedComponents())
-    if (c >= 0 && c < int(comps.size())) comps[size_t(c)] = 1;
-  std::vector<ItemRef> ni;
-  std::vector<int> nc;
-  if ((filter & SelWires) && d.flag("showWires"))
-    for (int i = 0; i < int(b.tracks.size()); ++i)
-      if (layerVisible(b.tracks[i].layer) && !items.contains(ItemRef{ItemType::Track, i}))
-        ni.push_back({ItemType::Track, i});
-  if ((filter & SelVias) && d.flag("showVias"))
-    for (int i = 0; i < int(b.vias.size()); ++i)
-      if (!items.contains(ItemRef{ItemType::Via, i})) ni.push_back({ItemType::Via, i});
-  if ((filter & SelCoppers) && d.flag("showCoppers"))
-    for (int i = 0; i < int(b.zones.size()); ++i)
-      if (layerVisible(b.zones[i].layer) && !items.contains(ItemRef{ItemType::Zone, i}))
-        ni.push_back({ItemType::Zone, i});
-  if (filter & SelComponents)
-    for (int i = 0; i < int(b.components.size()); ++i)
-      if (componentVisible(i) && !comps[size_t(i)]) nc.push_back(i);
-  doc_->setSelection(std::move(ni), std::move(nc));
-}
-
 void BoardView::viaKey() {
-  if (routing_) routeAddVia();
+  if (route_.on) routeAddVia();
   else startVias(ViaKind::Single);
-}
-
-void BoardView::routeUndoLast() {
-  if (mode_ == Mode::Draw && !drawPts_.empty()) {
-    drawPts_.pop_back();
-    refresh();
-    return;
-  }
-  if (routing_ && routePair_) {
-    pairUndoLast();
-    return;
-  }
-  if (!routing_ || routeTracks_.empty()) return;
-  Track t = routeTracks_.back();
-  routeTracks_.pop_back();
-  if (!routeVias_.empty() && Point(routeLast_) == routeVias_.back().pos && t.layer != routeLayer_) {
-    routeVias_.pop_back();
-    routeLayer_ = t.layer;
-    doc_->setActiveLayer(routeLayer_);
-  }
-  routeLast_ = t.a.v();
-  routeDir_.reset();
-  if (!routeTracks_.empty()) {
-    const Track& pr = routeTracks_.back();
-    routeDir_ = (pr.b.v() - pr.a.v()).normalized();
-  }
-  updateRouteHint();
-  refresh();
-}
-
-int BoardView::routeFromCluster() const {
-  if (!routeFrom_) return -1;
-  const Connectivity& conn = doc_->connectivity();
-  switch (routeFrom_->type) {
-    case ItemType::Pad: return conn.padCluster[size_t(routeFrom_->index)];
-    case ItemType::Track: return conn.trackCluster[size_t(routeFrom_->index)];
-    case ItemType::Via: return conn.viaCluster[size_t(routeFrom_->index)];
-    default: return -1;
-  }
-}
-
-namespace {
-
-bool joined(Vec2 a, Vec2 b) { return (a - b).len() <= edit::kJoinTol; }
-
-// The point of a wire's centre line nearest `w`.
-Vec2 nearestOnTrack(const Track& t, Vec2 w) {
-  Vec2 best = t.a.v();
-  double bd = std::numeric_limits<double>::max();
-  auto pts = t.path(500);
-  for (size_t i = 1; i < pts.size(); ++i) {
-    Vec2 q = closestPointOnSegment(w, pts[i - 1], pts[i]);
-    if (double d = (q - w).len2(); d < bd) bd = d, best = q;
-  }
-  return best;
-}
-
-}  // namespace
-
-std::optional<BoardView::RouteLanding> BoardView::routeMagnet(Vec2 w) const {
-  if (!routing_ || routePair_ || routeNet_ == kNoNet) return std::nullopt;
-  const Board& b = *doc_->board();
-  const Connectivity& conn = doc_->connectivity();
-  const int from = routeFromCluster();
-  const double reach = 8 / scale_;
-  BBox box;
-  box.add(w);
-  std::optional<RouteLanding> best;
-  auto better = std::tuple(3, 0.0);  // a centre, a wire's end, a place on a wire; the nearest of them
-  auto offer = [&](int rank, Vec2 at, int track) {
-    auto key = std::tuple(rank, (at - w).len());
-    if (key < better) better = key, best = RouteLanding{at, track};
-  };
-  doc_->index().query(box.inflated(reach), LayerMask(1) << routeLayer_, [&](ItemRef r) {
-    if (r.type == ItemType::Pad) {
-      const Pad& p = b.pads[size_t(r.index)];
-      if (p.net == routeNet_ && p.onLayer(routeLayer_) && conn.padCluster[size_t(r.index)] != from && p.shapeGeom().distance(w) <= reach)
-        offer(0, p.pos.v(), -1);
-    } else if (r.type == ItemType::Via) {
-      const Via& v = b.vias[size_t(r.index)];
-      if (v.net == routeNet_ && v.onLayer(routeLayer_) && conn.viaCluster[size_t(r.index)] != from &&
-          (v.pos.v() - w).len() <= v.diameter / 2.0 + reach)
-        offer(0, v.pos.v(), -1);
-    } else if (r.type == ItemType::Track) {
-      // Any wire of the net on the layer, the one the wire began from among them (TopoR closes a loop on it): the
-      // segment ends on its axis — but not where the segment begins.
-      const Track& t = b.tracks[size_t(r.index)];
-      if (t.net != routeNet_ || t.layer != routeLayer_) return;
-      const double near = t.width / 2.0 + reach;
-      auto land = [&](int rank, Vec2 at, int track) {
-        if ((at - routeLast_).len() > near) offer(rank, at, track);
-      };
-      if ((t.a.v() - w).len() <= near) land(1, t.a.v(), -1);
-      else if ((t.b.v() - w).len() <= near) land(1, t.b.v(), -1);
-      else if (Vec2 q = nearestOnTrack(t, w); (q - w).len() <= near) land(2, q, r.index);
-    }
-  });
-  return best;
-}
-
-void BoardView::routeLand(const RouteLanding& at) {
-  if (auto seg = makeSegment(routeLast_, at.at)) routeTracks_.push_back(*seg);
-  routeLast_ = at.at;
-  routeLanding_ = at;
-  finishRoute();
-}
-
-void BoardView::updateRouteHint() {
-  routeHint_.clear();
-  routeHintBoard_.clear();
-  routeTarget_.reset();
-  if (!routing_ || routeNet_ == kNoNet) return;
-  const Board& b = *doc_->board();
-  const Connectivity& conn = doc_->connectivity();
-  const int from = routeFromCluster();
-  // The nearest point of every group of the net not joined to the start, on the routing layer.
-  struct Cand {
-    double d = std::numeric_limits<double>::max();
-    RouteLanding to;
-    std::optional<topo::ModelConnection> way;
-  };
-  std::map<int, Cand> nearest;
-  auto offer = [&](int cluster, Vec2 p, int track) {
-    double d = (p - routeLast_).len();
-    if (cluster == from || cluster < 0 || d < 1) return;
-    Cand& c = nearest[cluster];
-    if (d < c.d) c = Cand{d, {p, track}, {}};
-  };
-  for (int i = 0; i < int(b.pads.size()); ++i)
-    if (b.pads[i].net == routeNet_ && b.pads[i].onLayer(routeLayer_)) offer(conn.padCluster[i], b.pads[i].pos.v(), -1);
-  for (int i = 0; i < int(b.vias.size()); ++i)
-    if (b.vias[i].net == routeNet_ && b.vias[i].onLayer(routeLayer_)) offer(conn.viaCluster[i], b.vias[i].pos.v(), -1);
-  for (int i = 0; i < int(b.tracks.size()); ++i) {
-    const Track& t = b.tracks[i];
-    if (t.net != routeNet_ || t.layer != routeLayer_) continue;
-    Vec2 q = nearestOnTrack(t, routeLast_);
-    offer(conn.trackCluster[i], q, joined(q, t.a.v()) || joined(q, t.b.v()) ? -1 : i);
-  }
-  std::vector<Cand> cands;
-  for (auto& [cluster, c] : nearest) {
-    // A place on a wire inside a pad of its group: the pad's centre.
-    for (int i = 0; i < int(b.pads.size()) && c.to.track >= 0; ++i)
-      if (conn.padCluster[i] == cluster && b.pads[i].onLayer(routeLayer_) && b.pads[i].shapeGeom().contains(c.to.at)) c.to = {b.pads[i].pos.v(), -1};
-    cands.push_back(c);
-  }
-  if (cands.empty()) return;
-  // The nearest few by the line, then by the way over the model's triangles: what is near may be behind a wall of
-  // other nets' wires, and a way with room comes before one squeezed in.
-  constexpr size_t kTried = 5;
-  r::sort(cands, {}, &Cand::d);
-  if (cands.size() > kTried) cands.resize(kTried);
-  const topo::Topology& model = doc_->topology();
-  const Coord widthMin = std::min(routeWidth_, b.minTrackWidth(routeNet_, routeLayer_));
-  const Coord clearance = b.clearance(routeNet_, routeLayer_);
-  parallelFor(cands.size(), [&](size_t i) {
-    cands[i].way = topo::connectionOnModel(model, routeLast_, cands[i].to.at, routeLayer_, routeNet_, routeWidth_, widthMin, clearance);
-  });
-  r::stable_sort(cands, {}, [](const Cand& c) {
-    return c.way ? std::tuple(int(c.way->squeezed), c.way->length) : std::tuple(2, 0.0);
-  });
-  const Cand& c = cands[size_t(targetIndex_) % cands.size()];
-  routeTarget_ = c.to;
-  if (c.way) {
-    topo::DrawnConnection drawn = topo::drawConnection(b, *c.way);
-    routeHint_ = std::move(drawn.tracks);
-    routeHintBoard_ = std::move(drawn.board);
-  }
-}
-
-void BoardView::nextTarget() {
-  if (!routing_) return;
-  ++targetIndex_;
-  updateRouteHint();
-  refresh();
-}
-
-void BoardView::routeToTarget() {
-  if (!routing_) return;
-  if (routeHint_.empty()) {
-    emit status(tr("Путь до цели в текущем слое не найден"));
-    return;
-  }
-  for (auto& t : routeHint_) routeTracks_.push_back(t);
-  routeHint_.clear();
-  routeLanding_ = routeTarget_;
-  routeMoved_ = std::move(routeHintBoard_);
-  finishRoute();
 }
 
 void BoardView::selectCopper(int toporIndex) {
@@ -3395,10 +2540,10 @@ void BoardView::selectCopper(int toporIndex) {
   int idx = toporIndex == 0 ? n - 1 : toporIndex - 1;  // copper index: 0 = top
   if (idx < 0 || idx >= n) return;
   LayerId l = b.copperByIndex(idx);
-  if (routing_ && l != routeLayer_) {
+  if (route_.on && l != route_.layer) {
     routeAddVia();
-    routeLayer_ = l;
-    if (!routeWidthOwn_) routeWidth_ = b.trackWidth(routeNet_, routeLayer_);
+    route_.layer = l;
+    if (!route_.widthOwn) route_.width = b.trackWidth(route_.net, route_.layer);
     updateRouteHint();
   }
   doc_->setActiveLayer(l);
@@ -3456,336 +2601,6 @@ void BoardView::toggleFix() {
   }
   for (int ci : comps) b.components[ci].locked = !allFixed;
   doc_->commitEdit(before, allFixed ? tr("Расфиксировать") : tr("Фиксировать"));
-}
-
-// Ctrl+A: what a crossing frame round the whole board would take — by the selection filter and the
-// visibility of the layers and kinds, as TopoR does.
-void BoardView::selectAll() {
-  if (!doc_->hasBoard()) return;
-  const Board& b = *doc_->board();
-  BBox all;
-  for (const auto& loop : b.outline)
-    for (Vec2 p : loop) all.add(p);
-  for (const Track& t : b.tracks) all.add(itemBBox(b, {ItemType::Track, int(&t - b.tracks.data())}));
-  for (const Via& v : b.vias) all.add(v.pos.v());
-  for (const Pad& p : b.pads) all.add(p.pos.v());
-  for (const Text& t : b.texts) all.add(itemBBox(b, {ItemType::Text, int(&t - b.texts.data())}));
-  for (const Graphic& g : b.graphics) all.add(itemBBox(b, {ItemType::Detail, int(&g - b.graphics.data())}));
-  if (!all.valid()) return;
-  const double margin = 10 * kNmPerMm;
-  QPointF a = toScreen({all.minX - margin, all.minY - margin}), c = toScreen({all.maxX + margin, all.maxY + margin});
-  selectInFrame(QRectF(a, c).normalized(), true, false);
-}
-
-void BoardView::finishRoute() {
-  if (!routing_) return;
-  if (routePair_) {
-    pairFinish(std::nullopt);
-    return;
-  }
-  Board& b = *doc_->board();
-  routing_ = false;
-  if (!routeTracks_.empty() || !routeVias_.empty()) {
-    auto before = doc_->beginEdit();
-    int landed = routeLanding_ ? routeLanding_->track : -1;
-    if (!routeMoved_.empty()) {  // the wires that make room for it moved over; the wire landed on is not among them
-      const uint32_t id = landed >= 0 ? b.tracks[size_t(landed)].id : 0;
-      b.tracks = std::move(routeMoved_);
-      if (landed >= 0) landed = int(r::find(b.tracks, id, &Track::id) - b.tracks.begin());
-      routeMoved_.clear();
-    }
-    if (landed >= 0 && landed < int(b.tracks.size()) && b.tracks[size_t(landed)].zip < 0) {
-      // Ended on a wire between its ends: a vertex of the wire there (an arc's split that cannot land on it is undone).
-      const int ti = landed;
-      const Track was = b.tracks[size_t(ti)];
-      if (int second = edit::splitTrack(b, ti, routeLanding_->at); second >= 0 && !joined(b.tracks[size_t(second)].a.v(), routeLanding_->at)) {
-        b.tracks[size_t(ti)] = was;
-        b.tracks.pop_back();
-      }
-    }
-    for (auto& t : routeTracks_) b.tracks.push_back(t);
-    for (auto& v : routeVias_) b.vias.push_back(v);
-    doc_->commitEdit(before, tr("Прокладка проводника"));
-  }
-  routeTracks_.clear();
-  routeVias_.clear();
-  routeLanding_.reset();
-  emit status(tr("Проводник проложен"));
-  refresh();
-}
-
-// ---------------------------------------------------------------- the differential pair laid by hand
-
-std::optional<Vec2> BoardView::partnerOf(ItemRef item, int otherNet) const {
-  const Board& b = *doc_->board();
-  Vec2 at;
-  int comp = -1;
-  if (item.type == ItemType::Pad) {
-    at = b.pads[size_t(item.index)].pos.v();
-    comp = b.pads[size_t(item.index)].component;
-  } else if (item.type == ItemType::Via) {
-    at = b.vias[size_t(item.index)].pos.v();
-  } else {
-    return std::nullopt;
-  }
-  std::optional<Vec2> best;
-  double bd = 1e300;
-  for (int pass = 0; pass < 2 && !best; ++pass)  // its component's pads first, then any pad or via within 10 mm
-    for (const Pad& pad : b.pads) {
-      if (pad.net != otherNet || (pass == 0 && (comp < 0 || pad.component != comp))) continue;
-      if (double d = (pad.pos.v() - at).len(); d < bd && (pass == 0 || d < 10 * kNmPerMm)) bd = d, best = pad.pos.v();
-    }
-  if (!best)
-    for (const Via& v : b.vias)
-      if (v.net == otherNet)
-        if (double d = (v.pos.v() - at).len(); d < bd && d < 10 * kNmPerMm) bd = d, best = v.pos.v();
-  return best;
-}
-
-std::vector<Track> BoardView::pairCopper(const PairRoute::Section& s) const {
-  std::vector<Track> out;
-  if (s.axis.empty()) return out;
-  const double off = double(pr_.w + pr_.gap) / 2.0;
-  const int side = pr_.pSide ? pr_.pSide : 1;
-  for (int k = 0; k < 2; ++k) {  // [0] negative, [1] positive
-    const double sg = (k ? 1.0 : -1.0) * side;
-    std::vector<Track> cond = offsetRun(s.axis, sg * off, 4 * double(2 * pr_.w + pr_.gap));
-    if (cond.empty()) continue;
-    const int net = k ? pr_.netP : pr_.netN;
-    for (Track& t : cond) {
-      t.width = pr_.w;
-      t.layer = s.layer;
-      t.net = net;
-      out.push_back(t);
-    }
-    auto stub = [&](Vec2 a, Vec2 c) {
-      if ((a - c).len() <= edit::kJoinTol) return;
-      Track t;
-      t.a = Point(a);
-      t.b = Point(c);
-      t.width = pr_.w;
-      t.layer = s.layer;
-      t.net = net;
-      out.push_back(t);
-    };
-    stub(k ? s.fromP : s.fromN, cond.front().a.v());
-    if (s.hasTo) stub(cond.back().b.v(), k ? s.toP : s.toN);
-  }
-  return out;
-}
-
-void BoardView::pairStart(const Pick& pk) {
-  const Board& b = *doc_->board();
-  const int net = pk.item ? itemNet(b, *pk.item) : kNoNet;
-  const int pair = b.pairOfNet(net);
-  if (pair < 0 || !pk.item || (pk.item->type != ItemType::Pad && pk.item->type != ItemType::Via)) {
-    emit status(tr("Прокладка дифф. пары: щёлкните контакт цепи дифференциального сигнала"));
-    return;
-  }
-  // The pair's nets: the positive one of its first signal's cluster.
-  const DiffSignal& ds = b.hispeed.diffSignals[size_t(pair)];
-  std::vector<int> pn[2];
-  for (int k = 0; k < 2; ++k)
-    if (const SignalCluster* c = b.hispeed.clusterOf(k ? ds.signalB : ds.signalA))
-      for (const std::string& n : c->nets)
-        if (int ni = b.findNet(n); ni >= 0) pn[k].push_back(ni);
-  const bool positive = r::contains(pn[0], net);
-  const int other = positive ? (pn[1].empty() ? kNoNet : pn[1].front()) : (pn[0].empty() ? kNoNet : pn[0].front());
-  const auto partner = partnerOf(*pk.item, other);
-  if (other == kNoNet || !partner) {
-    emit status(tr("Прокладка дифф. пары: у контакта нет парного контакта другой цепи"));
-    return;
-  }
-  LayerId layer = doc_->activeCopper();
-  const LayerMask lm = itemLayers(b, *pk.item);
-  if (!((lm >> layer) & 1))
-    for (LayerId l : b.copperLayers())
-      if ((lm >> l) & 1) {
-        layer = l;
-        break;
-      }
-  Coord w = 0, gap = 0;
-  if (!b.pairRule(pair, layer, w, gap)) {
-    emit status(tr("Прокладка дифф. пары: нет правила волнового сопротивления пары на слое %1").arg(QString::fromStdString(b.layers[size_t(layer)].name)));
-    return;
-  }
-  pr_ = {};
-  pr_.pair = pair;
-  pr_.netP = positive ? net : other;
-  pr_.netN = positive ? other : net;
-  pr_.w = w;
-  pr_.gap = gap;
-  pr_.fromP = positive ? pk.snap : *partner;
-  pr_.fromN = positive ? *partner : pk.snap;
-  routing_ = true;
-  routeNet_ = net;
-  routeLayer_ = layer;
-  doc_->setActiveLayer(layer);
-  routeWidth_ = 2 * w + gap;
-  routeTracks_.clear();
-  routeVias_.clear();
-  routeLast_ = (pr_.fromP + pr_.fromN) * 0.5;
-  routeDir_.reset();
-  routeHint_.clear();
-  routeTarget_.reset();
-  emit status(tr("Прокладка дифф. пары %1: щёлкните, где поставить замок").arg(QString::fromStdString(ds.name)));
-  refresh();
-}
-
-void BoardView::pairAddPoint(Vec2 at, const Pick& pk) {
-  const Board& b = *doc_->board();
-  if (!pr_.clasp) {  // the second click: the clasp
-    pr_.clasp = true;
-    routeLast_ = at;
-    routeDir_.reset();
-    emit status(tr("Ведите пару; щелчок по контакту цепи пары — завершить, V — смена слоя, Enter — закончить"));
-    refresh();
-    return;
-  }
-  // A pad or via of the pair's nets: the clasp at the end of the last segment, the conductors to it and its partner.
-  if (pk.item && (pk.item->type == ItemType::Pad || pk.item->type == ItemType::Via) && !routeTracks_.empty()) {
-    const int net = itemNet(b, *pk.item);
-    if (net == pr_.netP || net == pr_.netN) {
-      if (auto partner = partnerOf(*pk.item, net == pr_.netP ? pr_.netN : pr_.netP)) {
-        pairFinish(net == pr_.netP ? std::pair{pk.snap, *partner} : std::pair{*partner, pk.snap});
-        return;
-      }
-    }
-  }
-  auto seg = makeSegment(routeLast_, at);
-  if (!seg) return;
-  seg->net = kNoNet;
-  if (routeTracks_.empty() && pr_.done.empty() && pr_.pSide == 0) {  // the positive conductor on the side of its pad
-    const Vec2 d = seg->b.v() - seg->a.v();
-    pr_.pSide = d.cross(pr_.fromP - seg->a.v()) >= 0 ? 1 : -1;
-  }
-  routeTracks_.push_back(*seg);
-  Vec2 dir = (seg->b.v() - seg->a.v()).normalized();
-  if (seg->isArc()) {
-    auto g = ArcGeom::fromThreePoints(seg->a.v(), seg->mid->v(), seg->b.v());
-    Vec2 rad = seg->b.v() - g.center;
-    dir = (g.sweep > 0 ? rad.perp() : rad.perp() * -1.0).normalized();
-  }
-  routeDir_ = dir;
-  routeLast_ = at;
-  refresh();
-}
-
-void BoardView::pairAddVia() {
-  if (!pr_.clasp || routeTracks_.empty() || !routeDir_) return;
-  Board& b = *doc_->board();
-  // The section ends at a clasp here; two vias abreast of it, as far apart as the vias and the pair's gap need;
-  // the next section starts from them on the next layer at a clasp on the same spot.
-  const NetClass& nc = b.classOf(pr_.netP);
-  const double s = std::max(double(nc.viaDiameter + b.clearance(pr_.netP, pr_.netN, routeLayer_)), double(pr_.w + pr_.gap));
-  const Vec2 n = routeDir_->perp() * double(pr_.pSide ? pr_.pSide : 1);
-  const Vec2 viaP = routeLast_ + n * (s / 2), viaN = routeLast_ - n * (s / 2);
-  PairRoute::Section sec{routeLayer_, routeTracks_, pr_.fromP, pr_.fromN, viaP, viaN, true};
-  pr_.done.push_back(sec);
-  for (auto [pos, net] : {std::pair{viaP, pr_.netP}, std::pair{viaN, pr_.netN}}) {
-    Via v;
-    v.pos = Point(pos);
-    v.net = net;
-    v.diameter = nc.viaDiameter;
-    v.drill = nc.viaDrill;
-    v.layers = b.allCopperMask();
-    pr_.vias.push_back(v);
-  }
-  routeLayer_ = nextCopper(routeLayer_);
-  doc_->setActiveLayer(routeLayer_);
-  Coord w = pr_.w, gap = pr_.gap;
-  if (b.pairRule(pr_.pair, routeLayer_, w, gap)) {
-    pr_.w = w;
-    pr_.gap = gap;
-  }
-  routeWidth_ = 2 * pr_.w + pr_.gap;
-  routeTracks_.clear();
-  pr_.fromP = viaP;
-  pr_.fromN = viaN;
-  refresh();
-}
-
-void BoardView::pairUndoLast() {
-  if (!routeTracks_.empty()) {
-    const Track t = routeTracks_.back();
-    routeTracks_.pop_back();
-    routeLast_ = t.a.v();  // back to where the piece began (the clasp, for the first)
-    routeDir_.reset();
-    if (!routeTracks_.empty()) routeDir_ = (routeTracks_.back().b.v() - routeTracks_.back().a.v()).normalized();
-  } else if (!pr_.done.empty()) {  // back over the change of layer
-    PairRoute::Section sec = pr_.done.back();
-    pr_.done.pop_back();
-    pr_.vias.resize(pr_.vias.size() >= 2 ? pr_.vias.size() - 2 : 0);
-    routeLayer_ = sec.layer;
-    doc_->setActiveLayer(routeLayer_);
-    routeTracks_ = sec.axis;
-    pr_.fromP = sec.fromP;
-    pr_.fromN = sec.fromN;
-    routeLast_ = routeTracks_.back().b.v();
-    routeDir_ = (routeTracks_.back().b.v() - routeTracks_.back().a.v()).normalized();
-  } else if (pr_.clasp) {
-    pr_.clasp = false;
-    routeLast_ = (pr_.fromP + pr_.fromN) * 0.5;
-    routeDir_.reset();
-  }
-  refresh();
-}
-
-void BoardView::pairFinish(std::optional<std::pair<Vec2, Vec2>> endPads) {
-  Board& b = *doc_->board();
-  routing_ = false;
-  std::vector<PairRoute::Section> all = pr_.done;
-  if (pr_.clasp && !routeTracks_.empty()) {
-    PairRoute::Section last{routeLayer_, routeTracks_, pr_.fromP, pr_.fromN, {}, {}, false};
-    if (endPads) {
-      last.toP = endPads->first;
-      last.toN = endPads->second;
-      last.hasTo = true;
-    }
-    all.push_back(last);
-  }
-  if (all.empty()) {
-    pr_ = {};
-    routeTracks_.clear();
-    emit status(tr("Прокладка дифф. пары отменена"));
-    refresh();
-    return;
-  }
-  auto before = doc_->beginEdit();
-  for (const auto& sec : all) {
-    ZippedWire z;
-    z.layer = sec.layer;
-    z.pair = pr_.pair;
-    z.netP = pr_.netP;
-    z.netN = pr_.netN;
-    z.pSide = pr_.pSide ? pr_.pSide : 1;
-    Coord w = pr_.w, gap = pr_.gap;
-    b.pairRule(pr_.pair, sec.layer, w, gap);
-    z.condWidth = w;
-    z.gap = gap;
-    z.axis = sec.axis;
-    for (Track& t : z.axis) {
-      t.width = z.width();
-      t.net = kNoNet;
-      t.layer = sec.layer;
-    }
-    const int zi = int(b.zips.size());
-    b.zips.push_back(z);
-    for (Track t : pairCopper(sec)) {
-      // The conductors (the pieces of the offset axis) belong to the section; the stubs do not.
-      const bool stub = (t.a.v() - sec.fromP).len() <= edit::kJoinTol || (t.a.v() - sec.fromN).len() <= edit::kJoinTol ||
-                        (sec.hasTo && ((t.b.v() - sec.toP).len() <= edit::kJoinTol || (t.b.v() - sec.toN).len() <= edit::kJoinTol));
-      if (!stub) t.zip = zi;
-      t.edited = true;
-      b.tracks.push_back(t);
-    }
-  }
-  for (const Via& v : pr_.vias) b.vias.push_back(v);
-  doc_->commitEdit(before, tr("Прокладка дифф. пары"));
-  pr_ = {};
-  routeTracks_.clear();
-  emit status(tr("Дифференциальная пара проложена"));
-  refresh();
 }
 
 }  // namespace xr::gui

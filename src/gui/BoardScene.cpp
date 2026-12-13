@@ -452,41 +452,41 @@ void BoardView::buildOverlayScene(gl::SceneData& out) const {
     for (const Track& t : fsWay_) sb.track(t, {0, 0.75f, 0, 5}, col(way));
     sb.flush();
   }
-  if (!routing_) return;
-  const QColor c = doc_->layerColor(routeLayer_);
+  if (!route_.on) return;
+  const QColor c = doc_->layerColor(route_.layer);
   const gl::Color via = col(doc_->color("clrThroughVias", 0x949494));
   if (routePair_) {  // the pair: the sections laid, the one being laid, the rubber band, as conductors
-    for (const auto& sec : pr_.done)
+    for (const auto& sec : route_.pair.done)
       for (const Track& t : pairCopper(sec)) sceneTrack(sb, t, doc_->layerColor(t.layer));
-    for (const Via& v : pr_.vias) sb.disc(v.pos.v(), v.diameter / 2.0, via);
-    PairRoute::Section cur{routeLayer_, routeTracks_, pr_.fromP, pr_.fromN, {}, {}, false};
-    const Vec2 at = constrained(routeLast_, snapped(cursor_));
-    if (!pr_.clasp) {  // the conductors converging from the pads to a clasp at the cursor
-      const Vec2 mid = (pr_.fromP + pr_.fromN) * 0.5;
+    for (const Via& v : route_.pair.vias) sb.disc(v.pos.v(), v.diameter / 2.0, via);
+    PairRoute::Section cur{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, {}, {}, false};
+    const Vec2 at = constrained(route_.last, snapped(cursor_));
+    if (!route_.pair.clasp) {  // the conductors converging from the pads to a clasp at the cursor
+      const Vec2 mid = (route_.pair.fromP + route_.pair.fromN) * 0.5;
       Vec2 d = at - mid;
       if (d.len2() < 1) return;
-      const Vec2 n = d.normalized().perp() * (double(pr_.w + pr_.gap) / 2.0);
-      const Vec2 side = (pr_.fromP - mid).dot(n) >= 0 ? n : n * -1.0;
-      const gl::Stroke s{double(pr_.w) / 2, 0.5f};
-      sb.segment(pr_.fromP, at + side, s, col(brighter(c, 30)));
-      sb.segment(pr_.fromN, at - side, s, col(brighter(c, 30)));
+      const Vec2 n = d.normalized().perp() * (double(route_.pair.w + route_.pair.gap) / 2.0);
+      const Vec2 side = (route_.pair.fromP - mid).dot(n) >= 0 ? n : n * -1.0;
+      const gl::Stroke s{double(route_.pair.w) / 2, 0.5f};
+      sb.segment(route_.pair.fromP, at + side, s, col(brighter(c, 30)));
+      sb.segment(route_.pair.fromN, at - side, s, col(brighter(c, 30)));
       return;
     }
-    if (auto seg = makeSegment(routeLast_, at)) cur.axis.push_back(*seg);
+    if (auto seg = makeSegment(route_.last, at)) cur.axis.push_back(*seg);
     for (const Track& t : pairCopper(cur)) sceneTrack(sb, t, brighter(c, 30));
     return;
   }
-  for (auto& t : routeTracks_) sceneTrack(sb, t, doc_->layerColor(t.layer));
-  for (auto& v : routeVias_) sb.disc(v.pos.v(), v.diameter / 2.0, via);
+  for (auto& t : route_.tracks) sceneTrack(sb, t, doc_->layerColor(t.layer));
+  for (auto& v : route_.vias) sb.disc(v.pos.v(), v.diameter / 2.0, via);
   sb.flush();
   // Where and how the wire is led to its target (dashed), or a pointer to it when there is no way.
-  if (!routeHint_.empty()) {
-    for (auto& t : routeHint_) sb.track(t, {0, 0.75f, 0, 5}, col(brighter(c, 50)));
-  } else if (routeTarget_) {
-    sb.segment(routeLast_, routeTarget_->at, {0, 0.5f, 0, 4}, col(brighter(c, 50)));
+  if (!route_.hint.empty()) {
+    for (auto& t : route_.hint) sb.track(t, {0, 0.75f, 0, 5}, col(brighter(c, 50)));
+  } else if (route_.target) {
+    sb.segment(route_.last, route_.target->at, {0, 0.5f, 0, 4}, col(brighter(c, 50)));
   }
   auto magnet = routeMagnet(cursor_);
-  if (auto seg = makeSegment(routeLast_, magnet ? magnet->at : constrained(routeLast_, snapped(cursor_)))) {
+  if (auto seg = makeSegment(route_.last, magnet ? magnet->at : constrained(route_.last, snapped(cursor_)))) {
     QColor rc = rubberMargin(*seg) < 0 ? QColor(0xff, 0x30, 0x30) : brighter(c, 30);
     rc.setAlpha(200);
     sceneTrack(sb, *seg, rc);

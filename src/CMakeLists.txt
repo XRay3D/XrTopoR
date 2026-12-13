@@ -98,6 +98,8 @@ if(XR_BUILD_GUI)
     gui/UpdateCheck.cpp
     gui/AppSettings.cpp
     gui/AutorouteWindow.cpp
+    gui/BoardPick.cpp
+    gui/BoardRoute.cpp
     gui/BoardScene.cpp
     gui/BoardView.cpp
     gui/BuiltinSchemes.cpp
