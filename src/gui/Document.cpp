@@ -56,6 +56,7 @@ Document::Document(QObject* parent) : QObject(parent) { installTextMeasure(); }
 
 void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   board_ = std::move(b);
+  ++revision_;
   path_ = path;
   topo_.reset();
   topoStale_ = true;
@@ -127,6 +128,7 @@ const std::vector<Teardrop>& Document::teardrops() {
 }
 
 void Document::invalidate() {
+  ++revision_;
   index_.reset();
   conn_.reset();
   drops_.reset();

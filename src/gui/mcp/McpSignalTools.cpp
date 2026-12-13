@@ -86,7 +86,7 @@ bool tracksArg(const Board& b, const QJsonObject& a, std::vector<int>& out, Repl
 // ---------------------------------------------------------------- fanouts, clean-ups, teardrops
 
 void Tools::addCleanupTools() {
-  server_->add({"fanouts",
+  addEdit({"fanouts",
                 "«Расставить фанауты»: a via beside every planar pad that cannot be come to on its own layer — the pads of "
                 "the BGAs but their two outer rows, and everywhere the pads of the plane layers' nets — joined to the pad "
                 "by a short track. To be done after the placement and before autoroute, which then begins and ends its "
@@ -104,7 +104,7 @@ void Tools::addCleanupTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"remove_single_pin_nets",
+  addEdit({"remove_single_pin_nets",
                 "«Удалить одноконтактные цепи»: the nets of one pin go (the nets after them are numbered anew; names stay). "
                 "A net with wires, vias or copper areas, or one a signal goes through, is kept and named in `kept`. One "
                 "undo step.",
@@ -117,7 +117,7 @@ void Tools::addCleanupTools() {
                   reply(Result::json(QJsonObject{{"removed", r.removed}, {"kept", kept}, {"nets", int(b.nets.size())}}));
                 }});
 
-  server_->add({"remove_excess_vias",
+  addEdit({"remove_excess_vias",
                 "«Удалить избыточные переходы»: the vias that join nothing, or wires of one layer only, go. A locked via "
                 "stays, and so does a fanout of a net that is not routed yet (its wire is to come). One undo step.",
                 schemaOf({}),
@@ -127,7 +127,7 @@ void Tools::addCleanupTools() {
                   reply(Result::json(QJsonObject{{"removed", n}, {"vias", int(b.vias.size())}}));
                 }});
 
-  server_->add({"teardrops",
+  addEdit({"teardrops",
                 "«Капельки»: the wires widen where they come to pads and vias. They are drawn and written to the outputs "
                 "from the wires as they lie, not kept as objects. Without `on`: whether they are on and how many there "
                 "are (those where a wire runs into a wider one of its net are there always); with it: switches them (one "
@@ -245,7 +245,7 @@ void Tools::addHiSpeedTools() {
                 },
                 true});
 
-  server_->add({"serpent",
+  addEdit({"serpent",
                 "One serpent. action=make: the tracks named — straight pieces of one wire on one line, one after another, "
                 "not locked, not of a zipped pair — become a serpent (as long as the fragment was, until length_mm asks "
                 "for more; the gap two widths of the wire). action=set: the serpent laid anew with another length, gap or "
@@ -343,7 +343,7 @@ void Tools::addHiSpeedTools() {
                   reply(Result::json(serpentJson(b, serp, serpentRun(b, serp))));
                 }});
 
-  server_->add({"serpents_auto",
+  addEdit({"serpents_auto",
                 "«Создать змейки»: serpents on the wires of the signals the delay rules find too short — a signal's own "
                 "serpents made longer first, then its longest straight pieces made into serpents as high as the copper "
                 "round them leaves room for. Goes on while rules are not kept and something can still be made longer; the "
@@ -360,7 +360,7 @@ void Tools::addHiSpeedTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"diff_pairs",
+  addEdit({"diff_pairs",
                 "The differential pairs. A pair's two conductors running side by side are «zipped» into a section that is "
                 "laid and moved as one wire (its tracks name it: `zip`). action=list (default): the differential signals "
                 "and the zipped sections (number, pair, layer, nets, the conductor's width and the gap, the axis's length "

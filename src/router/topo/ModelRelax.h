@@ -6,6 +6,7 @@
 // those forces on an element says which way it goes and how far, and the steps shrink from iteration to
 // iteration. The forces are taken from the drawing itself (RealizeStats::ownerForce: the realiser's bends
 // and tangents are the wire of the paper's figure), so what is descended is the length that is drawn.
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +22,8 @@ namespace xr::topo {
 
 struct OptimizeModelOptions {
   bool flips = true;                // Lawson's loop before the first drawing
+  // Set (from another thread): no more iterations; the best drawing so far stays.
+  const std::atomic<bool>* cancel = nullptr;
   // TopoR's schedule of the step limit: `hold` iterations at `tol`, then × `decay` down to `floor`.
   double tol = 1.0 * kNmPerMm;
   int hold = 6;

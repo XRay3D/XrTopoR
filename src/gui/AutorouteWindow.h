@@ -78,7 +78,8 @@ class AutorouteWindow : public QDialog {
   bool running_ = false;
   bool hasBuses_ = false;  // the board has buses: the variants are searched with them and without, in turn
   std::shared_ptr<std::atomic<bool>> cancel_;
-  QFutureWatcher<void>* watcher_ = nullptr;
+  QFutureWatcher<void>* watcher_ = nullptr;  // the run's, till its thread is done
+  int epoch_ = 0;  // the variants' set: a new one when they are reset (the board replaced); a run's of an older one go
 
   // «Варианты»
   QLabel* hint_;

@@ -4,6 +4,7 @@
 // run between the wires of other nets — they move over when the shapes are computed — which the search among
 // the copper as it lies (Refine.h) cannot do. Measured on TopoR's own F6 of Arcs_standard_routing: 28 of 375
 // wires go the other side of other nets' pads (59.6 mm), 8 of 25 branch points move, no via does.
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,8 @@ struct RefineModelOptions {
   bool relay = true;     // the wires led by shorter ways (off: the branch points alone, as F5 and F7 have them made)
   bool splitAtBareVias = true;  // BranchOptions::bareVias
   bool clasps = true;           // the clasps of the pairs go to their balance with the branch points (F5 leaves them)
+  // Set (from another thread): no more wires are re-laid; what was found so far is drawn.
+  const std::atomic<bool>* cancel = nullptr;
 };
 // The options of the branch points' part alone: a net's tree made anew where it is shorter — new branch points, a
 // branch moved to a nearer wire, branch points made one —, nothing re-laid, no via taken. F5 and F7 run F6 so.

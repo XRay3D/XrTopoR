@@ -276,7 +276,7 @@ void Tools::addAreaTools() {
                 },
                 true});
 
-  server_->add({"add_zone",
+  addEdit({"add_zone",
                 "Makes a copper area: its net, its layer and its outline — a polygon or a rectangle, in mm —, and pours it "
                 "(pour=false: left unpoured). The pour keeps the clearances from the other nets' copper, the board's edge "
                 "and the keepouts, and joins the pads of its net as `pads` says. The line width, unless given, is the "
@@ -313,7 +313,7 @@ void Tools::addAreaTools() {
                   reply(Result::json(zoneJson(b, made, false)));
                 }});
 
-  server_->add({"edit_zone",
+  addEdit({"edit_zone",
                 "Changes a copper area: any of its net, layer, outline (polygon or rect), priority, line width, clearance, "
                 "solid copper, the joining of pads and vias. An area that was poured is poured again as changed (pour: "
                 "true pours it, false takes its pour off). Answers the area as zones lists it. One undo step.",
@@ -370,7 +370,7 @@ void Tools::addAreaTools() {
                 },
                 true});
 
-  server_->add({"add_keepout",
+  addEdit({"add_keepout",
                 "Makes a keepout over a polygon or a rectangle (mm). A routing keepout keeps out of its copper layers "
                 "(default: all) what keeps_out names: wires_and_vias (default), wires, vias, or pour — only the copper "
                 "areas' pours, wires pass. With `placement` it is a placement keepout instead: no components on that "
@@ -435,7 +435,7 @@ void Tools::addAreaTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"wires_to_copper",
+  addEdit({"wires_to_copper",
                 "«Преобразовать проводники в области металлизации» (polygonal routing, for power boards): the nets named "
                 "— on every layer they have wires on —, or every net with wires on the layers named, get copper areas that "
                 "take the room there is round their wires, half way to the neighbours' copper, poured at once. The wires "
@@ -487,7 +487,7 @@ void Tools::addAreaTools() {
 // ---------------------------------------------------------------- rules, ECO
 
 void Tools::addRuleTools() {
-  server_->add({"set_rule",
+  addEdit({"set_rule",
                 "Sets a rule of the design for a net, a group of nets (rules lists the groups) or, with neither named, all "
                 "nets — on the copper layers named, else on all: the width wires are laid with (width_mm) and the "
                 "narrowest allowed (min_width_mm), the clearance every spot keeps (clearance_mm) and the one kept where "
@@ -637,7 +637,7 @@ void Tools::addRuleTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"eco",
+  addEdit({"eco",
                 "What the netlist of the design has other than a base design's — pins and gates swapped (swap), pins "
                 "moved to other nets, nets added, removed (remove_single_pin_nets), named anew, components' attributes "
                 "changed — and, with `path`, the ECO file of P-CAD that carries it back into the schematic. "

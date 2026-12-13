@@ -119,6 +119,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
     return wiresRound(t, w.layer, w.end[0], w.end[1], w.net, wi, &fixedNets);
   };
   for (const Candidate& c : order) {
+    if (o.cancel && o.cancel->load()) break;
     if (counting) ++r.wires;
     const double was = tautLength(t, c.wire);
     std::optional<Topology> saved;

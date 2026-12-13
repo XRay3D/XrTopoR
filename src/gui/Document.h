@@ -133,6 +133,9 @@ class Document : public QObject {
   const Connectivity& connectivity();
   const std::vector<Teardrop>& teardrops();  // «Капельки» of the wires as they lie (core/Teardrops.h)
   void invalidate();  // call after any board edit (the index and the connections; the model follows commitEdit)
+  // Counts the board's changes, another board opened among them: a work begun on a copy of the board may hand its
+  // result back only while this is what it was then.
+  quint64 revision() const { return revision_; }
   void invalidateModel() { topoStale_ = true; }
   bool topologyFresh() const { return topo_ && !topoStale_; }  // the model followed the edits (not to be built anew)  // a change the model cannot follow (the rules, the stack)
   // The model brought to the board as it is now from `was`, the board it matched (an edit, an undo): the vias and
@@ -197,6 +200,7 @@ class Document : public QObject {
 
  private:
   std::unique_ptr<Board> board_;
+  quint64 revision_ = 0;
   QString path_;
   QUndoStack undo_;
   uint32_t selFilter_ = SelAll;

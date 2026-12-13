@@ -703,7 +703,56 @@ void MainWindow::closeEvent(QCloseEvent* e) {
   }
   AppSettings::setWindowLayout(saveGeometry(), saveState());
   AppSettings::setShortcuts(cmds_->overrides());
+  stopProcedure();
   e->accept();
+}
+
+MainWindow::~MainWindow() { stopProcedure(); }  // (stdin's end quits without closing the window)
+
+// ---------------------------------------------------------------- procedures in the background
+
+bool MainWindow::beginProcedure(const QString& title, std::shared_ptr<std::atomic<bool>> cancel) {
+  if (!doc_->hasBoard()) return false;
+  if (proc_) {
+    showHint(tr("Выполняется «%1»: дождитесь её окончания").arg(proc_->title), 5000);
+    return false;
+  }
+  proc_ = Procedure{title, std::move(cancel)};
+  return true;
+}
+
+void MainWindow::procedureRuns(QFutureWatcherBase* watcher) {
+  proc_->watcher = watcher;
+  proc_->revision = doc_->revision();  // (the board as the copy was taken, its model built)
+}
+
+bool MainWindow::endProcedure() {
+  if (!proc_) return false;
+  const Procedure p = std::move(*proc_);
+  proc_.reset();
+  if (closing_) return false;
+  if (doc_->hasBoard() && doc_->revision() == p.revision) return true;
+  const QString text = tr("результат не применён: плата изменилась, пока процедура выполнялась");
+  doc_->addLog({LogMessage::Kind::Warning, p.title, text});
+  showHint(p.title + ": " + text, 10000);
+  emit procedureFinished(p.title, text, false);
+  return false;
+}
+
+void MainWindow::stopProcedure() {
+  if (!proc_) return;
+  closing_ = true;
+  if (proc_->cancel) proc_->cancel->store(true);
+  // Its thread must be done before the program's objects go (the pool would wait for it after the window is gone).
+  if (proc_->watcher) proc_->watcher->waitForFinished();
+}
+
+QString MainWindow::busy() const {
+  if (proc_) return QString("«%1» is running (job waits for it)").arg(proc_->title);
+  if (const QWidget* m = QApplication::activeModalWidget()) return QString("a dialog is open in the editor: «%1»").arg(m->windowTitle());
+  if (QApplication::activePopupWidget()) return "a menu is open in the editor";
+  if (view_->isDragging() || view_->isRouting()) return "the user is dragging or routing in the editor";
+  return {};
 }
 
 // ---------------------------------------------------------------- status bar
@@ -1521,20 +1570,23 @@ void MainWindow::refine(bool changeLayers) {
 }
 
 void MainWindow::refineModel(bool thenLayers) {
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  if (!beginProcedure(tr("Перекладка проводников"), cancel)) return;
   // (The double crossings the model's build took apart: said with the result.)
   const int untangledBefore = std::exchange(doc_->topology().untangled, 0);
   auto topo = std::make_shared<topo::Topology>(doc_->topology());  // a copy, with the ids given
   auto work = std::make_shared<Board>(*doc_->board());
-  auto* dlg = new QProgressDialog(tr("Перекладка по модели..."), QString(), 0, 0, this);
-  dlg->setCancelButton(nullptr);
+  auto* dlg = new QProgressDialog(tr("Перекладка по модели..."), tr("Остановить"), 0, 0, this);
   dlg->setWindowModality(Qt::WindowModal);
   dlg->setMinimumDuration(300);
+  connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::RefineModelResult>(this);
   connect(watcher, &QFutureWatcher<topo::RefineModelResult>::finished, this, [this, watcher, dlg, work, topo, thenLayers, untangledBefore] {
     topo::RefineModelResult res = watcher->result();
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
+    if (!endProcedure()) return;
     doc_->clearLog(tr("Перекладка проводников"));
     for (auto& l : res.log) doc_->addLog({LogMessage::Kind::Info, tr("Перекладка проводников"), QString::fromStdString(l)});
     if (!res.drawn) {
@@ -1574,7 +1626,12 @@ void MainWindow::refineModel(bool thenLayers) {
     emit procedureFinished(tr("Перекладка проводников"), text, thenLayers);
     if (thenLayers) refineTracks(true);
   });
-  watcher->setFuture(QtConcurrent::run([work, topo] { return topo::refineModel(*work, *topo); }));
+  procedureRuns(watcher);
+  watcher->setFuture(QtConcurrent::run([work, topo, cancel] {
+    topo::RefineModelOptions o;
+    o.cancel = cancel.get();
+    return topo::refineModel(*work, *topo, o);
+  }));
 }
 
 void MainWindow::refineTracks(bool changeLayers) {
@@ -1584,12 +1641,12 @@ void MainWindow::refineTracks(bool changeLayers) {
   o.changeLayers = changeLayers;
   for (ItemRef r : doc_->selectedItems())
     if (r.type == ItemType::Track) o.tracks.push_back(r.index);
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  if (!beginProcedure(tr("Перекладка проводников"), cancel)) return;
   auto work = std::make_shared<Board>(*doc_->board());
-  cancel_ = std::make_shared<std::atomic<bool>>(false);
   auto* dlg = new QProgressDialog(tr("Перекладка проводников..."), tr("Остановить"), 0, 100, this);
   dlg->setWindowModality(Qt::WindowModal);
   dlg->setMinimumDuration(300);
-  auto cancel = cancel_;
   connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::RefineResult>(this);
   connect(watcher, &QFutureWatcher<topo::RefineResult>::finished, this, [this, watcher, dlg, work] {
@@ -1597,6 +1654,7 @@ void MainWindow::refineTracks(bool changeLayers) {
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
+    if (!endProcedure()) return;
     if (res.improved) {
       auto before = doc_->beginEdit();
       Board& b = *doc_->board();
@@ -1619,6 +1677,7 @@ void MainWindow::refineTracks(bool changeLayers) {
     emit procedureFinished(tr("Перекладка проводников"), text, false);
   });
   QPointer<QProgressDialog> dp(dlg);
+  procedureRuns(watcher);
   watcher->setFuture(QtConcurrent::run([work, o, cancel, dp]() mutable {
     o.cancel = cancel.get();
     o.progress = [dp](int done, int total, const std::string&) {
@@ -1652,12 +1711,12 @@ void MainWindow::optimize(bool components, bool thenRefine) {
     optimizeModel(thenRefine);
     return;
   }
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  if (!beginProcedure(tr("Подвижка"), cancel)) return;
   auto work = std::make_shared<Board>(*doc_->board());
-  cancel_ = std::make_shared<std::atomic<bool>>(false);
   auto* dlg = new QProgressDialog(tr("Подвижка..."), tr("Остановить"), 0, 100, this);
   dlg->setWindowModality(Qt::WindowModal);
   dlg->setMinimumDuration(300);
-  auto cancel = cancel_;
   connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::OptimizeResult>(this);
   connect(watcher, &QFutureWatcher<topo::OptimizeResult>::finished, this, [this, watcher, dlg, work, thenRefine] {
@@ -1665,6 +1724,7 @@ void MainWindow::optimize(bool components, bool thenRefine) {
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
+    if (!endProcedure()) return;
     auto before = doc_->beginEdit();
     Board& b = *doc_->board();
     b.components = work->components;
@@ -1688,6 +1748,7 @@ void MainWindow::optimize(bool components, bool thenRefine) {
     if (thenRefine) refine(true);
   });
   QPointer<QProgressDialog> dp(dlg);
+  procedureRuns(watcher);
   watcher->setFuture(QtConcurrent::run([work, components, cancel, dp] {
     topo::OptimizeOptions o;
     o.components = components;
@@ -1706,20 +1767,23 @@ void MainWindow::optimize(bool components, bool thenRefine) {
 // F7 on the topological model: the vias and branch points relax in the model, the realiser draws once
 // at the end (ModelTools.h). Stopped by a violation, nothing changes and the wires concerned are shown.
 void MainWindow::optimizeModel(bool thenRefine) {
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  if (!beginProcedure(tr("Подвижка"), cancel)) return;
   // (The double crossings the model's build took apart: said with the result.)
   const int untangledBefore = std::exchange(doc_->topology().untangled, 0);
   auto topo = std::make_shared<topo::Topology>(doc_->topology());  // a copy, with the ids given
   auto work = std::make_shared<Board>(*doc_->board());
-  auto* dlg = new QProgressDialog(tr("Подвижка по модели..."), QString(), 0, 0, this);
-  dlg->setCancelButton(nullptr);
+  auto* dlg = new QProgressDialog(tr("Подвижка по модели..."), tr("Остановить"), 0, 0, this);
   dlg->setWindowModality(Qt::WindowModal);
   dlg->setMinimumDuration(300);
+  connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::OptimizeModelResult>(this);
   connect(watcher, &QFutureWatcher<topo::OptimizeModelResult>::finished, this, [this, watcher, dlg, work, topo, thenRefine, untangledBefore] {
     topo::OptimizeModelResult res = watcher->result();
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
+    if (!endProcedure()) return;
     doc_->clearLog(tr("Подвижка"));
     for (auto& l : res.log) doc_->addLog({LogMessage::Kind::Info, tr("Подвижка"), QString::fromStdString(l)});
     if (!res.drawn) {
@@ -1755,7 +1819,12 @@ void MainWindow::optimizeModel(bool thenRefine) {
     emit procedureFinished(tr("Подвижка"), text, thenRefine);
     if (thenRefine) refine(true);
   });
-  watcher->setFuture(QtConcurrent::run([work, topo] { return topo::optimizeModel(*work, *topo); }));
+  procedureRuns(watcher);
+  watcher->setFuture(QtConcurrent::run([work, topo, cancel] {
+    topo::OptimizeModelOptions o;
+    o.cancel = cancel.get();
+    return topo::optimizeModel(*work, *topo, o);
+  }));
 }
 
 }  // namespace xr::gui

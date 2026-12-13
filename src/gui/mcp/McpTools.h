@@ -25,6 +25,7 @@ class Tools : public QObject {
   static QString instructions();
 
  private:
+  void addEdit(Tool t);  // server_->add, refused while MainWindow::busy()
   void addDocumentTools();
   void addQueryTools();
   void addEditTools();

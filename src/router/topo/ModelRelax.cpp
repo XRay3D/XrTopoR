@@ -488,7 +488,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
   int clearRounds = o.clearRounds;
   int held = 0;
   double tol = o.tol;
-  for (; tol >= o.floor && r.iterations < 200; ++r.iterations) {
+  for (; tol >= o.floor && r.iterations < 200 && !(o.cancel && o.cancel->load()); ++r.iterations) {
     grid.build(t);
     grid.slack = tol;
     // Forces. An object too close to copper steps off it and nothing else; while any such is left (and the

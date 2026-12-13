@@ -62,9 +62,10 @@ const QStringList kBlocked{"Cmd_NewProject",   "Accel_FileOpen",  "Cmd_ImportDes
                            "Accel_Width",      "Cmd_RotateAngle", "Accel_ShowDPE",    "Cmd_TextStyles",   "Accel_DRC",
                            "Cmd_HotkeysHelp",  "Cmd_Settings",    "Cmd_About",        "Accel_Layer",      "Accel_Paste",
                            "Cmd_Summary",      "Cmd_CopperArea",  "Cmd_WiresToCopper", "Cmd_Eco",
-                           "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter",
-                           // (procedures: started here they would run past `job` — refine and optimize start them)
-                           "Cmd_RefineLayers", "Cmd_RefineSame",  "Cmd_MoveVias",     "Cmd_MoveViasRefine", "Cmd_MoveCompsVias"};
+                           "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter"};
+// The procedures that run in the background: the tools refine and optimize start them and wait for them.
+const QStringList kProcedures{"Accel_RefineWires", "Cmd_RefineLayers", "Cmd_RefineSame", "Accel_AutoStart", "Cmd_MoveVias",
+                              "Cmd_MoveViasRefine", "Cmd_MoveCompsVias", "Accel_TO"};
 
 
 // The numbers an agent gives, in mm: coordinates within 1 m of the origin (the view draws in 32-bit nanometres from
@@ -201,6 +202,19 @@ void Tools::await(int waitS, Reply reply) {
 
 // ---------------------------------------------------------------- the tools
 
+// A tool that edits the board (or opens another) is refused while something else holds it: a procedure on a copy of it
+// whose result would overwrite the edit, a dialog or a menu reading it, the user's drag or route.
+void Tools::addEdit(Tool t) {
+  t.run = [this, run = std::move(t.run)](const QJsonObject& a, Reply reply) {
+    if (const QString why = w_->busy(); !why.isEmpty()) {
+      reply(Result::fail("Busy: " + why));
+      return;
+    }
+    run(a, std::move(reply));
+  };
+  server_->add(std::move(t));
+}
+
 Tools::Tools(MainWindow* w, Server* server) : QObject(server), w_(w), server_(server) {
   addDocumentTools();
   addQueryTools();
@@ -281,7 +295,7 @@ void Tools::addDocumentTools() {
                 },
                 true});
 
-  server_->add({"open",
+  addEdit({"open",
                 "Opens a design (.fst, .kicad_pcb, .dsn, P-CAD ASCII .pcb) or a TopoR project (.fsproj) in the editor. "
                 "Refuses when the open design has unsaved changes, unless discard is true.",
                 schemaOf({{"path", "string", "Absolute path of the file", true},
@@ -711,7 +725,7 @@ std::optional<End> endOf(const Board& b, const QJsonValue& v, QString& error) {
 }  // namespace
 
 void Tools::addEditTools() {
-  server_->add({"route",
+  addEdit({"route",
                 "Lays one connection as the editor's routing tool does: over the topological model from `from` to `to` on "
                 "one copper layer, the shortest way with room, other nets' wires pushed aside. Ends: a pad \"U1.3\", a "
                 "via \"via:5\", or a point [x, y] (a free end). Without `layer` every layer both ends reach is tried. "
@@ -808,7 +822,7 @@ void Tools::addEditTools() {
                                                  {"net_unrouted_left", left}}));
                 }});
 
-  server_->add({"add_track",
+  addEdit({"add_track",
                 "Adds copper as given: a polyline of straight tracks on one layer. Answers the worst clearance margin to "
                 "other nets (negative: a violation). One undo step.",
                 schemaOf({{"net", "string", "Net name", true},
@@ -872,7 +886,7 @@ void Tools::addEditTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"add_via",
+  addEdit({"add_via",
                 "Adds a through via of the net's class at a point. One undo step.",
                 schemaOf({{"net", "string", "Net name", true}, {"x", "number", "", true}, {"y", "number", "", true}}),
                 [this](const QJsonObject& a, Reply reply) {
@@ -907,7 +921,7 @@ void Tools::addEditTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"swap",
+  addEdit({"swap",
                 "Exchanges the nets of two functionally equivalent pins of a component, or of two equivalent gates (all "
                 "their pins at once): the wires that came to the pins go to the other pin. The pins must be of one group "
                 "(the pads of `component` give pin_equal, gate, gate_equal). Without `a` and `b`: lists the groups. One "
@@ -956,7 +970,7 @@ void Tools::addEditTools() {
                   reply(Result::json(QJsonObject{{"swapped", swapped}}));
                 }});
 
-  server_->add({"delete",
+  addEdit({"delete",
                 "Deletes tracks and vias by id, all the routing of nets (their unlocked tracks and vias), copper areas and "
                 "keepouts by their numbers (the numbers of those after a deleted one move down). One undo step.",
                 schemaOf({{"tracks", "array<integer>", "Track ids"}, {"vias", "array<integer>", "Via ids"},
@@ -1011,7 +1025,7 @@ void Tools::addEditTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"unroute",
+  addEdit({"unroute",
                 "Clears the routing: of the given nets, or of the whole board (locked tracks and vias stay). One undo step.",
                 schemaOf({{"nets", "array<string>", "Only these nets"}}),
                 [this](const QJsonObject& a, Reply reply) {
@@ -1040,7 +1054,7 @@ void Tools::addEditTools() {
                                                  {"vias_deleted", int(vias - b.vias.size())}}));
                 }});
 
-  server_->add({"move_component",
+  addEdit({"move_component",
                 "Moves and/or turns a component (its wires stay joined, as when dragged). A locked component does not move. "
                 "One undo step.",
                 schemaOf({{"ref", "string", "Designator", true}, {"x", "number", "New origin x, mm"}, {"y", "number", "New origin y, mm"},
@@ -1076,7 +1090,7 @@ void Tools::addEditTools() {
                   reply(Result::json(QJsonObject{{"ref", qs(now.ref)}, {"at", xy(now.pos.v())}, {"angle", now.angle}}));
                 }});
 
-  server_->add({"fix",
+  addEdit({"fix",
                 "Fixes (locks) or frees tracks, vias and components: fixed ones stay as they are under every procedure. "
                 "One undo step.",
                 schemaOf({{"on", "boolean", "true: fix, false: free", true}, {"tracks", "array<integer>", "Track ids"},
@@ -1106,7 +1120,7 @@ void Tools::addEditTools() {
                   reply(Result::json(QJsonObject{{"changed", count}}));
                 }});
 
-  server_->add({"flex_fix",
+  addEdit({"flex_fix",
                 "TopoR's flexible fixation of nets: their topology stays under the autorouter, F6 and F7, the shape of "
                 "their wires does not. One undo step.",
                 schemaOf({{"nets", "array<string>", "Net names", true}, {"on", "boolean", "", true}}),
@@ -1132,7 +1146,7 @@ void Tools::addEditTools() {
                 }});
 
   for (bool undo : {true, false})
-    server_->add({undo ? "undo" : "redo", undo ? "Undoes the last edits (the user's and this server's alike)." : "Redoes undone edits.",
+    addEdit({undo ? "undo" : "redo", undo ? "Undoes the last edits (the user's and this server's alike)." : "Redoes undone edits.",
                   schemaOf({{"steps", "integer", "How many (default 1)"}}),
                   [this, undo](const QJsonObject& a, Reply reply) {
                     NEED_BOARD;
@@ -1154,7 +1168,7 @@ void Tools::addEditTools() {
 }
 
 void Tools::addProcedureTools() {
-  server_->add({"autoroute",
+  addEdit({"autoroute",
                 "The autorouter (F11): searches routing variants, each from the board as it is, and opens the best one in "
                 "the editor (fewest violations + unrouted, then length + vias). The user sees the window and the progress. "
                 "Waits up to wait_s seconds; else poll with job.",
@@ -1172,6 +1186,10 @@ void Tools::addProcedureTools() {
                           {"wait_s", "integer", "Seconds to wait for the result (default 120)"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
+                  if (w_->autoroute_ && w_->autoroute_->running()) {
+                    reply(Result::fail("Busy: the autorouter's window is searching (job(stop=true) or stop it there first)"));
+                    return;
+                  }
                   if (!startJob("autoroute", reply)) return;
                   AutorouteWindow* ar = w_->autorouteWindow();
                   ar->stop();
@@ -1254,7 +1272,7 @@ void Tools::addProcedureTools() {
                 },
                 true});
 
-  server_->add({"autoroute_open", "Opens a variant of the last autorouting in the editor (one undo step).",
+  addEdit({"autoroute_open", "Opens a variant of the last autorouting in the editor (one undo step).",
                 schemaOf({{"variant", "integer", "Its number in autoroute_variants", true}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
@@ -1271,7 +1289,7 @@ void Tools::addProcedureTools() {
                   reply(Result::json(QJsonObject{{"opened", i}}));
                 }});
 
-  server_->add({"reshape",
+  addEdit({"reshape",
                 "F5, «Расчёт формы проводников»: every unlocked wire drawn anew from the topological model (arcs, room "
                 "shared out). Stops on a topological violation (crossing wires), nothing changed and the violations given.",
                 schemaOf({{"edited_only", "boolean", "Only the wires edited since the last computation"}}),
@@ -1294,7 +1312,7 @@ void Tools::addProcedureTools() {
                   reply(drawn ? Result::json(o) : Result::json(o).add("Stopped: see violations"));
                 }});
 
-  server_->add({"refine",
+  addEdit({"refine",
                 "F6, «Перекладка проводников»: wires re-laid by cheaper ways over the model (between other wires if need "
                 "be); with layers=true then moved between layers where that drops vias. Waits up to wait_s seconds.",
                 schemaOf({{"layers", "boolean", "Then change layers too"}, {"wait_s", "integer", "Seconds to wait (default 300)"}}),
@@ -1306,7 +1324,7 @@ void Tools::addProcedureTools() {
                   await(intArg(a, "wait_s", 300), reply);
                 }});
 
-  server_->add({"optimize",
+  addEdit({"optimize",
                 "F7, «Подвижка»: vias and branch points (and with components=true the components) move to shorten the "
                 "wires and share out the room; refine_after runs F6 next. Waits up to wait_s seconds.",
                 schemaOf({{"components", "boolean", "Move the components too"}, {"refine_after", "boolean", "Then F6 with layer changes"},
@@ -1369,7 +1387,7 @@ void Tools::addProcedureTools() {
                   reply(Result::json(o));
                 }});
 
-  server_->add({"fill",
+  addEdit({"fill",
                 "The copper areas (pours): pour, clear or re-pour all of them, or the areas named (their numbers as `zones` "
                 "lists them). One undo step.",
                 schemaOf({{"action", "string", "", true, {{"enum", QJsonArray{"pour", "clear", "repour"}}}},
@@ -1412,7 +1430,7 @@ void Tools::addProcedureTools() {
                 [this](const QJsonObject& a, Reply reply) {
                   if (a.value("stop").toBool() && job_.running) {
                     if (job_.name == "autoroute" && w_->autoroute_) w_->autoroute_->stop();
-                    else if (w_->cancel_) w_->cancel_->store(true);
+                    else if (w_->proc_ && w_->proc_->cancel) w_->proc_->cancel->store(true);
                   }
                   await(intArg(a, "wait_s", a.value("stop").toBool() ? 60 : 0), reply);
                 },
@@ -1538,7 +1556,7 @@ void Tools::addViewTools() {
                 },
                 true});
 
-  server_->add({"command",
+  addEdit({"command",
                 "Runs an editor command by its id (see commands), as its menu item or hotkey would: toggles of the view, "
                 "edits of the selection (Accel_Delete, Accel_Fix, Accel_Reduce, Accel_Rotate*, Accel_Flip* ...), modes. "
                 "Answers what the command said: `status` (the hint of the status line) and `messages` (the lines it added "
@@ -1554,6 +1572,10 @@ void Tools::addViewTools() {
                   if (kBlocked.contains(id)) {
                     reply(Result::fail(QString("%1 opens a dialog or starts a procedure; use this server's tools (open, save, drc, "
                                                "refine, optimize, eco, wires_to_copper, set_rule ...)").arg(id)));
+                    return;
+                  }
+                  if (kProcedures.contains(id)) {
+                    reply(Result::fail(QString("%1 runs in the background; use the tools refine, optimize or autoroute (they wait for it)").arg(id)));
                     return;
                   }
                   QAction* act = (*c)[id];

@@ -224,7 +224,8 @@ AutorouteWindow::AutorouteWindow(Document* doc, QWidget* parent) : QDialog(paren
   });
   connect(doc_, &Document::boardReplaced, this, [this] {
     stop();
-    resetVariants();
+    resetVariants();  // (what the run still finds is of the old board: dropped as it comes)
+    emit sketchChanged(nullptr);
     fillNets();
   });
   setDefaults();
@@ -313,13 +314,14 @@ void AutorouteWindow::setRunning(bool on) {
 }
 
 void AutorouteWindow::resetVariants() {
+  ++epoch_;
   variants_.clear();
   refreshTable();
-  setRunning(false);
+  setRunning(watcher_ != nullptr);  // a run stopped is running until its thread has noticed
 }
 
 void AutorouteWindow::start() {
-  if (running_ || !doc_->hasBoard()) return;
+  if (running_ || watcher_ || !doc_->hasBoard()) return;
   QTreeWidgetItem* all = nets_->topLevelItem(0);
   if (all && all->checkState(1) == Qt::Unchecked) {
     QMessageBox::warning(this, windowTitle(), tr("Не выбрано ни одной цепи для трассировки"));
@@ -337,6 +339,7 @@ void AutorouteWindow::start() {
   operation_->setText(tr("Текущая операция: Подготовка данных"));
   progress_->setValue(0);
   int first = int(variants_.size());
+  const int epoch = epoch_;
   QPointer<AutorouteWindow> self(this);
   auto cancel = cancel_;
   // The progress shown: the router leaves its latest sketch here and posts one call to draw it while none is waiting
@@ -347,9 +350,10 @@ void AutorouteWindow::start() {
     bool posted = false;
   };
   auto pending = std::make_shared<Latest>();
-  watcher_ = new QFutureWatcher<void>(this);
-  connect(watcher_, &QFutureWatcher<void>::finished, this, [this] {
-    watcher_->deleteLater();
+  auto* watcher = new QFutureWatcher<void>(this);
+  watcher_ = watcher;
+  connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher] {
+    watcher->deleteLater();
     watcher_ = nullptr;
     operation_->setText(tr("Текущая операция:"));
     progress_->setValue(0);
@@ -358,7 +362,7 @@ void AutorouteWindow::start() {
     if (int(variants_.size()) >= kMaxVariants) hint_->setText(tr("Поиск вариантов целесообразно остановить"));
     emit finished();
   });
-  watcher_->setFuture(QtConcurrent::run([base, plans, cancel, self, first, pending] {
+  watcher->setFuture(QtConcurrent::run([base, plans, cancel, self, first, pending, epoch] {
     for (size_t i = 0; i < plans.size() && !cancel->load(); ++i) {
       Board work = *base;
       topo::RouterOptions o = plans[i];
@@ -372,20 +376,20 @@ void AutorouteWindow::start() {
           self->progress_->setValue(total ? done * 100 / total : 0);
         }, Qt::QueuedConnection);
       };
-      o.sketch = [self, pending](std::shared_ptr<const topo::RouteSketch> sk) {
+      o.sketch = [self, pending, epoch](std::shared_ptr<const topo::RouteSketch> sk) {
         {
           std::lock_guard lock(pending->m);
           pending->sketch = std::move(sk);
           if (std::exchange(pending->posted, true)) return;
         }
-        QMetaObject::invokeMethod(qApp, [self, pending] {
+        QMetaObject::invokeMethod(qApp, [self, pending, epoch] {
           std::shared_ptr<const topo::RouteSketch> latest;
           {
             std::lock_guard lock(pending->m);
             latest = std::move(pending->sketch);
             pending->posted = false;
           }
-          if (self && self->showProcess_->isChecked() && self->running_) emit self->sketchChanged(latest);
+          if (self && self->epoch_ == epoch && self->showProcess_->isChecked() && self->running_) emit self->sketchChanged(latest);
         }, Qt::QueuedConnection);
       };
       topo::RouterResult res = topo::routeBoard(work, o);
@@ -404,8 +408,8 @@ void AutorouteWindow::start() {
       v.tracks = std::move(work.tracks);
       v.vias = std::move(work.vias);
       v.zones = std::move(work.zones);
-      QMetaObject::invokeMethod(qApp, [self, v = std::move(v)]() mutable {
-        if (self) self->addVariant(std::move(v));
+      QMetaObject::invokeMethod(qApp, [self, epoch, v = std::move(v)]() mutable {
+        if (self && self->epoch_ == epoch) self->addVariant(std::move(v));  // (not of a board since replaced)
       }, Qt::QueuedConnection);
     }
   }));

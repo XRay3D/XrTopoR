@@ -6,6 +6,7 @@
 #include <QMainWindow>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "core/Serpents.h"
 #include "core/Fanouts.h"
@@ -18,6 +19,8 @@
 
 class QDockWidget;
 class QLabel;
+
+class QFutureWatcherBase;
 
 namespace xr::gui::mcp {
 class HttpTransport;
@@ -36,6 +39,7 @@ class MainWindow : public QMainWindow {
   Q_OBJECT
  public:
   MainWindow();
+  ~MainWindow() override;
   // A project (.fsproj) or a design file; a design inside a project opens with its project.
   bool openFile(const QString& path);
   bool saveAs(const QString& file);  // «Сохранить как» without the dialog; the file joins the project
@@ -59,6 +63,10 @@ class MainWindow : public QMainWindow {
 
   // At start-up, unless turned off: a release newer than this build is announced once, with a link to it.
   void checkForUpdates();
+
+  // Why the board may not be edited from outside now (the MCP server's tools): a procedure running in the background,
+  // a dialog or a menu open, a drag or a route in the view. Empty: it may.
+  QString busy() const;
 
  signals:
   // F6 or F7 is done (its result shown); `more`: another procedure of the same command follows it.
@@ -150,7 +158,20 @@ class MainWindow : public QMainWindow {
   Vec2 cursor_;
   std::optional<Vec2> origin_;  // last left click: dx/dy reference
   QByteArray defaultState_;     // TopoR's default layout, for «Сбросить сейчас»
-  std::shared_ptr<std::atomic<bool>> cancel_;
+  // One procedure at a time (F6, F7): it works on a copy of the board, and its result goes to the board only if that
+  // is still the one it began from, unchanged (an edit meanwhile, another design opened: the result is dropped, said).
+  struct Procedure {
+    QString title;
+    std::shared_ptr<std::atomic<bool>> cancel;
+    QFutureWatcherBase* watcher = nullptr;
+    quint64 revision = 0;  // Document::revision() as it began
+  };
+  std::optional<Procedure> proc_;
+  bool closing_ = false;
+  bool beginProcedure(const QString& title, std::shared_ptr<std::atomic<bool>> cancel);  // false: another one runs
+  void procedureRuns(QFutureWatcherBase* watcher);  // its thread starts on the board as it is now
+  bool endProcedure();  // done: whether its result may go to the board
+  void stopProcedure();  // stopped and waited for (the program closing)
   mcp::Server* mcp_ = nullptr;
   mcp::HttpTransport* mcpHttp_ = nullptr;
   bool mcpForRun_ = false;

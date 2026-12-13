@@ -5139,6 +5139,52 @@ TEST(Mcp, BadArgumentsRefused) {
   EXPECT_EQ(b.tracks.back().width, 15700);
 }
 
+// F6 works on a copy of the board: an edit made while it runs stays, and its result is not laid over it (said in
+// the log). While a dialog is open over the window the tools that edit are refused, not let in under it.
+TEST(Mcp, BusyBoardKeepsItsEdits) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("astable.kicad_pcb");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("astable.kicad_pcb")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  Document* doc = w.document();
+  // The procedure begun (not waited for), then an edit of the user's before its thread is done.
+  mcpCall(s, "refine", {{"wait_s", 0}}, &error);
+  ASSERT_FALSE(error);
+  mcpCall(s, "add_via", {{"net", QString::fromStdString(doc->board()->nets[1].name)}, {"x", 1}, {"y", 1}}, &error);
+  EXPECT_TRUE(error) << "an edit by the server is refused while F6 runs";
+  auto before = doc->beginEdit();
+  Via v;
+  v.pos = Point(Vec2{mmToNm(2), mmToNm(2)});
+  v.diameter = mmToNm(0.6);
+  v.drill = mmToNm(0.3);
+  v.layers = doc->board()->allCopperMask();
+  doc->board()->vias.push_back(v);
+  doc->commitEdit(before, "a via");
+  const size_t vias = doc->board()->vias.size();
+  const QJsonObject done = mcpCall(s, "job", {{"wait_s", 300}});
+  EXPECT_FALSE(done["running"].toBool());
+  EXPECT_TRUE(done["summary"].toString().contains("не применён")) << done["summary"].toString().toStdString();
+  EXPECT_EQ(doc->board()->vias.size(), vias);
+  EXPECT_EQ(doc->undoStack()->undoText(), "a via");
+  // A dialog open: refused; closed: done.
+  QDialog dlg(&w);
+  dlg.setWindowTitle("Параметры");
+  dlg.setModal(true);
+  dlg.show();
+  QJsonObject busy = mcpCall(s, "add_via", {{"net", QString::fromStdString(doc->board()->nets[1].name)}, {"x", 3}, {"y", 3}}, &error);
+  EXPECT_EQ(QApplication::activeModalWidget(), &dlg);
+  EXPECT_TRUE(error);
+  EXPECT_TRUE(busy["text"].toString().contains("Busy")) << busy["text"].toString().toStdString();
+  dlg.close();
+  mcpCall(s, "add_via", {{"net", QString::fromStdString(doc->board()->nets[1].name)}, {"x", 3}, {"y", 3}}, &error);
+  EXPECT_FALSE(error);
+}
+
 // The swap tool of the server: the groups, an exchange of pins and of gates in one step of undo each, a refusal
 // for pins that are not equivalent.
 TEST(Mcp, SwapTool) {
