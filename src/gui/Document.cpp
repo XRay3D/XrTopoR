@@ -121,6 +121,7 @@ void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   selection_.clear();
   selComponents_.clear();
   highlightNets_.clear();
+  lit_ = Lit::Kept;
   drc_.clear();
   delays_.clear();
   serpentConflicts_.clear();
@@ -270,6 +271,7 @@ void Document::setSelection(std::vector<ItemRef> items, std::vector<int> comps) 
   std::erase_if(comps, [&](int c) { return !board_ || c < 0 || c >= int(board_->components.size()); });
   selection_ = std::move(items);
   selComponents_ = std::move(comps);
+  if (lit_ == Lit::ForALook) setHighlightedNets({});
   emit selectionChanged();
 }
 
@@ -333,10 +335,11 @@ void Document::setSelectionFilter(uint32_t f) {
   emit selectionFilterChanged();
 }
 
-void Document::setHighlightedNet(int net) { setHighlightedNets(net == kNoNet ? std::vector<int>{} : std::vector<int>{net}); }
+void Document::setHighlightedNet(int net, Lit how) { setHighlightedNets(net == kNoNet ? std::vector<int>{} : std::vector<int>{net}, how); }
 
-void Document::setHighlightedNets(std::vector<int> nets) {
+void Document::setHighlightedNets(std::vector<int> nets, Lit how) {
   std::erase(nets, kNoNet);
+  lit_ = how;
   if (nets == highlightNets_) return;
   highlightNets_ = std::move(nets);
   emit highlightChanged();

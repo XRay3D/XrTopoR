@@ -2093,6 +2093,41 @@ TEST(Gui, MessagesWindow) {
   EXPECT_FALSE(find("Проба"));
 }
 
+// A net lit by its message, as by a search, is lit for a look: a click in the open puts it out. «Подсветить» of the
+// signals stays.
+TEST(Gui, ANetLitByItsMessageGoesOutOnAClick) {
+  Fixture f("tt.kicad_pcb");
+  MessagesPanel messages(&f.doc, &f.view);
+  messages.show();
+  auto* tree = messages.findChild<QTreeWidget*>();
+  ASSERT_TRUE(tree);
+  auto before = f.doc.beginEdit();
+  f.doc.board()->clearRouting(false);
+  f.doc.commitEdit(before, "clear");
+  QCoreApplication::processEvents();
+  QTreeWidgetItem* unrouted = nullptr;
+  for (int i = 0; i < tree->topLevelItemCount(); ++i)
+    if (tree->topLevelItem(i)->text(0).contains("Не разведена цепь")) unrouted = tree->topLevelItem(i);
+  ASSERT_TRUE(unrouted);
+  emit tree->itemDoubleClicked(unrouted, 0);
+  ASSERT_EQ(f.doc.highlightedNets().size(), 1u);
+  const int net = f.doc.highlightedNets().front();
+  // A click away from the board.
+  const BBox bb = f.b().bbox();
+  f.look({bb.maxX + 50 * kNmPerMm, bb.maxY + 50 * kNmPerMm}, 10);
+  QTest::mouseClick(&f.view, Qt::LeftButton, Qt::NoModifier, f.at(f.c));
+  EXPECT_TRUE(f.doc.highlightedNets().empty());
+  // Picking another object puts it out as well.
+  emit tree->itemDoubleClicked(unrouted, 0);
+  ASSERT_FALSE(f.doc.highlightedNets().empty());
+  f.doc.setSelection({{ItemType::Pad, 0}}, {});
+  EXPECT_TRUE(f.doc.highlightedNets().empty());
+  // Lit to stay, the net stays.
+  f.doc.setHighlightedNet(net);
+  f.doc.clearSelection();
+  EXPECT_EQ(f.doc.highlightedNets(), std::vector<int>{net});
+}
+
 // «Поиск»: the filter narrows each kind of object.
 TEST(Gui, SearchPanel) {
   Fixture f("tt.kicad_pcb");

@@ -166,10 +166,13 @@ class Document : public QObject {
   void clearSelection() { setSelection({}, {}); }
   bool itemExists(ItemRef r) const;  // the item a reference names is there (its index within its list)
   void validateSelection();  // drops references to items that no longer exist (after undo/redo)
-  // The nets lit on the board (a net found, a signal's nets «Подсветить»).
+  // The nets lit on the board (a signal's nets «Подсветить», a net found, a message of a net). Lit for a look (`Lit::
+  // ForALook`: a message, a search), they go out with the next change of the selection — a click in the open, another
+  // object picked; «Подсветить» stays until changed.
+  enum class Lit { Kept, ForALook };
   const std::vector<int>& highlightedNets() const { return highlightNets_; }
-  void setHighlightedNet(int net);
-  void setHighlightedNets(std::vector<int> nets);
+  void setHighlightedNet(int net, Lit how = Lit::Kept);
+  void setHighlightedNets(std::vector<int> nets, Lit how = Lit::Kept);
 
   // DRC results
   const std::vector<DrcViolation>& drc() const { return drc_; }
@@ -222,6 +225,7 @@ class Document : public QObject {
   std::vector<ItemRef> selection_;
   std::vector<int> selComponents_;
   std::vector<int> highlightNets_;
+  Lit lit_ = Lit::Kept;
   std::vector<DrcViolation> drc_;
   std::vector<DelayViolation> delays_;
   std::vector<SerpentConflict> serpentConflicts_;

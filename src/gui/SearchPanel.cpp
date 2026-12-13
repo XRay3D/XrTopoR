@@ -131,7 +131,6 @@ void SearchPanel::select(QTreeWidgetItem* it, bool show) {
       at = b.components[i].pos.v();
       break;
     case KNet: {
-      doc_->setHighlightedNet(i);
       std::vector<ItemRef> items;
       for (int p = 0; p < int(b.pads.size()); ++p)
         if (b.pads[p].net == i) {
@@ -139,6 +138,7 @@ void SearchPanel::select(QTreeWidgetItem* it, bool show) {
           if (!at) at = b.pads[p].pos.v();
         }
       doc_->setSelection(std::move(items), {});
+      doc_->setHighlightedNet(i, Document::Lit::ForALook);  // (after the selection: it would put the light out)
       break;
     }
     case KPin:
