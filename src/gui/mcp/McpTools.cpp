@@ -67,6 +67,49 @@ const QStringList kBlocked{"Cmd_NewProject",   "Accel_FileOpen",  "Cmd_ImportDes
                            "Cmd_RefineLayers", "Cmd_RefineSame",  "Cmd_MoveVias",     "Cmd_MoveViasRefine", "Cmd_MoveCompsVias"};
 
 
+// The numbers an agent gives, in mm: coordinates within 1 m of the origin (the view draws in 32-bit nanometres from
+// a centre kept as near), a track's width above zero and below 100 mm. Anything else is refused before it reaches the board.
+constexpr double kReachMm = 1000, kMaxWidthMm = 100;
+
+bool numberIn(const QJsonValue& v, double lo, double hi) {
+  return v.isDouble() && std::isfinite(v.toDouble()) && v.toDouble() >= lo && v.toDouble() <= hi;
+}
+
+// [x, y]: two numbers within reach.
+std::optional<Vec2> pointOf(const QJsonValue& v) {
+  if (!v.isArray()) return {};
+  const QJsonArray p = v.toArray();
+  if (p.size() != 2 || !numberIn(p.at(0), -kReachMm, kReachMm) || !numberIn(p.at(1), -kReachMm, kReachMm)) return {};
+  return nmAt(p.at(0).toDouble(), p.at(1).toDouble());
+}
+
+// Argument `k` in mm: `def` when it is not given, nothing when it is not a number in [lo, hi].
+std::optional<double> mmArg(const QJsonObject& a, const char* k, double def, double lo, double hi) {
+  if (!a.contains(k)) return def;
+  return numberIn(a.value(k), lo, hi) ? std::optional(a.value(k).toDouble()) : std::nullopt;
+}
+
+QString rangeError(const char* k, double lo, double hi) { return QString("%1: a number of mm in [%2, %3]").arg(k).arg(lo).arg(hi); }
+
+// The view to (x, y) and, if given, a width.
+bool centreView(BoardView* view, const QJsonObject& a, QString& error) {
+  const auto at = pointOf(QJsonArray{a.value("x"), a.value("y")});
+  const auto width = mmArg(a, "width", 0, 1e-3, 2 * kReachMm);
+  if (!at || !width) {
+    error = !at ? rangeError("x, y", -kReachMm, kReachMm) : rangeError("width", 1e-3, 2 * kReachMm);
+    return false;
+  }
+  view->centerOn(*at, *width);
+  return true;
+}
+
+// A track's width: the rules' (`def`) when not given.
+std::optional<Coord> widthArg(const QJsonObject& a, Coord def) {
+  const auto w = mmArg(a, "width", 0, 1e-3, kMaxWidthMm);
+  if (!w) return {};
+  return a.contains("width") ? Coord(std::llround(*w * kNmPerMm)) : def;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- the server's instructions
@@ -480,9 +523,14 @@ void Tools::addQueryTools() {
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   topo::Topology::assignIds(b);
+                  const auto p1 = pointOf(QJsonArray{a.value("x1"), a.value("y1")}), p2 = pointOf(QJsonArray{a.value("x2"), a.value("y2")});
+                  if (!p1 || !p2) {
+                    reply(Result::fail(rangeError("x1, y1, x2, y2", -kReachMm, kReachMm)));
+                    return;
+                  }
                   BBox box;
-                  box.add(nmAt(a.value("x1").toDouble(), a.value("y1").toDouble()));
-                  box.add(nmAt(a.value("x2").toDouble(), a.value("y2").toDouble()));
+                  box.add(*p1);
+                  box.add(*p2);
                   LayerMask mask = ~LayerMask(0);
                   if (a.contains("layer")) {
                     LayerId l = copperLayer(b, a.value("layer").toString());
@@ -633,14 +681,14 @@ struct End {
 
 std::optional<End> endOf(const Board& b, const QJsonValue& v, QString& error) {
   if (v.isArray()) {
-    QJsonArray p = v.toArray();
-    if (p.size() != 2) {
-      error = "A point is [x, y]";
+    const auto at = pointOf(v);
+    if (!at) {
+      error = "A point is [x, y]: " + rangeError("x, y", -kReachMm, kReachMm);
       return {};
     }
     End e;
-    e.at = nmAt(p[0].toDouble(), p[1].toDouble());
-    e.name = QString("(%1, %2)").arg(p[0].toDouble()).arg(p[1].toDouble());
+    e.at = *at;
+    e.name = QString("(%1, %2)").arg(v.toArray().at(0).toDouble()).arg(v.toArray().at(1).toDouble());
     return e;
   }
   const QString s = v.toString();
@@ -709,11 +757,15 @@ void Tools::addEditTools() {
                     reply(Result::fail("The ends share no routing layer: route to a point, add_via there, route on"));
                     return;
                   }
+                  if (!widthArg(a, 0)) {
+                    reply(Result::fail(rangeError("width", 1e-3, kMaxWidthMm)));
+                    return;
+                  }
                   const topo::Topology& model = w_->document()->topology();
                   std::optional<topo::ModelConnection> best;
                   LayerId bestLayer = -1;
                   for (LayerId l : layers) {
-                    const Coord width = a.contains("width") ? Coord(a.value("width").toDouble() * kNmPerMm) : b.trackWidth(net, l);
+                    const Coord width = *widthArg(a, b.trackWidth(net, l));
                     const Coord widthMin = std::min(width, b.minTrackWidth(net, l));
                     auto way = topo::connectionOnModel(model, from->at, to->at, l, net, width, widthMin, b.clearance(net, l));
                     if (way && (!best || std::pair(int(way->squeezed), way->length) < std::pair(int(best->squeezed), best->length))) {
@@ -772,16 +824,29 @@ void Tools::addEditTools() {
                     reply(Result::fail(net < 0 ? "No such net" : l < 0 ? "No such copper layer" : "Two points at least"));
                     return;
                   }
-                  const Coord width = a.contains("width") ? Coord(a.value("width").toDouble() * kNmPerMm) : b.trackWidth(net, l);
+                  const auto width = widthArg(a, b.trackWidth(net, l));
+                  if (!width) {
+                    reply(Result::fail(rangeError("width", 1e-3, kMaxWidthMm)));
+                    return;
+                  }
+                  std::vector<Vec2> at;
+                  for (const QJsonValue& p : pts) {
+                    const auto v = pointOf(p);
+                    if (!v) {
+                      reply(Result::fail(QString("Point %1 is not [x, y]: ").arg(at.size()) + rangeError("x, y", -kReachMm, kReachMm)));
+                      return;
+                    }
+                    at.push_back(*v);
+                  }
                   Document* doc = w_->document();
                   auto before = doc->beginEdit();
                   const size_t first = b.tracks.size();
-                  for (qsizetype i = 1; i < pts.size(); ++i) {
+                  for (size_t i = 1; i < at.size(); ++i) {
                     Track t;
-                    t.a = Point(nmAt(pts[i - 1].toArray()[0].toDouble(), pts[i - 1].toArray()[1].toDouble()));
-                    t.b = Point(nmAt(pts[i].toArray()[0].toDouble(), pts[i].toArray()[1].toDouble()));
+                    t.a = Point(at[i - 1]);
+                    t.b = Point(at[i]);
                     if (t.a == t.b) continue;
-                    t.width = width;
+                    t.width = *width;
                     t.layer = l;
                     t.net = net;
                     b.tracks.push_back(t);
@@ -799,7 +864,7 @@ void Tools::addEditTools() {
                   topo::Topology::assignIds(b);
                   QJsonArray ids;
                   for (size_t i = first; i < b.tracks.size(); ++i) ids.append(int(b.tracks[i].id));
-                  QJsonObject o{{"tracks", ids}, {"width_mm", mm(width)}};
+                  QJsonObject o{{"tracks", ids}, {"width_mm", mm(double(*width))}};
                   if (worst < 1e299) {
                     o["clearance_margin_mm"] = mm(worst);
                     if (worst < 0 && !hitName.isEmpty()) o["violates"] = hitName;
@@ -817,10 +882,15 @@ void Tools::addEditTools() {
                     reply(Result::fail("No such net"));
                     return;
                   }
+                  const auto at = pointOf(QJsonArray{a.value("x"), a.value("y")});
+                  if (!at) {
+                    reply(Result::fail(rangeError("x, y", -kReachMm, kReachMm)));
+                    return;
+                  }
                   Document* doc = w_->document();
                   auto before = doc->beginEdit();
                   Via v;
-                  v.pos = Point(nmAt(a.value("x").toDouble(), a.value("y").toDouble()));
+                  v.pos = Point(*at);
                   v.net = net;
                   v.diameter = b.classOf(net).viaDiameter;
                   v.drill = b.classOf(net).viaDrill;
@@ -984,10 +1054,16 @@ void Tools::addEditTools() {
                   }
                   const Component& c = b.components[size_t(ci)];
                   const Vec2 was = c.pos.v();
-                  const Vec2 to{a.contains("x") ? a.value("x").toDouble() * kNmPerMm : was.x, a.contains("y") ? a.value("y").toDouble() * kNmPerMm : was.y};
+                  const auto x = mmArg(a, "x", was.x / kNmPerMm, -kReachMm, kReachMm), y = mmArg(a, "y", was.y / kNmPerMm, -kReachMm, kReachMm);
+                  const auto angle = mmArg(a, "angle", c.angle, -3600, 3600);  // (degrees)
+                  if (!x || !y || !angle) {
+                    reply(Result::fail(!angle ? QString("angle: degrees in [-3600, 3600]") : rangeError("x, y", -kReachMm, kReachMm)));
+                    return;
+                  }
+                  const Vec2 to = nmAt(*x, *y);
                   edit::Motion m;
                   m.pivot = was;
-                  m.rotate = a.contains("angle") ? a.value("angle").toDouble() - c.angle : 0;
+                  m.rotate = *angle - c.angle;
                   m.shift = to - was;
                   Document* doc = w_->document();
                   auto before = doc->beginEdit();
@@ -1353,9 +1429,15 @@ void Tools::addViewTools() {
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
                   BoardView* view = w_->view();
-                  if (a.value("fit").toBool()) view->fitBoard();
-                  else if (a.contains("x") && a.contains("y"))
-                    view->centerOn(nmAt(a.value("x").toDouble(), a.value("y").toDouble()), a.value("width").toDouble());
+                  if (a.value("fit").toBool()) {
+                    view->fitBoard();
+                  } else if (a.contains("x") && a.contains("y")) {
+                    QString error;
+                    if (!centreView(view, a, error)) {
+                      reply(Result::fail(error));
+                      return;
+                    }
+                  }
                   QImage img = view->picture();
                   if (img.isNull() || !view->drawable()) {
                     reply(Result::fail("No picture: the board view has no OpenGL 3.3 context"));
@@ -1378,8 +1460,9 @@ void Tools::addViewTools() {
                           {"fit", "boolean", "The whole board"}}),
                 [this](const QJsonObject& a, Reply reply) {
                   NEED_BOARD;
+                  QString error;
                   if (a.value("fit").toBool() || !a.contains("x")) w_->view()->fitBoard();
-                  else w_->view()->centerOn(nmAt(a.value("x").toDouble(), a.value("y").toDouble()), a.value("width").toDouble());
+                  else if (!centreView(w_->view(), a, error)) return reply(Result::fail(error));
                   reply(Result::text("ok"));
                 }});
 

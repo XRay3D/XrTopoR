@@ -5096,6 +5096,49 @@ TEST(Mcp, RoutingTools) {
   EXPECT_TRUE(error);
 }
 
+// Arguments an agent gets wrong are refused, the board untouched: points that are not [x, y] of numbers, widths of
+// zero, below zero or not numbers, coordinates beyond any board, a view of no width.
+TEST(Mcp, BadArgumentsRefused) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("astable.kicad_pcb");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("astable.kicad_pcb")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  const Board& b = *w.document()->board();
+  const std::string net = b.nets[1].name, layer = b.layers[size_t(b.topCopper())].name;
+  const size_t tracks = b.tracks.size(), vias = b.vias.size();
+  auto refused = [&](const QString& tool, const QJsonObject& args) {
+    bool err = false;
+    const QJsonObject answer = mcpCall(s, tool, args, &err);
+    return err && !answer["text"].toString().isEmpty();
+  };
+  const QJsonObject track{{"net", QString::fromStdString(net)}, {"layer", QString::fromStdString(layer)}};
+  auto with = [](QJsonObject o, const char* k, const QJsonValue& v) { return o[k] = v, o; };
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{1, 2})));
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{QJsonArray{0, 0}, "x"})));
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{QJsonArray{0, 0}, QJsonArray{1}})));
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{QJsonArray{0, 0}, QJsonArray{1, "y"}})));
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{QJsonArray{0, 0}, QJsonArray{5000, 0}})));
+  const QJsonObject line = with(track, "points", QJsonArray{QJsonArray{10, 10}, QJsonArray{11, 10}});
+  EXPECT_TRUE(refused("add_track", with(line, "width", 0)));
+  EXPECT_TRUE(refused("add_track", with(line, "width", -0.2)));
+  EXPECT_TRUE(refused("add_track", with(line, "width", "wide")));
+  EXPECT_TRUE(refused("add_via", {{"net", QString::fromStdString(net)}, {"x", 1e30}, {"y", 0}}));
+  EXPECT_TRUE(refused("move_component", {{"ref", QString::fromStdString(b.components[0].ref)}, {"x", "left"}}));
+  EXPECT_TRUE(refused("route", {{"from", QJsonArray{0, 0}}, {"to", QJsonArray{1, "y"}}}));
+  EXPECT_TRUE(refused("view", {{"x", 0}, {"y", 0}, {"width", -1}}));
+  EXPECT_EQ(b.tracks.size(), tracks);
+  EXPECT_EQ(b.vias.size(), vias);
+  // A width the rules would write is kept to the nanometre (rounded, not cut).
+  mcpCall(s, "add_track", with(line, "width", 0.0157), &error);
+  ASSERT_FALSE(error);
+  EXPECT_EQ(b.tracks.back().width, 15700);
+}
+
 // The swap tool of the server: the groups, an exchange of pins and of gates in one step of undo each, a refusal
 // for pins that are not equivalent.
 TEST(Mcp, SwapTool) {

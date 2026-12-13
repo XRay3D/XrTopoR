@@ -224,6 +224,12 @@ void PropertiesPanel::rebuild() {
     now->setCurrentIndex(before->currentIndex());
   shownItems_ = std::move(items);
   shownComps_ = std::move(comps);
+  // The old page goes later: this may run from a signal of one of its own controls (Enter in a spin box commits an
+  // edit, the edit rebuilds the panel), and Qt goes on with that control after the signal.
+  if (QWidget* old = area_->takeWidget()) {
+    old->hide();
+    old->deleteLater();
+  }
   area_->setWidget(page);
 }
 
@@ -990,7 +996,9 @@ QWidget* PropertiesPanel::serpentPage(int serp) {
     change(s);
     if (!setSerpent(bd, serp, s)) return;
     doc_->invalidateModel();
+    committing_ = true;  // (the page is rebuilt once, for the selection of the serpent's new pieces)
     doc_->commitEdit(before, what);
+    committing_ = false;
     std::vector<ItemRef> sel;
     for (int i = 0; i < int(bd.tracks.size()); ++i)
       if (bd.tracks[size_t(i)].serp == serp) sel.push_back({ItemType::Track, i});

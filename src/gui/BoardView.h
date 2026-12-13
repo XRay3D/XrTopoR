@@ -263,6 +263,10 @@ class BoardView : public QOpenGLWidget {
   RouteAngle angle_ = RouteAngle::Free;
   Vec2 center_;
   double scale_ = 1e-5;  // px per nm
+  static constexpr double kMinScale = 1e-7, kMaxScale = 1e-2;
+  // The view's centre within ±1 m of the origin (the GPU draws in 32-bit nanometres from it), the scale as the wheel
+  // allows. A scale that is not a positive number is left as it was.
+  void setView(Vec2 centre, double scale);
   gl::Renderer renderer_;
   std::map<std::pair<int, std::string>, QStaticText> labels_;  // the labels laid out, by font size and text
   mutable std::unordered_map<std::string, QPainterPath> textPaths_;  // a text's outlines in its own frame, by style and text

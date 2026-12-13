@@ -85,11 +85,16 @@ void BoardView::fitBoard() {
   if (!doc_->hasBoard()) { refresh(); return; }
   pushView();
   BBox bb = doc_->board()->bbox();
-  if (!bb.valid()) { center_ = {}; scale_ = 1e-5; refresh(); return; }
+  if (!bb.valid()) { setView({}, 1e-5); refresh(); return; }
   bb = bb.inflated(2 * kNmPerMm);
-  center_ = bb.center();
-  scale_ = std::min(width() / bb.width(), height() / bb.height());
+  setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
   refresh();
+}
+
+void BoardView::setView(Vec2 centre, double scale) {
+  constexpr double kReach = 1e9;
+  center_ = {std::clamp(centre.x, -kReach, kReach), std::clamp(centre.y, -kReach, kReach)};
+  if (std::isfinite(scale) && scale > 0) scale_ = std::clamp(scale, kMinScale, kMaxScale);
 }
 
 void BoardView::fitAll() {
@@ -105,8 +110,7 @@ void BoardView::fitAll() {
   for (auto& g : b.graphics) bb.add(g.bbox());
   if (!bb.valid()) return;
   bb = bb.inflated(2 * kNmPerMm);
-  center_ = bb.center();
-  scale_ = std::min(width() / bb.width(), height() / bb.height());
+  setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
   refresh();
 }
 
@@ -200,20 +204,19 @@ QString BoardView::benchmark(int frames) {
 
 void BoardView::centerAtCursor() {
   pushView();
-  center_ = cursor_;
+  setView(cursor_, scale_);
   refresh();
 }
 
 void BoardView::centerOn(Vec2 p, double widthMm) {
   pushView();
-  center_ = p;
-  if (widthMm > 0) scale_ = width() / (widthMm * kNmPerMm);
+  setView(p, widthMm > 0 ? width() / (widthMm * kNmPerMm) : scale_);
   refresh();
 }
 
 void BoardView::zoomBy(double factor) {
   pushView();
-  scale_ = std::clamp(scale_ * factor, 1e-7, 1e-2);
+  setView(center_, scale_ * factor);
   refresh();
 }
 
@@ -223,8 +226,7 @@ void BoardView::resizeEvent(QResizeEvent* e) {
     BBox bb = doc_->board()->bbox();
     if (bb.valid()) {
       bb = bb.inflated(2 * kNmPerMm);
-      center_ = bb.center();
-      scale_ = std::min(width() / bb.width(), height() / bb.height());
+      setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));
     }
   }
   refresh();
@@ -1128,8 +1130,7 @@ void BoardView::pushView() {
 void BoardView::prevView() {
   if (viewPos_ < 0) return;
   if (viewPos_ == int(views_.size()) - 1) views_.push_back({center_, scale_});
-  center_ = views_[size_t(viewPos_)].center;
-  scale_ = views_[size_t(viewPos_)].scale;
+  setView(views_[size_t(viewPos_)].center, views_[size_t(viewPos_)].scale);
   --viewPos_;
   viewTimer_.invalidate();
   refresh();
@@ -1138,8 +1139,7 @@ void BoardView::prevView() {
 void BoardView::nextView() {
   if (viewPos_ + 2 >= int(views_.size())) return;
   ++viewPos_;
-  center_ = views_[size_t(viewPos_ + 1)].center;
-  scale_ = views_[size_t(viewPos_ + 1)].scale;
+  setView(views_[size_t(viewPos_ + 1)].center, views_[size_t(viewPos_ + 1)].scale);
   viewTimer_.invalidate();
   refresh();
 }
@@ -1154,7 +1154,7 @@ void BoardView::mouseMoveEvent(QMouseEvent* e) {
   }
   if (panning_ || (rightDown_ && rightMoved_)) {
     QPointF d = pos - lastMouse_;
-    center_ -= Vec2{d.x() / scale_, d.y() / scale_};
+    setView(center_ - Vec2{d.x() / scale_, d.y() / scale_}, scale_);
     lastMouse_ = pos;
     update();  // (the board's picture is moved, not drawn anew)
     return;
@@ -1295,9 +1295,9 @@ void BoardView::wheelEvent(QWheelEvent* e) {
   pushView();
   double f = std::pow(1.0015, e->angleDelta().y());
   Vec2 before = toWorld(e->position());
-  scale_ = std::clamp(scale_ * f, 1e-7, 1e-2);
+  setView(center_, scale_ * f);
   Vec2 after = toWorld(e->position());
-  center_ += before - after;
+  setView(center_ + (before - after), scale_);
   refresh();
 }
 
