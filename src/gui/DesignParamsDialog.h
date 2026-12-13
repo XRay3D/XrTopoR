@@ -33,6 +33,7 @@ class DesignParamsDialog : public QDialog {
   void rebuildPages();
   void changed();   // something was edited: «Применить»/«Сбросить» become available
   bool apply();
+  QStringList doubtfulValues() const;
   void importRules();
 
   // Pages.

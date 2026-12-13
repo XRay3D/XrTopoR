@@ -252,12 +252,9 @@ void SignalsPage::selectionChanged() {
   }
   form_->addRow(new QLabel(tr("Волновое сопротивление:")));
   form_->addRow(impedance(true));
-  auto* mismatch = new DoubleSpinBox;
-  mismatch->setObjectName("mismatch");
   const Unit u = doc_->unit();
-  mismatch->setDecimals(u == Unit::Mil ? 3 : 4);
-  mismatch->setRange(0, 1e6);
-  mismatch->setSuffix(" " + unitName(u));
+  auto* mismatch = lengthSpin(u, 0, 1e12);
+  mismatch->setObjectName("mismatch");
   const Coord common = h_.diffSignals[size_t(h_.diffSignal(sel[0].name))].mismatch;
   mismatch->setValue(toUnit(double(common), u));
   connect(mismatch, &QDoubleSpinBox::valueChanged, this, [this, u](double v) {

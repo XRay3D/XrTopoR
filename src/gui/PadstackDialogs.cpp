@@ -43,11 +43,8 @@ const QColor kStackRow(0xff, 0xb8, 0xb8), kThermalRow(0xa8, 0xf0, 0xa8), kClassR
 // The classes of layers the editor shows (TopoR's violet rows), in its order.
 const char* const kClasses[] = {"Signal", "Plane", "Mechanical", "Silk", "Paste", "Mask"};
 
-QDoubleSpinBox* lengthSpin(Unit u, bool signedValue = false) {
-  auto* s = new DoubleSpinBox;
-  s->setDecimals(u == Unit::Mil ? 2 : 4);
-  s->setRange(signedValue ? -1e5 : 0, 1e5);
-  s->setSuffix(" " + unitName(u));
+QDoubleSpinBox* padLengthSpin(Unit u, bool signedValue = false) {
+  auto* s = lengthSpin(u, signedValue ? -1e11 : 0, 1e11);
   s->setKeyboardTracking(false);
   return s;
 }
@@ -590,7 +587,7 @@ QWidget* PadstackEditor::stackPage() {
   name_ = new QLineEdit;
   type_ = new QComboBox;
   type_->addItems({tr("Сквозной"), tr("Планарный"), tr("Монтажное отверстие")});
-  drill_ = lengthSpin(u_);
+  drill_ = padLengthSpin(u_);
   plated_ = new QCheckBox(tr("Металлизированное"));
   auto* drillRow = new QWidget;
   auto* dh = new QHBoxLayout(drillRow);
@@ -631,8 +628,8 @@ QWidget* PadstackEditor::thermalPage() {
   connect_->addItems({tr("Не задано"), tr("Нет подключения"), tr("Напрямую"), tr("Термобарьер")});
   f->addRow(connect_);
   f->addRow(new QLabel(tr("<b>Свойства термобарьера</b>")));
-  backoff_ = lengthSpin(u_);
-  spokeWidth_ = lengthSpin(u_);
+  backoff_ = padLengthSpin(u_);
+  spokeWidth_ = padLengthSpin(u_);
   spokes_ = new QSpinBox;
   spokes_->setRange(1, 8);
   spokeAngle_ = new DoubleSpinBox;
@@ -719,19 +716,19 @@ QWidget* PadstackEditor::detailPage() {
     auto* row = new QWidget;
     auto* h = new QHBoxLayout(row);
     h->setContentsMargins(0, 0, 0, 0);
-    a = lengthSpin(u_, signedValue);
-    c = lengthSpin(u_, signedValue);
+    a = padLengthSpin(u_, signedValue);
+    c = padLengthSpin(u_, signedValue);
     h->addWidget(new QLabel(la));
     h->addWidget(a);
     h->addWidget(new QLabel(lc));
     h->addWidget(c);
     return row;
   };
-  width_ = lengthSpin(u_);
+  width_ = padLengthSpin(u_);
   width_->setObjectName("width");
   widthLabel_ = new QLabel(tr("Ширина:"));
   f->addRow(widthLabel_, width_);
-  height_ = lengthSpin(u_);
+  height_ = padLengthSpin(u_);
   height_->setObjectName("height");
   heightLabel_ = new QLabel(tr("Высота:"));
   heightRow_ = height_;
@@ -743,7 +740,7 @@ QWidget* PadstackEditor::detailPage() {
   auto* ch = new QHBoxLayout(cornerRow_);
   ch->setContentsMargins(0, 0, 0, 0);
   cornerLabel_ = new QLabel(tr("Радиус:"));
-  corner_ = lengthSpin(u_);
+  corner_ = padLengthSpin(u_);
   custom_ = new QCheckBox("custom");
   ch->addWidget(corner_);
   ch->addWidget(custom_);
@@ -959,7 +956,7 @@ CreateDetailsDialog::CreateDetailsDialog(const Board& b, std::vector<Padstack> s
     use_[side]->setEnabled(layers_[side] >= 0);
     replace_[side] = new QComboBox;
     replace_[side]->addItems({tr("Заменить"), tr("Пропустить")});
-    offset_[side] = lengthSpin(u);
+    offset_[side] = padLengthSpin(u);
     offset_[side]->setSuffix({});
     offset_[side]->setValue(toUnit(double(mmToNm(0.1)), u));
     grid->addWidget(use_[side], side + 1, 0);

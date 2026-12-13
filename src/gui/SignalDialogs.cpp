@@ -162,6 +162,9 @@ SourcePickerDialog::SourcePickerDialog(Document* doc, const HiSpeed& h, QWidget*
   }
   ok_ = buttons(this, v)->button(QDialogButtonBox::Ok);
   connect(search, &QLineEdit::textChanged, this, &SourcePickerDialog::setFilter);
+  connect(model_, &QAbstractItemModel::modelReset, this, [this] { ok_->setEnabled(pad().has_value()); });
+  connect(filter_, &QAbstractItemModel::layoutChanged, this, [this] { ok_->setEnabled(pad().has_value()); });
+  connect(filter_, &QAbstractItemModel::rowsRemoved, this, [this] { ok_->setEnabled(pad().has_value()); });
   connect(view_, &QTableView::doubleClicked, this, [this] {
     if (pad()) accept();
   });

@@ -74,11 +74,8 @@ TextStylesDialog::TextStylesDialog(const Board& b, Unit u, int current, QWidget*
 
   font_ = new QComboBox;
   font_->setObjectName("font");
-  height_ = new DoubleSpinBox;
+  height_ = lengthSpin(u, 1000, 100e6);
   height_->setObjectName("height");
-  height_->setDecimals(u == Unit::Mil ? 2 : 4);
-  height_->setRange(toUnit(1000, u), toUnit(100e6, u));
-  height_->setSuffix(" " + unitName(u));
   height_->setKeyboardTracking(false);
   bold_ = toggle("B", true, false);
   italic_ = toggle("I", false, true);

@@ -87,7 +87,7 @@ DesignParamsDialog::DesignParamsDialog(Document* doc, QWidget* parent) : QDialog
   buttons->addWidget(resetButton_);
   buttons->addWidget(close);
   v->addLayout(buttons);
-  applyButton_->setToolTip(tr("Применение изменений приведет к очистке журнала отката в редакторе топологии"));
+  applyButton_->setToolTip(tr("Изменения применяются одним шагом журнала отката"));
   connect(import, &QPushButton::clicked, this, &DesignParamsDialog::importRules);
   connect(applyButton_, &QPushButton::clicked, this, &DesignParamsDialog::apply);
   connect(resetButton_, &QPushButton::clicked, this, [this] {
@@ -232,7 +232,34 @@ void DesignParamsDialog::rebuildPages() {
   help_->setHtml(QString("<b>%1</b><br>%2").arg(pageMakers_[size_t(i)].first, pageHelp_[size_t(i)]));
 }
 
+// The values that cannot be meant: a width or a clearance of zero, a via whose hole is not inside its pad.
+QStringList DesignParamsDialog::doubtfulValues() const {
+  QStringList out;
+  auto nets = [](const RuleNets& n) {
+    return n.kind == RuleNets::Kind::All ? tr("все цепи") : QString::fromStdString(n.name);
+  };
+  for (const WidthRule& w : rules_.widths)
+    if (w.enabled && std::max(w.min, w.nom) <= 0) out << tr("ширина проводника 0 (%1)").arg(nets(w.nets));
+  for (const ClearanceRule& c : rules_.clearances)
+    if (c.enabled && std::max(c.min, c.nom) <= 0) out << tr("зазор 0 (%1 — %2)").arg(nets(c.a), nets(c.b));
+  for (const ViaType& t : rules_.viaTypes)
+    if (t.drill <= 0 || t.diameter <= t.drill)
+      out << tr("переход «%1»: отверстие %2 при диаметре %3")
+                 .arg(QString::fromStdString(t.name), formatLength(double(t.drill), doc_->unit(), 4),
+                      formatLength(double(t.diameter), doc_->unit(), 4));
+  return out;
+}
+
 bool DesignParamsDialog::apply() {
+  if (const QStringList doubtful = doubtfulValues(); !doubtful.isEmpty()) {
+    const int shown = 12;
+    QString list = "• " + doubtful.mid(0, shown).join("\n• ");
+    if (doubtful.size() > shown) list += "\n" + tr("… и ещё %1").arg(doubtful.size() - shown);
+    if (QMessageBox::question(this, windowTitle(), tr("Похоже на ошибку:\n%1\n\nПрименить всё равно?").arg(list)) != QMessageBox::Yes)
+      return false;
+  }
+  // One step of undo (TopoR clears the history here: the parameters are in the snapshot, so it need not).
+  const EditSnapshot was = doc_->beginEdit();
   Board& b = *doc_->board();
   // Resized via types: the vias of that type on the board follow.
   for (auto& [from, to] : viaEdits_)
@@ -255,12 +282,8 @@ bool DesignParamsDialog::apply() {
   ZoneFillOptions fill;
   for (size_t z = before; z < b.zones.size(); ++z) fill.only.push_back(int(z));
   if (!fill.only.empty()) fillZones(b, fill);
-  doc_->invalidate();
   doc_->invalidateModel();
-  // As in TopoR: applying parameters clears the undo history; the design is modified.
-  doc_->undoStack()->clear();
-  doc_->undoStack()->resetClean();
-  emit doc_->boardChanged();
+  doc_->commitEdit(was, tr("Параметры дизайна"), false);
   viaEdits_.clear();
   dirty_ = false;
   applyButton_->setEnabled(false);
@@ -286,10 +309,8 @@ void DesignParamsDialog::importRules() {
 
 QWidget* DesignParamsDialog::lengthCell(Coord value, std::function<void(Coord)> set) {
   Unit u = doc_->unit();
-  auto* s = new DoubleSpinBox;
+  auto* s = lengthSpin(u, 0, 1e12, false);
   s->setFrame(false);
-  s->setDecimals(u == Unit::Mil ? 3 : 4);
-  s->setRange(0, 1e6);
   s->setValue(toUnit(double(value), u));
   connect(s, &QDoubleSpinBox::valueChanged, this, [this, set, u](double v) {
     set(Coord(std::llround(fromUnit(v, u))));
@@ -302,10 +323,8 @@ std::pair<QDoubleSpinBox*, QDoubleSpinBox*> DesignParamsDialog::orderedSpins(Coo
                                                                        std::function<void(Coord low, Coord high)> set) {
   Unit u = doc_->unit();
   auto cell = [&](Coord value) {
-    auto* s = new DoubleSpinBox;
+    auto* s = lengthSpin(u, 0, 1e12, false);
     s->setFrame(false);
-    s->setDecimals(u == Unit::Mil ? 3 : 4);
-    s->setRange(0, 1e6);
     s->setValue(toUnit(double(value), u));
     // The value counts when it is entered, not at every digit: «0» on the way to «0.15» would pull the other one down.
     s->setKeyboardTracking(false);

@@ -321,6 +321,8 @@ bool MemberListModel::setData(const QModelIndex& index, const QVariant& value, i
   const std::string name = value.toString().trimmed().toStdString();
   if (name.empty() || name == r.text.toStdString()) return false;
   if (r.group ? (r::contains(s_.groups(), name) || !s_.renameGroup(r.id, name)) : !s_.renameObject(r.id, name)) return false;
+  r.text = QString::fromStdString(name);
+  emit dataChanged(index, index, {Qt::DisplayRole, Qt::EditRole});
   emit edited();
   return true;
 }

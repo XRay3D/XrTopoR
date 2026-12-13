@@ -49,10 +49,7 @@ std::optional<Coord> askTrackWidth(QWidget* parent, Document* doc, const std::ve
   dlg.setWindowTitle(QObject::tr("Ширина проводника"));
   auto* v = new QVBoxLayout(&dlg);
   auto* f = new QFormLayout;
-  auto* width = new DoubleSpinBox;
-  width->setDecimals(u == Unit::Mil ? 2 : 4);
-  width->setRange(0.0001, 1e5);
-  width->setSuffix(" " + unitName(u));
+  auto* width = lengthSpin(u, 100, 1e11);
   width->setValue(toUnit(double(current), u));
   f->addRow(QObject::tr("Ширина:"), width);
   v->addLayout(f);
@@ -291,7 +288,7 @@ std::optional<int> askNet(QWidget* parent, Document* doc, std::optional<int> cur
     for (const Via& x : b.vias) used += x.net == n;
     for (const Zone& z : b.zones) used += z.net == n;
     if (used > 0 && QMessageBox::question(&dlg, QObject::tr("Удалить цепь"),
-                                          QObject::tr("К цепи %1 относится объектов: %2. Её проводники будут удалены, остальные объекты останутся без цепи. Удалить?").arg(netName(n)).arg(used)) != QMessageBox::Yes)
+                                          QObject::tr("К цепи %1 относится объектов: %2. Её проводники будут удалены, остальные объекты останутся без цепи. Удалить?").arg(netName(n), QString::number(used))) != QMessageBox::Yes)
       return;
     auto before = doc->beginEdit();
     if (const std::string why = edit::removeNet(*doc->board(), n); !why.empty()) return refuse(why);

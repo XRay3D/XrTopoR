@@ -50,7 +50,6 @@ class BoardView : public QOpenGLWidget {
   bool ratsnestVisible() const;
   bool onlyActiveLayer() const;
   bool isRouting() const { return routing_; }
-  topo::Push freestylePush() const { return push_; }
   // The way of the wire being dragged in Freestyle, as it is drawn dashed (empty: no drag, or no way).
   const std::vector<Track>& freestyleWay() const { return fsWay_; }
   int freestyleCastled() const { return fsCastled_; }
@@ -236,7 +235,6 @@ class BoardView : public QOpenGLWidget {
   bool componentVisible(int ci) const;
   // A text is shown with «Тексты», a component's label with its component and «Ярлыки» of its kind.
   bool textShown(const Text& t) const;
-  static BBox graphicBBox(const Graphic& g);
   Vec2 snapped(Vec2 w) const;  // «Привязка к сетке»
   void pushView();             // records the view for Alt+← / Alt+→
   void selectInFrame(QRectF screenRect, bool crossing, bool add);
@@ -441,7 +439,6 @@ class BoardView : public QOpenGLWidget {
 
  public:
   void setRoutePair(bool on) { routePair_ = on; }
-  bool routingPair() const { return routePair_; }
 };
 
 }  // namespace xr::gui

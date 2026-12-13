@@ -2158,8 +2158,8 @@ TEST(Gui, DesignOwnProject) {
   EXPECT_FALSE(p->contains(own));
 }
 
-// «Редактор параметров дизайна»: a rule edited and applied changes the design's classes; as in TopoR
-// the undo history is cleared and the design is marked modified.
+// «Редактор параметров дизайна»: a rule edited and applied changes the design's classes, in one step of undo (TopoR
+// clears the history); a width of zero is asked about.
 TEST(Gui, DesignParametersEditor) {
   Fixture f("topor/Example_02/Placement.fst");
   f.doc.setUnit(Unit::Mm);
@@ -2185,8 +2185,25 @@ TEST(Gui, DesignParametersEditor) {
   const Board& b = f.b();
   EXPECT_EQ(b.netClasses[0].trackWidth, mmToNm(0.3));
   EXPECT_EQ(b.trackWidth(b.findNet("+5V"), b.topCopper()), mmToNm(1.5));  // group rules still win
-  EXPECT_EQ(f.doc.undoStack()->count(), 0);
+  EXPECT_EQ(f.doc.undoStack()->count(), 2);
   EXPECT_FALSE(f.doc.undoStack()->isClean());
+  f.doc.undoStack()->undo();
+  EXPECT_EQ(f.b().netClasses[0].trackWidth, mmToNm(0.4));
+  f.doc.undoStack()->redo();
+  EXPECT_EQ(f.b().netClasses[0].trackWidth, mmToNm(0.3));
+  // A width of zero: the question, answered «No», leaves the design as it is.
+  nom->setValue(0);
+  bool asked = false;
+  QTimer::singleShot(0, [&] {
+    if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+      asked = box->text().contains("ширина проводника 0");
+      box->button(QMessageBox::No)->click();
+    }
+  });
+  apply->click();
+  EXPECT_TRUE(asked);
+  EXPECT_EQ(f.b().netClasses[0].trackWidth, mmToNm(0.3));
+  EXPECT_EQ(f.doc.undoStack()->count(), 2);
 }
 
 // «Автотрассировка»: variants are searched until stopped; one opens in the editor as an undoable step.

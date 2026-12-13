@@ -107,10 +107,7 @@ DrcDialog::DrcDialog(Document* doc, QWidget* parent) : QDialog(parent), doc_(doc
   auto* tol = new QHBoxLayout;
   tol->addWidget(new QLabel(tr("Допуск:")));
   Unit u = doc_->unit();
-  tolerance_ = new DoubleSpinBox;
-  tolerance_->setDecimals(4);
-  tolerance_->setRange(0, 1000);
-  tolerance_->setSuffix(" " + unitName(u));
+  tolerance_ = lengthSpin(u, 0, 1e9);
   tolerance_->setValue(toUnit(s.value("drc/tolerance", 2000.0).toDouble(), u));
   tol->addWidget(tolerance_);
   tol->addStretch(1);
@@ -199,8 +196,7 @@ int DrcDialog::run(Document* doc, std::optional<bool> components) {
   const auto delays = checkDelays(*doc->board());
   if (s.value("drc/report", false).toBool() && !s.value("drc/reportPath").toString().isEmpty()) {
     QString text = QObject::tr("Проверка соблюдения проектных норм: %1\nНарушений: %2\n\n")
-                       .arg(QFileInfo(doc->path()).fileName())
-                       .arg(v.size() + delays.size());
+                       .arg(QFileInfo(doc->path()).fileName(), QString::number(v.size() + delays.size()));
     for (auto& x : v) text += describeViolation(*doc->board(), doc->unit(), x) + "\n";
     for (auto& x : delays) {
       text += describeDelayViolation(*doc->board(), doc->unit(), x) + "\n";

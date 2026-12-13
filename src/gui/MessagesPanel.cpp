@@ -225,7 +225,7 @@ void MessagesPanel::fill() {
   const Board& b = *doc_->board();
   QIcon icon = bullet();
   auto group = [&](const QString& text, const QColor& c, int count) {
-    auto* g = new QTreeWidgetItem(tree_, {count >= 0 ? QString("%1 (%2)").arg(text).arg(count) : text});
+    auto* g = new QTreeWidgetItem(tree_, {count >= 0 ? QString("%1 (%2)").arg(text, QString::number(count)) : text});
     g->setForeground(0, c);
     g->setIcon(0, icon);
     g->setToolTip(0, text);

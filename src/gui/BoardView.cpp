@@ -415,8 +415,6 @@ BoardView::Pick BoardView::pick(QPointF screen) const {
   return pk;
 }
 
-BBox BoardView::graphicBBox(const Graphic& g) { return g.bbox(); }
-
 bool BoardView::componentVisible(int ci) const {
   const DisplayControl& d = doc_->display();
   if (!d.flag("showComponents")) return false;
@@ -431,19 +429,6 @@ bool BoardView::textShown(const Text& t) const {
 }
 
 // ---------------------------------------------------------------- painting
-
-static QPolygonF toPoly(const Polyline& pl, auto&& map) {
-  QPolygonF poly;
-  poly.reserve(int(pl.size()));
-  for (auto& v : pl) poly << map(v);
-  return poly;
-}
-
-// TopoR shows selected objects brighter by «Выделенные объекты, %».
-static QColor brighter(QColor c, int rate) {
-  auto up = [&](int v) { return v + (255 - v) * rate / 100; };
-  return QColor(up(c.red()), up(c.green()), up(c.blue()), c.alpha());
-}
 
 // Boxes that surely hold what is drawn of an item (for skipping what lies outside the part drawn).
 static BBox around(Vec2 c, double h) { return {c.x - h, c.y - h, c.x + h, c.y + h}; }
@@ -2795,8 +2780,8 @@ void BoardView::routeStart(const Pick& pk, Vec2 at) {
   updateRouteHint();
   emit status(tr("Прокладка цепи %1 на слое %2: «;» — проложить до ближайшего соединения, Q — другая цель, V — переход, "
                  "Backspace — отменить, Enter или правая кнопка — завершить; щелчок у проводника, контакта или перехода цепи завершает")
-                  .arg(routeNet_ >= 0 ? QString::fromStdString(b.nets[routeNet_].name) : tr("(без цепи)"))
-                  .arg(QString::fromStdString(b.layers[routeLayer_].name)));
+                  .arg(routeNet_ >= 0 ? QString::fromStdString(b.nets[routeNet_].name) : tr("(без цепи)"),
+                       QString::fromStdString(b.layers[routeLayer_].name)));
 }
 
 Vec2 BoardView::constrained(Vec2 from, Vec2 to) const {

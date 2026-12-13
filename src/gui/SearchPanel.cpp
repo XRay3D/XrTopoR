@@ -106,7 +106,7 @@ void SearchPanel::rebuild() {
     std::string net = v.net >= 0 ? b.nets[v.net].name : std::string();
     if (f.isEmpty() || match(net)) add(vias, QString::fromStdString("#" + std::to_string(i + 1) + "  " + net), KVia, i);
   }
-  for (auto* c : {comps, nets, pins, vias}) c->setText(0, QString("%1 (%2)").arg(c->text(0)).arg(c->childCount()));
+  for (auto* c : {comps, nets, pins, vias}) c->setText(0, QString("%1 (%2)").arg(c->text(0), QString::number(c->childCount())));
   if (!f.isEmpty()) tree_->expandAll();
   for (auto* c : {comps, nets, pins, vias})
     if (open.contains(c->data(0, KindRole + 2).toString())) c->setExpanded(true);

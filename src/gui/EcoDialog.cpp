@@ -165,10 +165,10 @@ bool EcoDialog::write() {
   }
   size_t lines = 0;
   for (const io::EcoChange& c : chosen) lines += c.lines.size();
-  written_->setText(tr("Записано изменений: %1, строк: %2. <a href=\"%3\">Показать в папке</a>").arg(chosen.size()).arg(lines).arg(QFileInfo(file).absolutePath().toHtmlEscaped()));
+  written_->setText(tr("Записано изменений: %1, строк: %2. <a href=\"%3\">Показать в папке</a>").arg(QString::number(chosen.size()), QString::number(lines), QFileInfo(file).absolutePath().toHtmlEscaped()));
   const QString group = tr("ECO-файл");
   doc_->clearLog(group);
-  doc_->addLog({LogMessage::Kind::Info, group, tr("ECO-файл %1: изменений %2, строк %3").arg(QDir::toNativeSeparators(file)).arg(chosen.size()).arg(lines)});
+  doc_->addLog({LogMessage::Kind::Info, group, tr("ECO-файл %1: изменений %2, строк %3").arg(QDir::toNativeSeparators(file), QString::number(chosen.size()), QString::number(lines))});
   return true;
 }
 

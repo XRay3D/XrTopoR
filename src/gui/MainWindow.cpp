@@ -820,9 +820,8 @@ FanoutResult MainWindow::placeFanoutsNow() {
       const QString name = (p.component >= 0 ? QString::fromStdString(b.components[size_t(p.component)].ref) + "-" : QString()) + QString::fromStdString(p.number);
       doc_->addLog({LogMessage::Kind::Warning, group,
                     tr("Контакт %1 (цепь '%2', %3; %4 мм): для перехода нет места")
-                        .arg(name, p.net >= 0 ? QString::fromStdString(b.nets[size_t(p.net)].name) : QString())
-                        .arg(double(p.pos.x) / kNmPerMm, 0, 'f', 3)
-                        .arg(-double(p.pos.y) / kNmPerMm, 0, 'f', 3)});
+                        .arg(name, p.net >= 0 ? QString::fromStdString(b.nets[size_t(p.net)].name) : QString(),
+                             QString::number(double(p.pos.x) / kNmPerMm, 'f', 3), QString::number(-double(p.pos.y) / kNmPerMm, 'f', 3))});
     }
   };
   if (!r.vias && !r.pads) {
@@ -1068,11 +1067,8 @@ bool MainWindow::openDesign(const QString& file) {
   const Board& b = *doc_->board();
   doc_->addLog({LogMessage::Kind::Info, tr("Документ"),
                 tr("Открыт %1: компонентов %2, цепей %3, проводников %4, переходов %5")
-                    .arg(QFileInfo(file).fileName())
-                    .arg(b.components.size())
-                    .arg(b.nets.size())
-                    .arg(b.tracks.size())
-                    .arg(b.vias.size())});
+                    .arg(QFileInfo(file).fileName(), QString::number(b.components.size()), QString::number(b.nets.size()),
+                         QString::number(b.tracks.size()), QString::number(b.vias.size()))});
   if (b.junkRemoved.netless > 0)
     doc_->addLog({LogMessage::Kind::Warning, tr("Документ"),
                   tr("Удалено дорожек без цепи: %1. Сохраните дизайн, чтобы убрать их из файла.").arg(b.junkRemoved.netless)});

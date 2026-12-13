@@ -52,7 +52,6 @@ class Renderer : protected QOpenGLExtraFunctions {
     std::vector<Step> steps;
   };
   void drawStep(Gpu& g, const Step& s);
-  void drawRun(Gpu& g, size_t from, size_t to);
   void wholeView(Prog p);
   void layerTarget();
 

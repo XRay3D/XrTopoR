@@ -8,6 +8,14 @@ namespace xr::gui {
 
 DoubleSpinBox::DoubleSpinBox(QWidget* parent) : QDoubleSpinBox(parent) { setSingleStep(kStep); }
 
+DoubleSpinBox* lengthSpin(Unit u, double loNm, double hiNm, bool suffix) {
+  auto* s = new DoubleSpinBox;
+  s->setDecimals(u == Unit::Mil ? 3 : 4);
+  s->setRange(toUnit(loNm, u), toUnit(hiNm, u));
+  if (suffix) s->setSuffix(" " + unitName(u));
+  return s;
+}
+
 void DoubleSpinBox::stepBy(int steps) {
   bool ctrl = ctrl_ ? *ctrl_ : bool(QGuiApplication::keyboardModifiers() & Qt::ControlModifier);
   QDoubleSpinBox::stepBy(ctrl ? steps * 10 : steps);

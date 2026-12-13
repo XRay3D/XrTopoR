@@ -489,10 +489,8 @@ void AutorouteWindow::openInEditor(int i) {
   doc_->clearLog(tr("Автотрассировка"));
   doc_->addLog({LogMessage::Kind::Info, tr("Автотрассировка"),
                 tr("%1 открыт в редакторе: длина %2 мм, переходов %3, нарушений %4")
-                    .arg(v.name)
-                    .arg(v.length / kNmPerMm, 0, 'f', 1)
-                    .arg(v.viaCount)
-                    .arg(v.violations + v.unrouted)});
+                    .arg(v.name, QString::number(v.length / kNmPerMm, 'f', 1), QString::number(v.viaCount),
+                         QString::number(v.violations + v.unrouted))});
   if (addOpened_->isChecked() && addToProject_)
     if (QString f = saveVariant(v); !f.isEmpty()) addToProject_(f);
 }

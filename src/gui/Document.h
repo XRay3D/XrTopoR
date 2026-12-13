@@ -52,14 +52,17 @@ struct EditSnapshot {
   std::vector<TextStyle> textStyles;
   std::vector<ZippedWire> zips;  // the differential pairs' zipped sections (their conductors are tracks)
   DesignSettings settings;       // labels, pad corners, the warnings shown: changed by their dialogs
-  // What names nets and pins: a net taken out, pins swapped, a serpent made change these too. (The parameters'
-  // dialog, which edits them as well, clears the history.)
+  // What names nets and pins: a net taken out, pins swapped, a serpent made change these too, and the parameters'
+  // dialog.
   std::vector<Serpent> serpents;
   HiSpeed hispeed;
   std::optional<DesignRules> rules;
+  std::vector<char> placement;  // the layers' «учитывать при размещении» (the parameters' dialog)
   static EditSnapshot take(const Board& b) {
+    std::vector<char> placement;
+    for (const Layer& l : b.layers) placement.push_back(l.placement);
     return {b.components, b.pads, b.tracks, b.vias, b.zones, b.keepouts, b.texts, b.graphics, b.outline, b.nets,
-            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules};
+            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules, std::move(placement)};
   }
   void apply(Board& b) const {
     b.components = components;
@@ -80,6 +83,7 @@ struct EditSnapshot {
     b.serpents = serpents;
     b.hispeed = hispeed;
     b.rules = rules;
+    for (size_t l = 0; l < b.layers.size() && l < placement.size(); ++l) b.layers[l].placement = placement[l];
   }
   // The compiled rules are other with this one: the nets' numbers or names, the rules or the signals differ.
   bool rulesDiffer(const EditSnapshot& o) const {
@@ -160,7 +164,6 @@ class Document : public QObject {
   void clearSelection() { setSelection({}, {}); }
   bool itemExists(ItemRef r) const;  // the item a reference names is there (its index within its list)
   void validateSelection();  // drops references to items that no longer exist (after undo/redo)
-  int highlightedNet() const { return highlightNets_.empty() ? kNoNet : highlightNets_.front(); }
   // The nets lit on the board (a net found, a signal's nets «Подсветить»).
   const std::vector<int>& highlightedNets() const { return highlightNets_; }
   void setHighlightedNet(int net);

@@ -154,11 +154,7 @@ static void showLength(QDoubleSpinBox* s, std::optional<double> nm, Unit u) {
 
 QWidget* PropertiesPanel::length(std::optional<double> nm, std::function<void(double)> set, double min) {
   Unit u = doc_->unit();
-  auto* s = new DoubleSpinBox;
-  s->setDecimals(u == Unit::Mil ? 2 : 4);
-  s->setRange(toUnit(min, u), 1e6);
-  if (min < 0) s->setRange(-1e6, 1e6);
-  s->setSuffix(" " + unitName(u));
+  auto* s = lengthSpin(u, min < 0 ? -1e12 : min, 1e12);
   s->setKeyboardTracking(false);
   showLength(s, nm, u);
   // An edit is a value other than the one shown last (not the first one: a value put back is an edit too).
@@ -444,11 +440,8 @@ QWidget* PropertiesPanel::textPage(const std::vector<int>& texts) {
   font->addItems(textFontNames(draft->font));
   font->setCurrentText(QString::fromStdString(draft->font));
   sf->addRow(tr("Шрифт:"), font);
-  auto* height = new DoubleSpinBox;
+  auto* height = lengthSpin(u, 1000, 100e6);
   height->setObjectName("height");
-  height->setDecimals(u == Unit::Mil ? 2 : 4);
-  height->setRange(toUnit(1000, u), toUnit(100e6, u));
-  height->setSuffix(" " + unitName(u));
   height->setKeyboardTracking(false);
   height->setValue(toUnit(double(draft->height), u));
   auto toggle = [](const QString& t, bool bold, bool italic) {
