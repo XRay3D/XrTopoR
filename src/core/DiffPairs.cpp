@@ -9,6 +9,7 @@
 #include <tuple>
 
 #include "core/Edit.h"
+#include "core/Signals.h"
 
 namespace xr {
 
@@ -283,23 +284,32 @@ std::expected<int, std::string> zipTracks(Board& b, const std::vector<int>& sel)
     if (!r::contains(nets, t.net)) nets.push_back(t.net);
   }
   if (nets.size() != 2) return std::unexpected(std::string("нужны проводники двух цепей"));
-  const int pair = b.pairOfNet(nets[0]);
-  if (pair < 0 || b.pairOfNet(nets[1]) != pair) return std::unexpected(std::string("цепи не входят в один дифференциальный сигнал"));
+  if (nets[0] < 0 || nets[1] < 0) return std::unexpected(std::string("проводник без цепи"));
+  // Any two nets: those of a differential signal as its rule has them, else as the tracks are (the widest) with the
+  // nets' clearance between.
+  const int pair = b.pairOfNet(nets[0]) >= 0 && b.pairOfNet(nets[1]) == b.pairOfNet(nets[0]) ? b.pairOfNet(nets[0]) : -1;
   Coord w = 0, gap = 0;
-  if (!b.pairRule(pair, layer, w, gap)) return std::unexpected(std::string("нет правила волнового сопротивления пары на этом слое"));
-  // The positive net: the one of the pair's first signal's cluster.
+  if (!b.pairRule(pair, layer, w, gap)) {
+    for (int i : sel) w = std::max(w, b.tracks[size_t(i)].width);
+    gap = b.clearance(nets[0], nets[1], layer);
+  }
+  if (w <= 0) return std::unexpected(std::string("у проводников нет ширины"));
+  // The positive net: the one of the pair's first signal's cluster; of no pair, the one the naming rules of
+  // differential pairs take for positive, else the first.
   int netP = nets[0];
-  if (const SignalCluster* c = b.hispeed.clusterOf(b.hispeed.diffSignals[size_t(pair)].signalA))
-    for (const std::string& n : c->nets)
-      if (int ni = b.findNet(n); ni == nets[1]) netP = nets[1];
+  if (pair >= 0) {
+    if (const SignalCluster* c = b.hispeed.clusterOf(b.hispeed.diffSignals[size_t(pair)].signalA))
+      for (const std::string& n : c->nets)
+        if (int ni = b.findNet(n); ni == nets[1]) netP = nets[1];
+  } else if (bool swapped = false; sig::diffRuleOf(b.nets[size_t(nets[0])].name, b.nets[size_t(nets[1])].name, sig::searchOf(b.hispeed).names, &swapped) && swapped) {
+    netP = nets[1];
+  }
   const int netN = netP == nets[0] ? nets[1] : nets[0];
   // Each net's selected tracks as one ordered run.
   auto chain = [&](int net) -> std::expected<std::vector<Track>, std::string> {
     std::vector<Track> left;
     for (int i : sel)
       if (b.tracks[size_t(i)].net == net) left.push_back(b.tracks[size_t(i)]);
-    for (const Track& t : left)
-      if (std::llabs(t.width - w) > 1000) return std::unexpected(std::string("ширина проводника не по правилу волнового сопротивления"));
     std::vector<Track> run{left.front()};
     left.erase(left.begin());
     auto near = [](Vec2 p, Vec2 q) { return (p - q).len() <= edit::kJoinTol; };

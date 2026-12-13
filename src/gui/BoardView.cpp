@@ -2151,7 +2151,7 @@ void BoardView::serpentSelection() {
   emit status(tr("Змейка создана: задайте требуемую длину на вкладке «Задержка» или меняйте трапецию маркерами"));
 }
 
-// «Застегнуть проводники»: the selected tracks of the two nets of a pair, a chain each on one layer.
+// «Застегнуть проводники»: the selected tracks of two nets (any: zipTracks), a chain each on one layer.
 void BoardView::zipSelection() {
   if (!doc_->hasBoard()) return;
   Board& b = *doc_->board();

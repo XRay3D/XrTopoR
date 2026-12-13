@@ -366,8 +366,9 @@ void Tools::addHiSpeedTools() {
                 "and the zipped sections (number, pair, layer, nets, the conductor's width and the gap, the axis's length "
                 "and ends, the side of the axis the positive net's conductor runs on). action=restore: «Восстановить дифф. пары проводников» — over the whole board, the conductors "
                 "that lie beside each other as the pair's rule has them are zipped (after an autorouting, or a design "
-                "from another CAD). action=zip: the tracks named — a chain of each of the pair's two nets on one layer — "
-                "are zipped. action=unzip: the section goes, its conductors stay as plain tracks (the sections after it "
+                "from another CAD). action=zip: the tracks named — a chain of each of two nets on one layer — are zipped "
+                "(any two nets: of a differential signal as wide and apart as its rule has them, else as wide as the widest "
+                "track with the nets' clearance between). action=unzip: the section goes, its conductors stay as plain tracks (the sections after it "
                 "move down by one). action=swap_nets: the two conductors of a section take each other's net (against "
                 "wires crossing at its end). One undo step each.",
                 schemaOf({{"action", "string", "", false, {{"enum", QJsonArray{"list", "restore", "zip", "unzip", "swap_nets"}}}},

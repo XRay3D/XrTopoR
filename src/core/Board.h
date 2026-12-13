@@ -494,6 +494,12 @@ struct Board {
   std::vector<ZippedWire> zips;
   std::vector<int> netPair;  // per net: the differential signal it belongs to (HiSpeed::diffSignals), -1 none; set by compileRules
   int pairOfNet(int net) const { return net >= 0 && net < int(netPair.size()) ? netPair[size_t(net)] : -1; }
+  // A section zipped by hand of two nets of no differential signal is, for the model, of a pair of its own: kZipPair
+  // + the first such section of the same two nets. The pair of a section (its differential signal, else that one).
+  static constexpr int kZipPair = 1 << 20;
+  int zipPair(int zip) const;
+  // netPair, the nets of such sections too (a net of a differential signal stays of it), as many as the nets.
+  std::vector<int> netPairsWithZips() const;
   // The pair's rule on a copper layer: the conductor width and the gap; false without one.
   bool pairRule(int pair, LayerId layer, Coord& width, Coord& gap) const;
   // The width of a differential pair's conductor on the layer by its rule; 0 for a net of no pair.

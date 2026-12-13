@@ -2190,6 +2190,51 @@ TEST(Topo, ZipSwapUnzip) {
   EXPECT_EQ(Connectivity::compute(p.b).ratsnest.size(), 0u);
 }
 
+// Two nets of no differential signal zipped by hand: as wide as the widest of their runs, the nets' clearance
+// between; the model takes them for a pair of their own (its clasps, its wire), F5 lays it clean.
+TEST(Topo, ZipAnyTwoNets) {
+  PinBoard p;
+  p.b.netClasses[0].clearance = mmToNm(0.2);
+  p.pad("A", 4, 9, PadShapeKind::Circle, 1, 1);
+  p.pad("B", 4, 11, PadShapeKind::Circle, 1, 1);
+  p.pad("A", 36, 9, PadShapeKind::Circle, 1, 1);
+  p.pad("B", 36, 11, PadShapeKind::Circle, 1, 1);
+  p.track("A", {{4, 9}, {8, 10.25}, {32, 10.25}, {36, 9}}, 0.3);
+  p.track("B", {{4, 11}, {8, 9.75}, {32, 9.75}, {36, 11}}, 0.25);
+  ASSERT_LT(p.b.pairOfNet(p.net("A")), 0);
+  std::vector<int> sel;
+  for (int i = 0; i < int(p.b.tracks.size()); ++i)
+    if (p.b.tracks[i].a.v().x == PinBoard::at(8, 0).x) sel.push_back(i);
+  ASSERT_EQ(sel.size(), 2u);
+  auto z = zipTracks(p.b, sel);
+  ASSERT_TRUE(z.has_value()) << z.error();
+  ASSERT_EQ(p.b.zips.size(), 1u);
+  EXPECT_EQ(p.b.zips[0].pair, -1);
+  EXPECT_EQ(p.b.zips[0].condWidth, mmToNm(0.3)) << "the widest run";
+  EXPECT_EQ(p.b.zips[0].gap, mmToNm(0.2)) << "the nets' clearance";
+  EXPECT_EQ(p.b.zipPair(0), Board::kZipPair);
+  for (const Track& t : p.b.tracks)
+    if (t.zip == 0) EXPECT_EQ(t.width, mmToNm(0.3));
+  swapZipNets(p.b, 0);  // (the singles cross at the clasps as the runs lay)
+  {
+    topo::Topology::assignIds(p.b);
+    topo::Topology t;
+    t.build(p.b);
+    EXPECT_EQ(t.netPair[size_t(p.net("A"))], Board::kZipPair);
+    EXPECT_EQ(t.netPair[size_t(p.net("B"))], Board::kZipPair);
+    int clasps = 0, pairWires = 0;
+    for (const topo::Owner& o : t.owners) clasps += o.kind == topo::Owner::Kind::Clasp && o.pair == Board::kZipPair;
+    for (const topo::Wire& w : t.wires) pairWires += w.pair == Board::kZipPair;
+    EXPECT_EQ(clasps, 2);
+    EXPECT_EQ(pairWires, 1);
+  }
+  auto f = p.f5Model();
+  ASSERT_TRUE(f.res.drawn);
+  EXPECT_EQ(p.b.zips.size(), 1u);
+  EXPECT_EQ(Connectivity::compute(p.b).ratsnest.size(), 0u);
+  EXPECT_EQ(p.violations(), 0);
+}
+
 // TopoR's «Восстановить дифф. пары проводников»: the conductors of a pair lying as its rule has them are zipped
 // again over the whole board, nothing moving; a piece reaching past its neighbour is cut where the neighbour ends;
 // what lies at another gap, is of another width, zipped already or fixed stays.

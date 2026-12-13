@@ -17,8 +17,10 @@ namespace xr {
 // The pieces keep the run's width, layer, net and zip; `maxJoin` bounds how far a corner may reach.
 std::vector<Track> offsetRun(const std::vector<Track>& run, double d, double maxJoin);
 
-// The selected tracks of the two nets of a differential pair on one layer, a chain each, as TopoR zips them:
-// each as wide as the pair's rule, each run longer than three widths of the pair; the longer one's run,
+// The selected tracks of two nets on one layer, a chain each, zipped as TopoR does a differential pair's: as wide and
+// apart as the pair's rule has them, or — two nets of no differential signal or of no rule on the layer, zipped by
+// hand (the search of pairs keeps to its naming rules) — as wide as the widest track with the nets' clearance
+// between; each run longer than three widths of the pair; the longer one's run,
 // offset half a conductor and half the gap towards the other, is the axis, the conductors are made from it
 // and the shorter run goes, straight pieces joining the conductors' ends to where the runs began and ended.
 // The new section's index, or why not.

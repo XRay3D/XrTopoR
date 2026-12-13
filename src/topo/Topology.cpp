@@ -333,7 +333,7 @@ void Topology::takeRules(const Board& b) {
   classClr = b.classClearances();
   layerRules = b.layerRules;
   pairRules = b.pairRules;
-  netPair = b.netPair;
+  netPair = b.netPairsWithZips();
 }
 
 int Topology::netAt(const LayerMesh& m, int v) const {

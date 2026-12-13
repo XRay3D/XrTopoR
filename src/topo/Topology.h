@@ -177,7 +177,7 @@ struct Topology {
   std::vector<Coord> classClr;  // per net
   std::vector<LayerRule> layerRules;
   std::vector<ClearancePair> pairRules;
-  std::vector<int> netPair;  // per net: its differential signal, -1 none
+  std::vector<int> netPair;  // per net: its differential signal (of a section zipped by hand: Board::zipPair), -1 none
   void takeRules(const Board& b);
   // The net of a vertex (a clasp's negative end has the pair's other net).
   int netAt(const LayerMesh& m, int v) const;

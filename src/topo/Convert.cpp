@@ -254,7 +254,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
   w.rerouted = c.rerouted;
   if (zipIndex >= 0) {  // the pair's wire: as wide as the pair, never narrower
     const ZippedWire& zip = b.zips[size_t(zipIndex)];
-    w.pair = zip.pair;
+    w.pair = b.zipPair(zipIndex);
     w.zip = zipIndex;
     w.widthMin = w.width;
     w.locked |= zip.fixed || r::any_of(zip.axis, [](const Track& t) { return t.serp >= 0; });
@@ -689,7 +689,7 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
       o.net = zip.netP;
       o.net2 = zip.netN;
       o.layers = LayerMask(1) << zip.layer;
-      o.pair = zip.pair;
+      o.pair = b.zipPair(chainZip[ci]);
       o.zip = chainZip[ci];
       o.claspEnd = end;
       owners.push_back(std::move(o));
