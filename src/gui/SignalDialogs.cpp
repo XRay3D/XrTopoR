@@ -665,16 +665,28 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       connect(all, &QCheckBox::toggled, this, &ClusterDialog::showExtras);
     };
     row(busInfo_, "buses", convertBuses_, tr("Преобразовать все найденные шины сигналов в группы сигналов"), [this] {
-      BusesDialog dlg(doc_, h_, buses_, this);
+      BusesDialog dlg(doc_, h_, buses_, nullptr, this);
       if (dlg.exec() != QDialog::Accepted) return;
-      chosenBuses_ = dlg.chosen();
+      if (dlg.search()) {  // found anew by them: those of this cluster
+        search_ = dlg.search();
+        findExtras();
+      }
+      chosenBuses_.clear();
+      for (sig::Bus& bus : dlg.chosen())
+        if (r::contains(buses_, bus.name, &sig::Bus::name)) chosenBuses_.push_back(std::move(bus));
       convertBuses_->setChecked(false);
       showExtras();
     });
     row(pairInfo_, "pairs", joinPairs_, tr("Объединить все найденные парные сигналы в дифф. сигналы"), [this] {
-      DiffPairsDialog dlg(doc_, h_, pairs_, this);
+      DiffPairsDialog dlg(doc_, h_, pairs_, nullptr, this);
       if (dlg.exec() != QDialog::Accepted) return;
-      chosenPairs_ = dlg.chosen();
+      if (dlg.search()) {
+        search_ = dlg.search();
+        findExtras();
+      }
+      chosenPairs_.clear();
+      for (sig::DiffCandidate& p : dlg.chosen())
+        if (r::contains(pairs_, p.name, &sig::DiffCandidate::name)) chosenPairs_.push_back(std::move(p));
       joinPairs_->setChecked(false);
       showExtras();
     });
@@ -745,6 +757,7 @@ void ClusterDialog::findExtras() {
   // Among the design's signals with this cluster's, those that take in one of its signals.
   HiSpeed with = h_;
   with.clusters.push_back(c_);
+  with.search = search();
   std::vector<std::string> own;
   for (const Signal& s : c_.signalList) own.push_back(s.name);
   auto mine = [&](const std::vector<std::string>& names) { return r::any_of(names, [&](const std::string& n) { return r::contains(own, n); }); };
@@ -752,7 +765,7 @@ void ClusterDialog::findExtras() {
   for (auto& bus : sig::findBuses(with))
     if (mine(bus.members)) buses_.push_back(std::move(bus));
   pairs_.clear();
-  for (auto& p : sig::findDiffPairs(*doc_->board(), with, sig::searchOf(h_)))
+  for (auto& p : sig::findDiffPairs(*doc_->board(), with, with.search))
     if (mine({p.positive, p.negative})) pairs_.push_back(std::move(p));
   chosenBuses_ = buses_;
   chosenPairs_ = pairs_;
@@ -783,6 +796,7 @@ void ClusterDialog::setJoinPairs(bool on) {
 }
 
 void ClusterDialog::applyTo(HiSpeed& h) const {
+  if (search_) h.search = *search_;
   sig::addCluster(h, c_);
   if (mode_ != Mode::Create) return;
   for (const sig::Bus& bus : convertBuses_->isChecked() ? buses_ : chosenBuses_) sig::addBusGroup(h, bus);
@@ -791,8 +805,8 @@ void ClusterDialog::applyTo(HiSpeed& h) const {
 
 // ---------------------------------------------------------------- the buses found
 
-BusesDialog::BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> buses, QWidget* parent)
-    : QDialog(parent), doc_(doc), h_(h), buses_(buses), found_(std::move(buses)) {
+BusesDialog::BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> buses, const DesignRules* rules, QWidget* parent)
+    : QDialog(parent), doc_(doc), h_(h), rules_(rules), buses_(buses), found_(std::move(buses)) {
   setWindowTitle(tr("Поиск шин"));
   resize(680, 560);
   auto* v = new QVBoxLayout(this);
@@ -807,14 +821,7 @@ BusesDialog::BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> 
   lv->setContentsMargins(0, 0, 0, 0);
   lv->addWidget(new QLabel(tr("Найденные шины")));
   list_ = new QStandardItemModel(this);
-  for (auto& bus : buses_) {
-    auto* it = new QStandardItem(QString::fromStdString(bus.name));
-    it->setCheckable(true);
-    it->setCheckState(Qt::Checked);
-    it->setEditable(false);
-    list_->appendRow(it);
-  }
-  auto* listView = new QListView;
+  auto* listView = listView_ = new QListView;
   listView->setObjectName("buses");
   listView->setModel(list_);
   lv->addWidget(listView, 1);
@@ -850,11 +857,9 @@ BusesDialog::BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> 
   split->addWidget(right);
   split->setSizes({200, 480});
   v->addWidget(split, 1);
-  if (buses_.empty()) {
-    auto* none = new QLabel(tr("Шины сигналов не найдены."));
-    none->setObjectName("none");
-    v->addWidget(none);
-  }
+  none_ = new QLabel(tr("Шины сигналов не найдены."));
+  none_->setObjectName("none");
+  v->addWidget(none_);
   buttons(this, v);
   connect(listView->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& i) { showBus(i.row()); });
   connect(delegate, &ChoiceDelegate::removeRequested, this, [this, listView](int row) { removeSignal(listView->currentIndex().row(), row); });
@@ -878,21 +883,31 @@ BusesDialog::BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> 
     cardsHolder_->layout()->addWidget(cards);
   });
   connect(settings, &QPushButton::clicked, this, [this] {
-    HiSpeed h = h_;
-    if (SearchSettingsDialog::run(this, doc_, h)) {
-      // (the search is the design's: it is kept by the caller; here the list shows what it finds now)
-      found_ = buses_ = sig::findBuses(h);
-      list_->clear();
-      for (auto& bus : buses_) {
-        auto* it = new QStandardItem(QString::fromStdString(bus.name));
-        it->setCheckable(true);
-        it->setCheckState(Qt::Checked);
-        list_->appendRow(it);
-      }
-      showBus(-1);
-    }
+    if (auto s = SearchSettingsDialog::edit(this, doc_, search_ ? *search_ : sig::searchOf(h_), rules_)) searchWith(*s);
   });
-  if (!buses_.empty()) listView->setCurrentIndex(list_->index(0, 0));
+  fill();
+}
+
+void BusesDialog::fill() {
+  list_->clear();
+  for (auto& bus : buses_) {
+    auto* it = new QStandardItem(QString::fromStdString(bus.name));
+    it->setCheckable(true);
+    it->setCheckState(Qt::Checked);
+    it->setEditable(false);
+    list_->appendRow(it);
+  }
+  none_->setVisible(buses_.empty());
+  if (!buses_.empty()) listView_->setCurrentIndex(list_->index(0, 0));
+  else showBus(-1);
+}
+
+void BusesDialog::searchWith(const SignalSearch& s) {
+  search_ = s;
+  HiSpeed h = h_;
+  h.search = s;
+  found_ = buses_ = sig::findBuses(h);
+  fill();
 }
 
 void BusesDialog::showBus(int i) {
@@ -931,18 +946,20 @@ std::vector<sig::Bus> BusesDialog::chosen() const {
   return out;
 }
 
-bool BusesDialog::run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::Bus> buses) {
-  BusesDialog dlg(doc, h, std::move(buses), parent);
+bool BusesDialog::run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::Bus> buses, const DesignRules* rules) {
+  BusesDialog dlg(doc, h, std::move(buses), rules, parent);
   if (dlg.exec() != QDialog::Accepted) return false;
   const auto chosen = dlg.chosen();
+  if (dlg.search()) h.search = *dlg.search();
   for (const sig::Bus& bus : chosen) sig::addBusGroup(h, bus);
-  return !chosen.empty();
+  return !chosen.empty() || dlg.search();
 }
 
 // ---------------------------------------------------------------- the pairs found
 
-DiffPairsDialog::DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<sig::DiffCandidate> pairs, QWidget* parent)
-    : QDialog(parent), doc_(doc), h_(h), pairs_(std::move(pairs)) {
+DiffPairsDialog::DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules,
+                                 QWidget* parent)
+    : QDialog(parent), doc_(doc), h_(h), rules_(rules), pairs_(std::move(pairs)) {
   setWindowTitle(tr("Поиск дифф. сигналов"));
   resize(680, 600);
   auto* v = new QVBoxLayout(this);
@@ -957,14 +974,7 @@ DiffPairsDialog::DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<si
   lv->setContentsMargins(0, 0, 0, 0);
   lv->addWidget(new QLabel(tr("Возможные дифф. сигналы")));
   list_ = new QStandardItemModel(this);
-  for (auto& p : pairs_) {
-    auto* it = new QStandardItem(QString::fromStdString(p.name));
-    it->setCheckable(true);
-    it->setCheckState(Qt::Checked);
-    it->setEditable(false);
-    list_->appendRow(it);
-  }
-  auto* listView = new QListView;
+  auto* listView = listView_ = new QListView;
   listView->setObjectName("pairs");
   listView->setModel(list_);
   lv->addWidget(listView, 1);
@@ -981,18 +991,35 @@ DiffPairsDialog::DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<si
   split->addWidget(scroll);
   split->setSizes({200, 480});
   v->addWidget(split, 1);
-  if (pairs_.empty()) {
-    auto* none = new QLabel(tr("Дифференциальные сигналы не найдены."));
-    none->setObjectName("none");
-    v->addWidget(none);
-  }
+  none_ = new QLabel(tr("Дифференциальные сигналы не найдены."));
+  none_->setObjectName("none");
+  v->addWidget(none_);
   buttons(this, v);
   connect(listView->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& i) { showPair(i.row()); });
   connect(settings, &QPushButton::clicked, this, [this] {
-    HiSpeed h = h_;
-    SearchSettingsDialog::run(this, doc_, h);
+    if (auto s = SearchSettingsDialog::edit(this, doc_, search_ ? *search_ : sig::searchOf(h_), rules_)) searchWith(*s);
   });
-  if (!pairs_.empty()) listView->setCurrentIndex(list_->index(0, 0));
+  fill();
+}
+
+void DiffPairsDialog::fill() {
+  list_->clear();
+  for (auto& p : pairs_) {
+    auto* it = new QStandardItem(QString::fromStdString(p.name));
+    it->setCheckable(true);
+    it->setCheckState(Qt::Checked);
+    it->setEditable(false);
+    list_->appendRow(it);
+  }
+  none_->setVisible(pairs_.empty());
+  if (!pairs_.empty()) listView_->setCurrentIndex(list_->index(0, 0));
+  else showPair(-1);
+}
+
+void DiffPairsDialog::searchWith(const SignalSearch& s) {
+  search_ = s;
+  pairs_ = sig::findDiffPairs(*doc_->board(), h_, s);
+  fill();
 }
 
 void DiffPairsDialog::showPair(int i) {
@@ -1020,10 +1047,11 @@ std::vector<sig::DiffCandidate> DiffPairsDialog::chosen() const {
   return out;
 }
 
-bool DiffPairsDialog::run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs) {
-  DiffPairsDialog dlg(doc, h, std::move(pairs), parent);
+bool DiffPairsDialog::run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules) {
+  DiffPairsDialog dlg(doc, h, std::move(pairs), rules, parent);
   if (dlg.exec() != QDialog::Accepted) return false;
-  bool any = false;
+  bool any = dlg.search().has_value();
+  if (dlg.search()) h.search = *dlg.search();  // (before the joining: it names the pairs by them)
   for (const sig::DiffCandidate& p : dlg.chosen()) any |= sig::joinDiff(*doc->board(), h, p.positive, p.negative, p.name) >= 0;
   return any;
 }
@@ -1236,16 +1264,21 @@ SignalSearch SearchSettingsDialog::settings() const {
   return s;
 }
 
-bool SearchSettingsDialog::run(QWidget* parent, Document* doc, HiSpeed& h, const DesignRules* rules) {
-  SearchSettingsDialog dlg(doc, sig::searchOf(h), rules, parent);
-  if (dlg.exec() != QDialog::Accepted) return false;
+std::optional<SignalSearch> SearchSettingsDialog::edit(QWidget* parent, Document* doc, const SignalSearch& was, const DesignRules* rules) {
+  SearchSettingsDialog dlg(doc, was, rules, parent);
+  if (dlg.exec() != QDialog::Accepted) return {};
   SignalSearch s = dlg.settings();
-  const SignalSearch was = sig::searchOf(h);
   const bool same = s.maxNetsInCluster == was.maxNetsInCluster && s.minPinsNumber == was.minPinsNumber && s.createPinPairs == was.createPinPairs &&
                     s.excludedNets == was.excludedNets &&
                     r::equal(s.names, was.names, [](const DiffNamesRule& a, const DiffNamesRule& b) { return a.enabled == b.enabled && a.pos == b.pos && a.neg == b.neg; });
-  if (same && h.search.present) return false;
-  h.search = std::move(s);
+  if (same && was.present) return {};  // (the defaults taken are the design's from now on)
+  return s;
+}
+
+bool SearchSettingsDialog::run(QWidget* parent, Document* doc, HiSpeed& h, const DesignRules* rules) {
+  auto s = edit(parent, doc, sig::searchOf(h), rules);
+  if (!s) return false;
+  h.search = std::move(*s);
   return true;
 }
 

@@ -7383,22 +7383,36 @@ TEST(Gui, BusesBecomeGroups) {
   EXPECT_EQ(s.f.b().hispeed.groups[0].name, "SignalNet_1");  // the first one unticked
 }
 
-// «Поиск дифф. сигналов»: the pair split is found and joined again; with none, the window says so.
+// «Поиск дифф. сигналов»: the pair split is found and joined again; with none, the window says so. Its «Настройки
+// поиска» search again at once, and are the design's on OK.
 TEST(Gui, DiffPairsAreJoined) {
   SignalsFixture s([](Board& b) { sig::splitDiff(b.hispeed, &*b.rules, "SDCLK_U2"); });
   EXPECT_EQ(listTexts(s.e()).size(), 41);
-  s.answer([](QDialog* d) {
+  s.answer([&](QDialog* d) {
     auto* pairs = qobject_cast<DiffPairsDialog*>(d);
     ASSERT_TRUE(pairs);
     ASSERT_EQ(pairs->chosen().size(), 1u);
     EXPECT_EQ(pairs->chosen()[0].name, "SDCLK_U2");
+    SignalSearch search = sig::searchOf(s.f.b().hispeed);
+    for (auto& rule : search.names) rule.enabled = false;
+    pairs->searchWith(search);
+    EXPECT_TRUE(pairs->chosen().empty()) << "no rule names SDCLK and SDCLK_B";
+    EXPECT_TRUE(d->findChild<QLabel*>("none")->isVisibleTo(d));
+    search.names.push_back({true, "DP", "DM"});
+    search.names.push_back({true, "", "_B"});
+    pairs->searchWith(search);
+    ASSERT_EQ(pairs->chosen().size(), 1u);
+    EXPECT_FALSE(d->findChild<QLabel*>("none")->isVisibleTo(d));
     d->accept();
   });
   s.page->searchDiffPairs();
   EXPECT_EQ(listTexts(s.e()).size(), 40);
+  applyParams(*s.dlg);
+  EXPECT_TRUE(r::any_of(s.f.b().hispeed.search.names, [](const DiffNamesRule& r) { return r.enabled && r.pos == "DP" && r.neg == "DM"; }))
+      << "the settings changed in the window are the design's";
   bool none = false;
   s.answer([&](QDialog* d) {
-    none = d->findChild<QLabel*>("none") != nullptr;
+    none = d->findChild<QLabel*>("none")->isVisibleTo(d);
     d->reject();
   });
   s.page->searchDiffPairs();

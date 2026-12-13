@@ -20,6 +20,7 @@
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QListView;
 class QPushButton;
 class QSpinBox;
 class QStandardItemModel;
@@ -192,26 +193,36 @@ class ClusterDialog : public QDialog {
   QCheckBox *convertBuses_ = nullptr, *joinPairs_ = nullptr;
   std::vector<sig::Bus> buses_, chosenBuses_;
   std::vector<sig::DiffCandidate> pairs_, chosenPairs_;
+  std::optional<SignalSearch> search_;  // the search's settings changed in the lists opened here: the design's with the cluster
+  SignalSearch search() const { return search_ ? *search_ : sig::searchOf(h_); }
 };
 
 // «Найденные шины сигналов»: the buses ticked (each with the signals left in it), or nothing when cancelled.
 class BusesDialog : public QDialog {
   Q_OBJECT
  public:
-  BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> buses, QWidget* parent = nullptr);
+  BusesDialog(Document* doc, const HiSpeed& h, std::vector<sig::Bus> buses, const DesignRules* rules = nullptr, QWidget* parent = nullptr);
   std::vector<sig::Bus> chosen() const;
-  // The groups made of the buses ticked; true: some.
-  static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::Bus> buses);
+  // The groups made of the buses ticked, the search's settings changed here kept; true: either.
+  static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::Bus> buses, const DesignRules* rules = nullptr);
+  // «Настройки поиска» answered: the buses found by them (the design's settings on OK).
+  void searchWith(const SignalSearch& s);
+  const std::optional<SignalSearch>& search() const { return search_; }
   // (test hooks)
   void setChecked(int bus, bool on);
   void removeSignal(int bus, int row);
 
  private:
   void showBus(int i);
+  void fill();
   Document* doc_;
   const HiSpeed& h_;
+  const DesignRules* rules_;
+  std::optional<SignalSearch> search_;  // changed here
   std::vector<sig::Bus> buses_, found_;
   QStandardItemModel* list_;
+  QListView* listView_;
+  QLabel* none_;
   QStandardItemModel* table_;
   QLabel* busTitle_;
   QWidget* cardsHolder_;
@@ -221,17 +232,27 @@ class BusesDialog : public QDialog {
 class DiffPairsDialog : public QDialog {
   Q_OBJECT
  public:
-  DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<sig::DiffCandidate> pairs, QWidget* parent = nullptr);
+  DiffPairsDialog(Document* doc, const HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules = nullptr,
+                  QWidget* parent = nullptr);
   std::vector<sig::DiffCandidate> chosen() const;
-  static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs);
+  // The pairs ticked joined, the search's settings changed here kept; true: either.
+  static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules = nullptr);
   void setChecked(int pair, bool on);
+  // «Настройки поиска» answered: the pairs found by them (the design's settings on OK).
+  void searchWith(const SignalSearch& s);
+  const std::optional<SignalSearch>& search() const { return search_; }
 
  private:
   void showPair(int i);
+  void fill();
   Document* doc_;
   const HiSpeed& h_;
+  const DesignRules* rules_;
+  std::optional<SignalSearch> search_;  // changed here
   std::vector<sig::DiffCandidate> pairs_;
   QStandardItemModel* list_;
+  QListView* listView_;
+  QLabel* none_;
   QWidget* holder_;
 };
 
@@ -241,6 +262,8 @@ class SearchSettingsDialog : public QDialog {
  public:
   SearchSettingsDialog(Document* doc, const SignalSearch& s, const DesignRules* rules, QWidget* parent = nullptr);
   SignalSearch settings() const;
+  // The settings `was` edited: the new ones when they differ (none: cancelled, or the same).
+  static std::optional<SignalSearch> edit(QWidget* parent, Document* doc, const SignalSearch& was, const DesignRules* rules = nullptr);
   // The design's settings edited; true: changed.
   static bool run(QWidget* parent, Document* doc, HiSpeed& h, const DesignRules* rules = nullptr);
   // (test hooks)

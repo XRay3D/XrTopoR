@@ -335,11 +335,11 @@ void SignalsPage::createSignal() {
 }
 
 void SignalsPage::searchBuses() {
-  if (BusesDialog::run(this, doc_, h_, sg::findBuses(h_))) edited();
+  if (BusesDialog::run(this, doc_, h_, sg::findBuses(h_), &rules_)) edited();
 }
 
 void SignalsPage::searchDiffPairs() {
-  if (DiffPairsDialog::run(this, doc_, h_, sg::findDiffPairs(*doc_->board(), h_, sg::searchOf(h_)))) edited();
+  if (DiffPairsDialog::run(this, doc_, h_, sg::findDiffPairs(*doc_->board(), h_, sg::searchOf(h_)), &rules_)) edited();
 }
 
 void SignalsPage::searchSettings() {
