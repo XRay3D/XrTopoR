@@ -1011,7 +1011,9 @@ void MainWindow::checkForUpdates() {
     QPushButton* open = box->addButton(tr("Открыть страницу"), QMessageBox::AcceptRole);
     connect(open, &QPushButton::clicked, this, [url = r.url] { QDesktopServices::openUrl(QUrl(url)); });
     box->setAttribute(Qt::WA_DeleteOnClose);
-    box->open();
+    // show(), not open(): open() makes the box modal to the main window.
+    box->setModal(false);
+    box->show();
   });
   check->start();
 }

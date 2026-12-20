@@ -6214,7 +6214,7 @@ TEST(Gui, ReleaseVersionsCompare) {
 }
 
 // GitHub's answer (a file here): «О программе» shows the newer release with its link; a start-up check announces it
-// once, not again for the same release.
+// once, not again for the same release, in a box that does not block the main window.
 TEST(Gui, NewReleaseIsAnnounced) {
   App& a = app();
   QFile f(a.settings.filePath("release.json"));
@@ -6243,6 +6243,8 @@ TEST(Gui, NewReleaseIsAnnounced) {
     w.checkForUpdates();
     EXPECT_TRUE(QTest::qWaitFor([&] { return boxes() == 1; }, 5000));
     EXPECT_EQ(AppSettings::announcedRelease(), "99.1");
+    for (QWidget* t : QApplication::topLevelWidgets())  // the work goes on: the main window is not blocked
+      if (auto* b = qobject_cast<QMessageBox*>(t)) EXPECT_EQ(b->windowModality(), Qt::NonModal);
     for (QWidget* t : QApplication::topLevelWidgets())
       if (auto* b = qobject_cast<QMessageBox*>(t)) b->close();
     QApplication::processEvents();
