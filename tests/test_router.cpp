@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 #include "core/Connectivity.h"
@@ -48,6 +49,36 @@ TEST(Router, FewViasAndNoConflicts) {
     EXPECT_EQ(clearanceViolations(**b), 0);
     EXPECT_LE((*b)->vias.size(), most);
     EXPECT_EQ(r.vias, int((*b)->vias.size()));
+  }
+}
+
+// A board with no room for all: what does not fit is left open and told of, not laid over the others (hundreds of
+// violations before, 0 to 1 now over the via costs, 17 to 25 connections of 232 open).
+TEST(Router, WhatDoesNotFitIsLeftOpen) {
+  auto b = io::loadBoard(data("topor/Example_04/Arcs_master.pcb"));
+  ASSERT_TRUE(b);
+  auto r = topo::routeBoard(**b, {});
+  EXPECT_LE(clearanceViolations(**b), 10);
+  EXPECT_LE(r.failed, 35);
+  EXPECT_EQ(r.failed, int(Connectivity::compute(**b).ratsnest.size()));
+}
+
+// Stopped before anything is laid, or on the way: what is told to be open is what is open.
+TEST(Router, AStoppedRunTellsWhatIsOpen) {
+  for (int after : {0, 40, 80}) {
+    SCOPED_TRACE(after);
+    auto b = io::loadBoard(data("tt.kicad_pcb"));
+    ASSERT_TRUE(b);
+    std::atomic<bool> stop = after == 0;
+    int calls = 0;
+    topo::RouterOptions o;
+    o.fillZones = false;  // (the pour joins pads of its own)
+    o.cancel = &stop;
+    o.progress = [&](int, int, const std::string&) { if (++calls >= after) stop = true; };
+    auto r = topo::routeBoard(**b, o);
+    EXPECT_TRUE(r.cancelled);
+    EXPECT_EQ(r.failed, int(Connectivity::compute(**b).ratsnest.size()));
+    EXPECT_EQ(r.routed + r.failed, r.connections);
   }
 }
 

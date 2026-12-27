@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <flat_map>
 #include <flat_set>
 #include <inplace_vector>
@@ -302,7 +303,8 @@ class Router {
   double freeLength(int e, int li, int net, double& cu, bool& ou, double& cv, bool& ov) const;
   double crossCost(int e, int li, bool& blocked, bool* narrow = nullptr, double widthOverride = 0) const;
   // `path` leads to the node placing the via: the vias already on it count as obstacles too.
-  double viaPenalty(int w, bool& blocked, const std::vector<SNode>& nodes, int from) const;
+  double viaPenalty(int w, bool& blocked, const std::vector<SNode>& nodes, int from);
+  double viaPenaltyWith(int w, bool& blocked, const std::inplace_vector<int, 16>& pathVias) const;
 
   double crossCoord(int li, int t, int le, int cid) const;
   double gapCoord(int li, int t, int le, int g) const;
@@ -311,6 +313,24 @@ class Router {
   }
   // Number of other-net chords of triangle t the chord s-e would cross; -1 = impossible (shared end).
   int chordCrossings(int li, int t, double s, double e) const;
+  // What a search asks over and over while nothing changes under it: where the other nets' chords of a triangle begin
+  // and end, and what an edge costs. Good for the search numbered `searchNo_`.
+  struct Span {
+    double a, b;
+  };
+  struct EdgeCost {
+    double cost = 0;
+    bool blocked = false, narrow = false;
+  };
+  int searchNo_ = 0;
+  std::vector<int> leftOpen_;  // by job: the connections makeRoom found no room for
+  bool making_ = false;  // the search is makeRoom's
+  double greed_ = 1;  // of the search: over 1 it goes straighter for the target, and may miss the cheapest way
+  mutable Grid<std::vector<Span>> spans_;
+  mutable Grid<int> spansAt_, costsAt_;
+  Grid<EdgeCost> costs_;
+  std::vector<std::pair<int, EdgeCost>> viaCosts_;  // of a via at a vertex
+  const std::vector<Span>& spansOf(int li, int t) const;
   bool chordOk(int li, int t, double s, double e) const { return relaxed_ || chordCrossings(li, t, s, e) == 0; }
   // Exit gap on local edge le with the fewest crossings (only crossing-free ones unless soft).
   std::optional<std::pair<int, int>> exitGap(int li, int t, int le, double s) const;
@@ -490,6 +510,18 @@ class Router {
   SpatialIndex copperIdx_;  // pads, fixed vias and kept wires, for placing vias
   void removeWire(int w);
   void ripup(int job);
+  void removeVia(int v);
+  void makeRoom(bool afresh);
+  struct Parts {
+    std::vector<int> of;                   // per end of the job: its part
+    std::vector<std::vector<int>> vias;    // per part: the vertices of its vias
+    int count = 0;
+  };
+  Parts partsOf(int job) const;            // what the wires laid and the copper kept join
+  void dropLoose(int net);                 // wires and vias that lead nowhere since a wire was taken out
+  // Joins the parts of the net, what is laid stays; `lay` false: only tells which are apart.
+  void completeJob(int job, bool lay = true);
+  std::vector<int> startEnds_, startVias_;  // the search begins at these too
   void routeJob(int job);
 
   bool edgeOverflow(int li, int e) const;
@@ -510,6 +542,7 @@ class Router {
   };
   std::vector<Conflict> checkRealized(size_t firstTrack, const std::vector<int>& trackWire) const;
   int penalizeAround(int wire, Vec2 pos, double radius);
+  void settleGeometry();
   void finishOnModel();
   void cleanUp(double viaWorth);
   std::vector<int> realizedWires_;  // s_.wires index of each RealWire passed to realize()
@@ -842,17 +875,40 @@ double Router::crossCost(int e, int li, bool& blocked, bool* narrow, double widt
       blocked = true;
       return 0;
     }
+    if (making_) {  // room is made by taking other nets' wires out: is there enough without them?
+      double mine = wl;
+      int n = 1;
+      for (int cid : s_.cross[li, e])
+        if (const Crossing& c = s_.crossings[size_t(cid)]; s_.wires[size_t(c.wire)].net == net_) mine += c.width, ++n;
+      if (mine + (n - 1) * cl + ends + n * kRealizeMargin > free + 1) {
+        blocked = true;
+        return 0;
+      }
+    }
     cost += presFac_ * kUnit * (1 + over / (wl + cl));
   }
   return cost;
 }
 
-double Router::viaPenalty(int w, bool& blocked, const std::vector<SNode>& nodes, int from) const {
-  double cost = 0;
+double Router::viaPenalty(int w, bool& blocked, const std::vector<SNode>& nodes, int from) {
   // Vias this very path has placed (not committed yet): a wire between two of them is squeezed as well.
   std::inplace_vector<int, 16> pathVias;
   for (int i = from; i >= 0 && pathVias.size() < pathVias.capacity(); i = nodes[i].parent)
     if (nodes[i].via && nodes[i].vtx != w) pathVias.push_back(nodes[i].vtx);
+  if (!pathVias.empty() && r::any_of(vertEdges_[size_t(w)], [&](int e) { return r::contains(pathVias, m_.edges[size_t(e)].v[0] == w ? m_.edges[size_t(e)].v[1] : m_.edges[size_t(e)].v[0]); }))
+    return viaPenaltyWith(w, blocked, pathVias);
+  // The path's own vias are none of the neighbours: the same whichever way the search came.
+  auto& [at, known] = viaCosts_[size_t(w)];
+  if (std::exchange(at, searchNo_) != searchNo_) {
+    known = {};
+    known.cost = viaPenaltyWith(w, known.blocked, {});
+  }
+  blocked = known.blocked;
+  return known.cost;
+}
+
+double Router::viaPenaltyWith(int w, bool& blocked, const std::inplace_vector<int, 16>& pathVias) const {
+  double cost = 0;
   // The via itself must keep its clearance from the vias and pads at the other ends of its edges
   // (fanout sites of neighbouring pads lie closer than a via pitch).
   {
@@ -884,7 +940,7 @@ double Router::viaPenalty(int w, bool& blocked, const std::vector<SNode>& nodes,
       auto o = obst(other, li, kNoNet);
       Shape via = Shape::circle(P(w), viaR_);
       Shape otherVia = Shape::circle(P(other), viaR_);
-      bool pathVia = r::contains(pathVias, other) && !std::getenv("XR_NOPATHVIAS");
+      const bool pathVia = r::contains(pathVias, other);
       if (pathVia && !o) o = ObstInfo{&otherVia, viaClr_, -2 - other};
       double free = o ? o->shape->distance(via) : via.distance(P(other));
       double need = u.sumW + (u.n - 1) * u.maxC + std::max(viaClr_, u.maxC) + (o ? std::max(o->clr, u.maxC) : 0) +
@@ -1422,12 +1478,20 @@ double Router::gapCoord(int li, int t, int le, int g) const {
   return (le + 1) % 3 + f;
 }
 
+const std::vector<Router::Span>& Router::spansOf(int li, int t) const {
+  std::vector<Span>& spans = spans_[li, t];
+  if (std::exchange(spansAt_[li, t], searchNo_) != searchNo_) {
+    spans.clear();
+    for (const Chord& ch : s_.chords[li, t])
+      if (ch.net != net_) spans.push_back({endCoord(li, t, ch.a), endCoord(li, t, ch.b)});
+  }
+  return spans;
+}
+
 int Router::chordCrossings(int li, int t, double s, double e) const {
   double lo = std::min(s, e), hi = std::max(s, e);
   int n = 0;
-  for (const Chord& ch : s_.chords[li, t]) {
-    if (ch.net == net_) continue;
-    double a = endCoord(li, t, ch.a), c = endCoord(li, t, ch.b);
+  for (const auto [a, c] : spansOf(li, t)) {
     if (a == s || a == e || c == s || c == e) return -1;
     bool ia = lo < a && a < hi, ic = lo < c && c < hi;
     if (ia != ic) {
@@ -1526,6 +1590,17 @@ double Router::heuristic(Vec2 p) const {
 }
 
 std::optional<std::vector<SNode>> Router::search(int pad) {
+  ++searchNo_;
+  if (spans_.rows() == 0) {
+    spans_ = Grid<std::vector<Span>>(NL_, 0);
+    spansAt_ = costsAt_ = Grid<int>(NL_, 0);
+    costs_ = Grid<EdgeCost>(NL_, 0);
+  }
+  spans_.grow(m_.tris.size());
+  spansAt_.grow(m_.tris.size());
+  costs_.grow(m_.edges.size());
+  costsAt_.grow(m_.edges.size());
+  viaCosts_.resize(m_.verts.size());
   std::vector<SNode> nodes;
   using QE = std::pair<double, int>;
   std::priority_queue<QE, std::vector<QE>, std::greater<>> open;
@@ -1541,44 +1616,39 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
     best[key] = n.g;
     nodes.push_back(n);
     int idx = int(nodes.size() - 1);
-    open.push({n.g + heuristic(n.cpt), idx});
+    open.push({n.g + greed_ * heuristic(n.cpt), idx});
     return idx;
   };
 
-  if (const Piece* p = pieceOf(pad))
-    for (auto [v, layers] : p->verts)
-      for (int li = 0; li < NL_; ++li) {
-        if (!((layers >> layers_[li]) & 1)) continue;
-        SNode n;
-        n.li = li;
-        n.atVertex = true;
-        n.vtx = v;
-        n.pt = n.cpt = P(v);
-        push(n, keyVertex(li, v));
-      }
-  for (int v : pieceOf(pad) ? std::vector<int>{} : m_.padVerts[pad])
-    for (int li = 0; li < NL_; ++li) {
-      if (!b_.pads[pad].onLayer(layers_[li])) continue;
-      if (m_.verts[v].kind == VKind::PadCorner && !cornerOk_[pad]) continue;
-      SNode n;
-      n.li = li;
-      n.atVertex = true;
-      n.vtx = v;
-      n.pt = n.cpt = P(v);
-      push(n, keyVertex(li, v));
+  auto startAt = [&](int v, int li) {
+    SNode n;
+    n.li = li;
+    n.atVertex = true;
+    n.vtx = v;
+    n.pt = n.cpt = P(v);
+    push(n, keyVertex(li, v));
+  };
+  auto startFrom = [&](int end) {
+    if (const Piece* p = pieceOf(end)) {
+      for (auto [v, layers] : p->verts)
+        for (int li = 0; li < NL_; ++li)
+          if ((layers >> layers_[li]) & 1) startAt(v, li);
+      return;
     }
-  // ... and from the via of the pad's fanout, on every layer the via is on.
-  if (pad < int(fanVerts_.size()))
-    for (int v : fanVerts_[size_t(pad)])
-      for (int li = 0; li < NL_; ++li) {
-        if (!b_.vias[size_t(m_.verts[size_t(v)].fixedVia)].onLayer(layers_[li])) continue;
-        SNode n;
-        n.li = li;
-        n.atVertex = true;
-        n.vtx = v;
-        n.pt = n.cpt = P(v);
-        push(n, keyVertex(li, v));
-      }
+    for (int v : m_.padVerts[end])
+      for (int li = 0; li < NL_; ++li)
+        if (b_.pads[end].onLayer(layers_[li]) && (m_.verts[v].kind != VKind::PadCorner || cornerOk_[end])) startAt(v, li);
+    // ... and from the via of the pad's fanout, on every layer the via is on.
+    if (end < int(fanVerts_.size()))
+      for (int v : fanVerts_[size_t(end)])
+        for (int li = 0; li < NL_; ++li)
+          if (b_.vias[size_t(m_.verts[size_t(v)].fixedVia)].onLayer(layers_[li])) startAt(v, li);
+  };
+  startFrom(pad);
+  for (int end : startEnds_)
+    if (end != pad) startFrom(end);
+  for (int v : startVias_)
+    for (int li = 0; li < NL_; ++li) startAt(v, li);
 
   size_t nNoNb = 0, nBlocked = 0, nNoGap = 0, nPushed = 0;
   // `geom`: the chord starts at the node's point inside t (a via placed there), so crossings are told
@@ -1588,9 +1658,14 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
     int e = m_.tris[t].e[le2];
     int t2 = m_.tris[t].nb[le2];
     if (t2 < 0 || m_.dead(t2) || ((m_.tris[t2].blocked >> layers_[n.li]) & 1)) { ++nNoNb; return; }
-    bool blocked = false, narrow = false;
-    double cc = crossCost(e, n.li, blocked, &narrow);
-    if (blocked) { ++nBlocked; return; }
+    EdgeCost& ec = costs_[n.li, e];
+    if (std::exchange(costsAt_[n.li, e], searchNo_) != searchNo_) {
+      ec = {};
+      ec.cost = crossCost(e, n.li, ec.blocked, &ec.narrow);
+    }
+    if (ec.blocked) { ++nBlocked; return; }
+    const double cc = ec.cost;
+    const bool narrow = ec.narrow;
     std::optional<std::pair<int, int>> gx;
     if (geom) {
       int mm = int(s_.cross[n.li, e].size());
@@ -1768,7 +1843,6 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
       return path;
     }
     if (++expansions > kMaxExpansions || (expansions % 4096 == 0 && cancelled())) break;
-    if (std::getenv("XR_DEBUG5") && expansions == 1) nodes.reserve(1024);
     if (n.viaTri >= 0) {
       // From the via, anywhere in its triangle.
       for (int le2 = 0; le2 < 3; ++le2) tryEdge(idx, n.viaTri, 0, le2, true);
@@ -1939,20 +2013,19 @@ void Router::commit(const std::vector<SNode>& path, std::vector<int>& joinedPads
   for (const SNode& n : path)
     if (n.atVertex && s_.viaNet[n.vtx] == net_) addVertexToTree(n.vtx);
   for (int v : placed) addVertexToTree(v);
-  if (!checkState(placed.empty() ? "commit" : "commit with via") || std::getenv("XR_TRACE")) {
-    if (std::getenv("XR_CHECK")) {
-      std::print(stderr, "  path of net {}:", b_.nets[net_].name);
-      for (const SNode& n : path)
-        std::print(stderr, " [{}L{} {}{}{}{}]", n.transit ? "T" : "", n.li,
-                   n.viaTri >= 0 ? std::format("via@{}", n.viaTri)
-                   : n.atVertex  ? std::format("v{} k{} ({:.3f},{:.3f})", n.vtx, int(m_.verts[n.vtx].kind), P(n.vtx).x / 1e6, -P(n.vtx).y / 1e6)
-                                 : std::format("t{} e{} g{} ({:.3f},{:.3f})k{}p{}-({:.3f},{:.3f})k{}p{}", n.tri, n.edge, n.gap,
-                                               P(m_.edges[n.edge].v[0]).x / 1e6, -P(m_.edges[n.edge].v[0]).y / 1e6, int(m_.verts[m_.edges[n.edge].v[0]].kind),
-                                               m_.verts[m_.edges[n.edge].v[0]].sitePad, P(m_.edges[n.edge].v[1]).x / 1e6, -P(m_.edges[n.edge].v[1]).y / 1e6,
-                                               int(m_.verts[m_.edges[n.edge].v[1]].kind), m_.verts[m_.edges[n.edge].v[1]].sitePad),
-                   n.chordTri >= 0 ? std::format(" c{}", n.chordTri) : "", n.goal ? " goal" : "", n.via ? " via" : "");
-      std::println(stderr, "");
-    }
+  static const bool kCheck = std::getenv("XR_CHECK") != nullptr;
+  if (kCheck && !checkState(placed.empty() ? "commit" : "commit with via")) {
+    std::print(stderr, "  path of net {}:", b_.nets[net_].name);
+    for (const SNode& n : path)
+      std::print(stderr, " [{}L{} {}{}{}{}]", n.transit ? "T" : "", n.li,
+                 n.viaTri >= 0 ? std::format("via@{}", n.viaTri)
+                 : n.atVertex  ? std::format("v{} k{} ({:.3f},{:.3f})", n.vtx, int(m_.verts[n.vtx].kind), P(n.vtx).x / 1e6, -P(n.vtx).y / 1e6)
+                               : std::format("t{} e{} g{} ({:.3f},{:.3f})k{}p{}-({:.3f},{:.3f})k{}p{}", n.tri, n.edge, n.gap,
+                                             P(m_.edges[n.edge].v[0]).x / 1e6, -P(m_.edges[n.edge].v[0]).y / 1e6, int(m_.verts[m_.edges[n.edge].v[0]].kind),
+                                             m_.verts[m_.edges[n.edge].v[0]].sitePad, P(m_.edges[n.edge].v[1]).x / 1e6, -P(m_.edges[n.edge].v[1]).y / 1e6,
+                                             int(m_.verts[m_.edges[n.edge].v[1]].kind), m_.verts[m_.edges[n.edge].v[1]].sitePad),
+                 n.chordTri >= 0 ? std::format(" c{}", n.chordTri) : "", n.goal ? " goal" : "", n.via ? " via" : "");
+    std::println(stderr, "");
   }
   splits_.clear();
 }
@@ -1987,14 +2060,271 @@ void Router::ripup(int job) {
   int net = jobs_[job].net;
   for (int wi = 0; wi < int(s_.wires.size()); ++wi)
     if (s_.wires[wi].alive && s_.wires[wi].net == net) removeWire(wi);
-  for (auto [v, vn] : v::enumerate(s_.viaNet))
-    if (vn == net) {
-      vn = -1;
-      vshape_[v] = Shape::circle(P(int(v)), siteRadius(int(v)));
-      for (int x : vertEdges_[v]) computeInterval(x);
-      unsplitIfClean(int(v));
-    }
+  for (int v = 0; v < int(s_.viaNet.size()); ++v)
+    if (s_.viaNet[size_t(v)] == net) removeVia(v);
   s_.failed[job].clear();
+}
+
+void Router::removeVia(int v) {
+  s_.viaNet[size_t(v)] = -1;
+  vshape_[size_t(v)] = Shape::circle(P(v), siteRadius(v));
+  for (int x : vertEdges_[size_t(v)]) computeInterval(x);
+  unsplitIfClean(v);
+}
+
+Router::Parts Router::partsOf(int ji) const {
+  const NetJob& job = jobs_[size_t(ji)];
+  std::vector<int> up(job.pads.size());
+  r::iota(up, 0);
+  auto find = [&](int x) {
+    while (up[size_t(x)] != x) x = up[size_t(x)] = up[size_t(up[size_t(x)])];
+    return x;
+  };
+  std::unordered_map<int, int> at;  // vertex -> node
+  std::unordered_map<int, int> clusters;
+  auto node = [&](int v) {
+    auto [it, fresh] = at.try_emplace(v, int(up.size()));
+    if (fresh) up.push_back(it->second);
+    return it->second;
+  };
+  for (int k = 0; k < int(job.pads.size()); ++k) {
+    const int end = job.pads[size_t(k)];
+    if (const Piece* p = pieceOf(end)) {
+      for (int v : p->verts | v::keys) up[size_t(find(node(v)))] = find(k);
+      continue;
+    }
+    for (int v : m_.padVerts[size_t(end)]) up[size_t(find(node(v)))] = find(k);
+    if (end < int(fanVerts_.size()))
+      for (int v : fanVerts_[size_t(end)]) up[size_t(find(node(v)))] = find(k);
+    if (const int cl = clusterOf(end); cl >= 0)
+      if (auto [it, fresh] = clusters.try_emplace(cl, k); !fresh) up[size_t(find(k))] = find(it->second);
+  }
+  for (const Wire& w : s_.wires)
+    if (w.alive && w.net == job.net && w.v0 >= 0 && w.v1 >= 0) {
+      const int a = find(node(w.v0)), c = find(node(w.v1));
+      up[size_t(a)] = c;
+    }
+  Parts p;
+  std::unordered_map<int, int> number;
+  for (int k = 0; k < int(job.pads.size()); ++k) p.of.push_back(number.try_emplace(find(k), int(number.size())).first->second);
+  p.count = int(number.size());
+  p.vias.resize(size_t(p.count));
+  for (auto [v, n] : at)
+    if (s_.viaNet[size_t(v)] == job.net)
+      if (auto it = number.find(find(n)); it != number.end()) p.vias[size_t(it->second)].push_back(v);
+  for (auto& x : p.vias) r::sort(x);  // (the same way every time)
+  return p;
+}
+
+void Router::dropLoose(int net) {
+  std::vector<int> mine;
+  for (int wi = 0; wi < int(s_.wires.size()); ++wi)
+    if (s_.wires[size_t(wi)].alive && s_.wires[size_t(wi)].net == net) mine.push_back(wi);
+  for (bool again = true; again;) {
+    again = false;
+    std::flat_map<int, int> ends;
+    for (int wi : mine)
+      if (const Wire& w = s_.wires[size_t(wi)]; w.alive)
+        for (int v : {w.v0, w.v1})
+          if (v >= 0 && s_.viaNet[size_t(v)] == net) ++ends[v];
+    for (int wi : mine) {
+      const Wire& w = s_.wires[size_t(wi)];
+      if (!w.alive || !r::any_of(std::array{w.v0, w.v1}, [&](int v) { return v >= 0 && s_.viaNet[size_t(v)] == net && ends[v] < 2; })) continue;
+      removeWire(wi);
+      again = true;
+    }
+  }
+  std::flat_set<int> used;
+  for (int wi : mine)
+    if (const Wire& w = s_.wires[size_t(wi)]; w.alive) used.insert(w.v0), used.insert(w.v1);
+  for (int v = 0; v < int(s_.viaNet.size()); ++v)
+    if (s_.viaNet[size_t(v)] == net && !used.contains(v)) removeVia(v);
+}
+
+void Router::completeJob(int ji, bool lay) {
+  const NetJob& job = jobs_[size_t(ji)];
+  setNet(job.net);
+  ++stamp_;
+  targets_.clear();
+  targetBox_ = BBox{};
+  s_.failed[size_t(ji)].clear();
+  const Parts parts = partsOf(ji);
+  std::vector<char> in(size_t(parts.count), 0);
+  auto join = [&](int part) {
+    if (std::exchange(in[size_t(part)], 1)) return;
+    for (size_t k = 0; k < job.pads.size(); ++k)
+      if (parts.of[k] == part) addPadToTree(job.pads[k]);
+    for (int v : parts.vias[size_t(part)]) addVertexToTree(v);
+  };
+  std::vector<char> tried(size_t(parts.count), 0);
+  join(parts.of[0]);
+  while (true) {
+    int pick = -1;
+    double bd = std::numeric_limits<double>::max();
+    for (size_t k = 0; k < job.pads.size(); ++k) {
+      if (in[size_t(parts.of[k])] || tried[size_t(parts.of[k])]) continue;
+      if (const double d = heuristic(endPos(job.pads[k])); d < bd) bd = d, pick = int(k);
+    }
+    if (pick < 0) break;
+    const int part = parts.of[size_t(pick)], end = job.pads[size_t(pick)];
+    startPad_ = pieceOf(end) ? -1 : end;
+    startEnds_.clear();
+    for (size_t k = 0; k < job.pads.size(); ++k)
+      if (parts.of[k] == part) startEnds_.push_back(job.pads[k]);
+    startVias_ = parts.vias[size_t(part)];
+    const auto path = lay && !cancelled() ? search(end) : std::nullopt;
+    if (!path) {
+      tried[size_t(part)] = 1;
+      s_.failed[size_t(ji)].push_back({end, job.pads[0]});
+      continue;
+    }
+    std::vector<int> joined;
+    commit(*path, joined);
+    join(part);
+    for (int p : joined)
+      for (size_t k = 0; k < job.pads.size(); ++k)
+        if (job.pads[k] == p) join(parts.of[k]);
+  }
+  startEnds_.clear();
+  startVias_.clear();
+  startPad_ = -1;
+}
+
+// No edge overfilled and no wires across one another, at the end of it: a net lies down the way that costs least, over
+// the others where it must, and the wires it does not leave room for are taken out — each alone, the rest of its net
+// stays — and laid again in their turn. The places fought for get dearer each time. The best state is kept: the one
+// with the fewest connections open.
+void Router::makeRoom(bool afresh) {
+  constexpr double kPrice = 4, kHist = 1;  // mm of wire: a wire in the way; a place fought for, each time
+  constexpr size_t kStill = 3;             // steps per net without a connection gained, and it is given up
+  const auto t0 = std::chrono::steady_clock::now();
+  if (afresh) hist_ = Grid<double>(hist_.rows(), hist_.cols());
+  std::vector<int> jobOf(b_.nets.size(), -1);
+  for (auto [j, job] : v::enumerate(jobs_)) jobOf[size_t(job.net)] = int(j);
+  std::vector<int> open(jobs_.size(), 0);
+  std::vector<char> hurt(jobs_.size(), 0);  // lost a wire
+  size_t ripped = 0;
+  auto takeOut = [&](int wi) {
+    hurt[size_t(jobOf[size_t(s_.wires[size_t(wi)].net)])] = 1;
+    removeWire(wi);
+    ++ripped;
+  };
+  // Of the wires on the edge that are not of `net` the one whose loss is the least, until the edge holds what is left.
+  auto relieve = [&](int li, int e, int net) {
+    while (edgeOverflow(li, e)) {
+      int victim = -1;
+      for (int cid : s_.cross[li, e]) {
+        const int wi = s_.crossings[size_t(cid)].wire;
+        if (s_.wires[size_t(wi)].net == net) continue;
+        if (victim < 0 || s_.wires[size_t(wi)].cids.size() < s_.wires[size_t(victim)].cids.size()) victim = wi;
+      }
+      if (victim < 0) return;
+      hist_[li, e] += kHist;
+      takeOut(victim);
+    }
+  };
+  auto settle = [&] {  // the nets that lost a wire: what leads nowhere goes too
+    std::vector<int> out;
+    for (int j = 0; j < int(jobs_.size()); ++j)
+      if (std::exchange(hurt[size_t(j)], 0)) {
+        dropLoose(jobs_[size_t(j)].net);
+        open[size_t(j)] = partsOf(j).count - 1;
+        out.push_back(j);
+      }
+    return out;
+  };
+  for (int li = 0; li < NL_; ++li)
+    for (int e = 0; e < int(m_.edges.size()); ++e)
+      if (edgeOverflow(li, e)) relieve(li, e, kNoNet);
+  settle();
+  std::deque<int> queue;
+  std::vector<char> queued(jobs_.size(), 0);
+  // What there was no room for the last time is not fought for again.
+  const std::vector<int> base = !afresh ? leftOpen_ : std::vector<int>(jobs_.size(), 0);
+  auto enqueue = [&](int j) {
+    if (open[size_t(j)] > base[size_t(j)] && !std::exchange(queued[size_t(j)], 1)) queue.push_back(j);
+  };
+  for (int j = 0; j < int(jobs_.size()); ++j) {
+    open[size_t(j)] = partsOf(j).count - 1;
+    enqueue(j);
+  }
+  auto total = [&] { return r::fold_left(open, 0, std::plus{}); };
+  const int open0 = total();
+  int least = open0;
+  Full best = snapshot();
+  hardCap_ = false;
+  softPlanar_ = true;
+  presFac_ = kPrice;
+  crossPenalty_ = kPrice * kUnit;
+  greed_ = 1.3;  // (a longer way now and then for less searching: cleanUp lays the nets anew)
+  making_ = true;
+  size_t step = 0, last = 0;
+  const size_t limit = (afresh ? 20 : 3) * jobs_.size();
+  for (; !queue.empty() && step < limit && !cancelled(); ++step) {
+    const int j = queue.front();
+    queue.pop_front();
+    queued[size_t(j)] = 0;
+    const int net = jobs_[size_t(j)].net;
+    const size_t wires0 = s_.wires.size();
+    completeJob(j);
+    if (o_.progress) o_.progress(int(step), int(limit), "making room");
+    showSketch("making room", false);
+    for (size_t wi = wires0; wi < s_.wires.size(); ++wi) {
+      if (!s_.wires[wi].alive) continue;
+      const int li = s_.wires[wi].li;
+      const std::vector<int> cids = s_.wires[wi].cids, tris = s_.wires[wi].tris;
+      for (int t : tris) {  // the wires it lies across
+        std::vector<int> across;
+        for (const Chord& mine : s_.chords[li, t]) {
+          if (mine.wire != int(wi)) continue;
+          const double a = endCoord(li, t, mine.a), c = endCoord(li, t, mine.b), lo = std::min(a, c), hi = std::max(a, c);
+          for (const Chord& x : s_.chords[li, t]) {
+            if (x.net == net) continue;
+            const double p = endCoord(li, t, x.a), q = endCoord(li, t, x.b);
+            if ((lo < p && p < hi) != (lo < q && q < hi)) across.push_back(x.wire);
+          }
+        }
+        for (int x : across)
+          if (s_.wires[size_t(x)].alive) {
+            takeOut(x);
+            for (int e : m_.tris[size_t(t)].e) hist_[li, e] += kHist;
+          }
+      }
+      for (int cid : cids) relieve(li, s_.crossings[size_t(cid)].edge, net);
+      for (int v : {s_.wires[wi].v0, s_.wires[wi].v1})  // a via takes room on every layer
+        if (v >= 0 && s_.viaNet[size_t(v)] == net)
+          for (int l = 0; l < NL_; ++l)
+            for (int e : vertEdges_[size_t(v)]) relieve(l, e, net);
+    }
+    open[size_t(j)] = partsOf(j).count - 1;
+    for (int x : settle()) enqueue(x);
+    if (const int now = total(); now < least) {
+      least = now;
+      best = snapshot();
+      last = step;
+    }
+    if (step - last > kStill * jobs_.size()) break;
+  }
+  const int over = countOverflow();
+  greed_ = 1;
+  making_ = false;
+  restore(std::move(best));
+  softPlanar_ = false;
+  crossPenalty_ = 0;
+  hardCap_ = true;
+  // What is still open is laid where there is room left, and is told to be open where there is none.
+  int left = 0;
+  for (int j = 0; j < int(jobs_.size()); ++j) {
+    s_.failed[size_t(j)].clear();
+    if (partsOf(j).count > 1) completeJob(j);
+    left += int(s_.failed[size_t(j)].size());
+  }
+  leftOpen_.clear();
+  for (const auto& f : s_.failed) leftOpen_.push_back(int(f.size()));
+  if (afresh) hist_ = Grid<double>(hist_.rows(), hist_.cols());
+  res_.log.push_back(std::format("making room: {} connection(s) open -> {} -> {}, {} step(s), {} wire(s) taken out, {} net(s) waiting; {} overflowed edges (at the end of it {}), {} crossings; {:.1f} s",
+                                 open0, least, left, step, ripped, queue.size(), countOverflow(), over, countCrossings(nullptr),
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()));
 }
 
 int Router::placeEdgeVia(int e, double f) {
@@ -2514,6 +2844,13 @@ std::vector<Router::Conflict> Router::checkRealized(size_t firstTrack, const std
           }
     });
   }
+  // Too near the edge of the board, or in a keepout.
+  DrcOptions d;
+  d.unconnected = d.widths = false;
+  std::set<int> told;
+  for (const DrcViolation& x : runDrc(b_, d))
+    if ((x.type == DrcViolation::Type::Edge || x.type == DrcViolation::Type::Keepout) && x.a.type == ItemType::Track && x.a.index >= int(firstTrack))
+      if (const int wa = trackWire[size_t(x.a.index) - firstTrack]; told.insert(wa).second) out.push_back({x.pos, wa, -1});
   return out;
 }
 
@@ -2529,6 +2866,95 @@ int Router::penalizeAround(int wire, Vec2 pos, double radius) {
       }
     }
   return n;
+}
+
+// The wires drawn tight, and the conflicts the capacity of the edges did not foresee settled. First by rounds: the wires
+// of a conflict are taken out, the places get dearer, and room is made for them anew. Then one wire of each conflict is
+// taken out and laid where there is room, the others as they are; and a wire that finds none without a violation is
+// left open: it is told of, and is less to mend by hand than what it would cross. The best drawing is kept.
+void Router::settleGeometry() {
+  constexpr int kPatience = 2;  // rounds without a gain
+  constexpr int kAlone = 4;     // times one wire of each conflict is laid again
+  const size_t tracks0 = b_.tracks.size(), vias0 = b_.vias.size();
+  std::vector<int> jobOf(b_.nets.size(), -1);
+  for (auto [j, job] : v::enumerate(jobs_)) jobOf[size_t(job.net)] = int(j);
+  std::vector<Conflict> conflicts;
+  auto draw = [&] {
+    b_.tracks.resize(tracks0);
+    b_.vias.resize(vias0);
+    const std::vector<int> trackWire = realizeAll();
+    conflicts = checkRealized(tracks0, trackWire);
+  };
+  auto open = [&] { return r::fold_left(s_.failed | v::transform([](const auto& f) { return f.size(); }), 0uz, std::plus{}); };
+  std::optional<Full> best;
+  size_t least = 0;  // of the best: the conflicts and the open connections
+  bool drawn = false;  // the best is what is drawn
+  auto better = [&](const char* what, int round) {
+    res_.log.push_back(std::format("{} {}: {} conflict(s), {} failed", what, round, conflicts.size(), open()));
+    showSketch(std::format("{} {}", what, round), true);
+    const size_t score = conflicts.size() + open();
+    drawn = !best || score < least || (score == least && conflicts.empty());
+    if (drawn) best = snapshot(), least = score;
+    return drawn;
+  };
+  auto wireOf = [&](int realized) { return realizedWires_[size_t(realized)]; };
+  auto dearer = [&] {
+    for (const Conflict& c : conflicts)
+      for (int w : {c.wireA, c.wireB})
+        if (w >= 0) penalizeAround(w, c.pos, 2.5 * kNmPerMm);
+  };
+  presFac_ = 8;
+  draw();
+  better("geometry round", 0);
+  for (int round = 1, last = 0; round <= o_.maxPasses && round - last <= kPatience && !conflicts.empty() && !cancelled(); ++round) {
+    dearer();
+    std::flat_set<int> nets;
+    for (const Conflict& c : conflicts)
+      for (int w : {c.wireA, c.wireB})
+        if (w >= 0 && s_.wires[size_t(wireOf(w))].alive) {
+          nets.insert(s_.wires[size_t(wireOf(w))].net);
+          removeWire(wireOf(w));
+        }
+    for (int n : nets) dropLoose(n);
+    makeRoom(false);
+    draw();
+    if (better("geometry round", round)) last = round;
+  }
+  auto back = [&] {
+    if (drawn) return;
+    restore(Full(*best));
+    draw();
+    drawn = true;
+  };
+  back();
+  for (int k = 0; k <= kAlone && !conflicts.empty() && !cancelled(); ++k) {
+    if (k == kAlone) {
+      back();
+      if (conflicts.empty()) break;
+    }
+    dearer();
+    // The wire of the most conflicts first, of equal ones the shorter, until none is left.
+    std::flat_set<int> nets;
+    while (!conflicts.empty()) {
+      std::flat_map<int, int> count;
+      for (const Conflict& c : conflicts)
+        for (int w : {c.wireA, c.wireB})
+          if (w >= 0) ++count[w];
+      if (count.empty()) break;
+      const int worst = r::max(count, {}, [&](const auto& x) { return std::pair(x.second, -long(s_.wires[size_t(wireOf(x.first))].cids.size())); }).first;
+      nets.insert(s_.wires[size_t(wireOf(worst))].net);
+      removeWire(wireOf(worst));
+      std::erase_if(conflicts, [&](const Conflict& c) { return c.wireA == worst || c.wireB == worst; });
+    }
+    hardCap_ = true;
+    for (int n : nets) {
+      dropLoose(n);
+      completeJob(jobOf[size_t(n)], k < kAlone);
+    }
+    draw();
+    better("one of each", k + 1);
+  }
+  back();
 }
 
 // The nets one by one taken out and laid anew among the others as they all lie now, a via worth `viaWorth` mm of wire:
@@ -2839,69 +3265,18 @@ RouterResult Router::run() {
   res_.log.push_back(std::format("mesh after routing: {} vertices ({} added for vias)", m_.verts.size(), m_.verts.size() - verts0));
   softPlanar_ = false;
   crossPenalty_ = 0;
+  makeRoom(true);
   if (NL_ > 1 || r::any_of(s_.failed, [](const auto& f) { return !f.empty(); })) cleanUp(kCleanUpVia * o_.viaCost);
   for (auto [v, vn] : v::enumerate(s_.viaNet))
     if (m_.verts[v].kind == VKind::ViaSite)
       vshape_[v] = Shape::circle(P(int(v)), vn >= 0 ? b_.classOf(vn).viaDiameter / 2.0 : 0.0);
   res_.cancelled = cancelled();
 
-  // Geometric feedback: conflicts the edge-capacity model missed are penalised around the spot and
-  // the nets involved are rerouted; the best realisation is kept.
-  size_t tracks0 = b_.tracks.size(), vias0 = b_.vias.size();
-  std::vector<int> trackWire = realizeAll();
-  std::flat_map<int, int> jobOfNet;
-  for (auto [j, job] : v::enumerate(jobs_)) jobOfNet[job.net] = int(j);
-  struct Snapshot {
-    Full s;
-    std::vector<Track> tracks;
-    std::vector<Via> vias;
-    size_t conflicts;
-  };
-  std::optional<Snapshot> bestGeom;
-  presFac_ = 8;
-  hardCap_ = false;
-  // An unconnected pad outweighs conflicts by far: those the refinement repairs, a missing wire it
-  // cannot make.
-  auto failedNow = [&] {
-    size_t n = 0;
-    for (auto& f : s_.failed) n += f.size();
-    return n;
-  };
-  for (int round = 0; round <= o_.maxPasses && !std::getenv("XR_SKETCH") && !std::getenv("XR_NOFEEDBACK"); ++round) {
-    auto conflicts = checkRealized(tracks0, trackWire);
-    size_t score = conflicts.size() + 10 * failedNow();
-    res_.log.push_back(std::format("geometry round {}: {} conflict(s), {} failed", round, conflicts.size(), failedNow()));
-    showSketch(std::format("geometry round {}", round), true);
-    if (!bestGeom || score < bestGeom->conflicts)
-      bestGeom = Snapshot{snapshot(), {b_.tracks.begin() + tracks0, b_.tracks.end()},
-                          {b_.vias.begin() + vias0, b_.vias.end()}, score};
-    if (conflicts.empty() || round == o_.maxPasses || cancelled()) break;
-    std::flat_set<int> reroute;
-    for (auto& c : conflicts) {
-      for (int w : {c.wireA, c.wireB}) {
-        if (w < 0) continue;
-        penalizeAround(w, c.pos, 2.5 * kNmPerMm);
-        reroute.insert(jobOfNet[s_.wires[realizedWires_[w]].net]);
-      }
-    }
-    // Reroute the net with fewer pads first so it is the one that moves.
-    std::vector<int> queue(reroute.begin(), reroute.end());
-    r::sort(queue, {}, [&](int j) { return jobs_[j].pads.size(); });
-    for (int j : queue) ripup(j);
-    for (int j : queue) routeJob(j);
-    b_.tracks.resize(tracks0);
-    b_.vias.resize(vias0);
-    trackWire = realizeAll();
-  }
-  if (bestGeom) {
-    restore(std::move(bestGeom->s));
-    b_.tracks.resize(tracks0);
-    b_.vias.resize(vias0);
-    b_.tracks.insert(b_.tracks.end(), bestGeom->tracks.begin(), bestGeom->tracks.end());
-    b_.vias.insert(b_.vias.end(), bestGeom->vias.begin(), bestGeom->vias.end());
-    res_.vias = int(bestGeom->vias.size());
-    showSketch("realised", true);
-  }
+  if (!std::getenv("XR_SKETCH") && !std::getenv("XR_NOFEEDBACK"))
+    settleGeometry();
+  else
+    realizeAll();
+  showSketch("realised", true);
   // (No net to route: the lists of nets of the finals would be empty, which is every net.)
   if ((o_.optimizeIterations > 0 || o_.refine) && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) finishOnModel();
   if (o_.fillZones && !b_.zones.empty() && !std::getenv("XR_SKETCH")) {
