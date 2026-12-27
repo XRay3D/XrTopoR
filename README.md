@@ -141,15 +141,14 @@ xrtopor --mcp-stdio board.fst    # JSON-RPC построчно на stdin/stdout
 ## Сборки и выпуски
 
 GitHub Actions (`.github/workflows/release.yml`, как в GERBER_X3) собирает XrTopoR для Linux (Debian sid, GCC 16) и
-Windows (MSYS2 UCRT64) и выкладывает самодостаточные архивы в Releases:
-
-- каждый push в `main` — пред-выпуск `continuous`;
-- тег версии — выпуск этой версии: `git tag 0.2 && git push origin 0.2`.
+Windows (MSYS2 UCRT64) и выкладывает самодостаточные архивы в Releases — только по тегу версии:
+`git tag 0.2 && git push origin 0.2`. Push в `main` ничего не собирает; проверить сборку без выпуска — запустить
+её вручную на странице Actions.
 
 Версия, ветка или тег, коммит и дата сборки — в «Справка › О программе» (кнопка «Скопировать сведения») и в
 `xrtopor --version`, `xrtopor-cli --version`; номер версии — `project(... VERSION)` в `CMakeLists.txt`.
 
-При запуске редактор спрашивает у GitHub последний выпуск (пред-выпуск `continuous` не в счёт) и о более новом
+При запуске редактор спрашивает у GitHub последний выпуск и о более новом
 сообщает один раз, со ссылкой на его страницу; в «О программе» — то же при каждом открытии и галочка
 «Проверять обновления при запуске».
 

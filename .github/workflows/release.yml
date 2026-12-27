@@ -1,8 +1,8 @@
 name: Build & Release
 
-# Собирает XrTopoR (xrtopor — редактор, xrtopor-cli — пакетная обработка) для Linux и Windows при пуше в main и
-# при пуше тега версии, затем публикует архивы в GitHub Releases: тег — выпуск этой версии, main — пред-выпуск
-# «continuous». Устроено как в GERBER_X3 (.github/workflows/release.yml).
+# Собирает XrTopoR (xrtopor — редактор, xrtopor-cli — пакетная обработка) для Linux и Windows только при пуше тега
+# версии и публикует архивы в GitHub Releases выпуском этой версии. Пуш в main ничего не собирает; проверить сборку
+# без выпуска можно запуском вручную (workflow_dispatch). Устроено как в GERBER_X3 (.github/workflows/release.yml).
 #
 # Проект на C++26 (std::inplace_vector, std::print, std::expected …), поэтому нужен GCC 16: в Linux — из Debian
 # sid, в Windows — из MSYS2 UCRT64. Зависимости: Qt 6 (Widgets, Concurrent, Network, OpenGL, OpenGLWidgets),
@@ -15,7 +15,6 @@ name: Build & Release
 
 on:
   push:
-    branches: [main]
     tags: ["[0-9]+.[0-9]+*"]
   workflow_dispatch:
 
@@ -272,7 +271,7 @@ jobs:
 
   release:
     needs: [build-windows, build-linux]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -292,11 +291,7 @@ jobs:
         id: changelog
         run: |
           set -eu
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            PREV_TAG="$(git tag --sort=-creatordate | grep -v "^${{ github.ref_name }}$" | grep -v '^continuous$' | head -n1 || true)"
-          else
-            PREV_TAG="$(git tag --sort=-creatordate | grep -v '^continuous$' | head -n1 || true)"
-          fi
+          PREV_TAG="$(git tag --sort=-creatordate | grep -v "^${{ github.ref_name }}$" | grep -v '^continuous$' | head -n1 || true)"
           {
             echo "log<<EOF"
             if [[ -n "$PREV_TAG" ]]; then
@@ -312,22 +307,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Publish tagged release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: XrTopoR ${{ github.ref_name }}
           body: ${{ steps.changelog.outputs.log }}
           prerelease: false
-          files: dist/**
-
-      - name: Publish rolling main build
-        if: github.ref_type == 'branch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: continuous
-          name: "XrTopoR (main, continuous build)"
-          body: ${{ steps.changelog.outputs.log }}
-          prerelease: true
-          target_commitish: ${{ github.sha }}
           files: dist/**
