@@ -158,7 +158,7 @@ class ClusterDialog : public QDialog {
   Q_OBJECT
  public:
   enum class Mode { Create, Links };
-  ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster cluster, Mode mode, QWidget* parent = nullptr);
+  ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster cluster, Mode mode, const DesignRules* rules = nullptr, QWidget* parent = nullptr);
   const SignalCluster& cluster() const { return c_; }
   // The cluster added to the rules, with the groups of the buses and the pairs chosen (Mode::Create).
   void applyTo(HiSpeed& h) const;
@@ -183,6 +183,7 @@ class ClusterDialog : public QDialog {
   void changeSource();
   Document* doc_;
   const HiSpeed& h_;
+  const DesignRules* rules_;
   SignalCluster c_;
   Mode mode_;
   NetCards* cards_;
@@ -195,6 +196,8 @@ class ClusterDialog : public QDialog {
   std::vector<sig::DiffCandidate> pairs_, chosenPairs_;
   std::optional<SignalSearch> search_;  // the search's settings changed in the lists opened here: the design's with the cluster
   SignalSearch search() const { return search_ ? *search_ : sig::searchOf(h_); }
+  HiSpeed withCluster() const;             // the design's signals and this cluster's, searched by search()
+  std::vector<std::string> own() const;    // this cluster's signals
 };
 
 // «Найденные шины сигналов»: the buses ticked (each with the signals left in it), or nothing when cancelled.
@@ -205,7 +208,10 @@ class BusesDialog : public QDialog {
   std::vector<sig::Bus> chosen() const;
   // The groups made of the buses ticked, the search's settings changed here kept; true: either.
   static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::Bus> buses, const DesignRules* rules = nullptr);
-  // «Настройки поиска» answered: the buses found by them (the design's settings on OK).
+  // Only the buses with one of these signals (a new cluster's) are looked for.
+  void limitTo(std::vector<std::string> own) { own_ = std::move(own); }
+  // «Настройки поиска» answered: the buses found by them (the design's settings on OK); those there were stay as they
+  // are here, unticked or with signals taken out.
   void searchWith(const SignalSearch& s);
   const std::optional<SignalSearch>& search() const { return search_; }
   // (test hooks)
@@ -219,6 +225,7 @@ class BusesDialog : public QDialog {
   const HiSpeed& h_;
   const DesignRules* rules_;
   std::optional<SignalSearch> search_;  // changed here
+  std::vector<std::string> own_;
   std::vector<sig::Bus> buses_, found_;
   QStandardItemModel* list_;
   QListView* listView_;
@@ -238,7 +245,9 @@ class DiffPairsDialog : public QDialog {
   // The pairs ticked joined, the search's settings changed here kept; true: either.
   static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules = nullptr);
   void setChecked(int pair, bool on);
-  // «Настройки поиска» answered: the pairs found by them (the design's settings on OK).
+  // Only the pairs with one of these signals (a new cluster's) are looked for.
+  void limitTo(std::vector<std::string> own) { own_ = std::move(own); }
+  // «Настройки поиска» answered: the pairs found by them (the design's settings on OK), those unticked here still so.
   void searchWith(const SignalSearch& s);
   const std::optional<SignalSearch>& search() const { return search_; }
 
@@ -249,6 +258,7 @@ class DiffPairsDialog : public QDialog {
   const HiSpeed& h_;
   const DesignRules* rules_;
   std::optional<SignalSearch> search_;  // changed here
+  std::vector<std::string> own_;
   std::vector<sig::DiffCandidate> pairs_;
   QStandardItemModel* list_;
   QListView* listView_;

@@ -26,7 +26,9 @@
 #include <QTableView>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <iterator>
 #include <map>
+#include <utility>
 
 #include "gui/GroupExplorer.h"
 
@@ -57,6 +59,12 @@ void clearLayout(QLayout* l) {
     delete it;
   }
 }
+
+bool shares(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+  return r::any_of(a, [&](const std::string& s) { return r::contains(b, s); });
+}
+
+bool samePair(const sig::DiffCandidate& a, const sig::DiffCandidate& b) { return a.positive == b.positive && a.negative == b.negative; }
 
 QPushButton* link(const QString& text, const char* name) {
   auto* b = new QPushButton(text);
@@ -539,8 +547,8 @@ void NetCards::rebuild() {
 
 // ---------------------------------------------------------------- «Создание сигналов»
 
-ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster cluster, Mode mode, QWidget* parent)
-    : QDialog(parent), doc_(doc), h_(h), c_(std::move(cluster)), mode_(mode) {
+ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster cluster, Mode mode, const DesignRules* rules, QWidget* parent)
+    : QDialog(parent), doc_(doc), h_(h), rules_(rules), c_(std::move(cluster)), mode_(mode) {
   const Board& b = *doc_->board();
   setWindowTitle(mode == Mode::Create ? tr("Создание сигналов") : tr("Задать топологию"));
   resize(720, mode == Mode::Create ? 640 : 460);
@@ -665,7 +673,9 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       connect(all, &QCheckBox::toggled, this, &ClusterDialog::showExtras);
     };
     row(busInfo_, "buses", convertBuses_, tr("Преобразовать все найденные шины сигналов в группы сигналов"), [this] {
-      BusesDialog dlg(doc_, h_, buses_, nullptr, this);
+      const HiSpeed with = withCluster();
+      BusesDialog dlg(doc_, with, buses_, rules_, this);
+      dlg.limitTo(own());
       if (dlg.exec() != QDialog::Accepted) return;
       if (dlg.search()) {  // found anew by them: those of this cluster
         search_ = dlg.search();
@@ -678,7 +688,9 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       showExtras();
     });
     row(pairInfo_, "pairs", joinPairs_, tr("Объединить все найденные парные сигналы в дифф. сигналы"), [this] {
-      DiffPairsDialog dlg(doc_, h_, pairs_, nullptr, this);
+      const HiSpeed with = withCluster();
+      DiffPairsDialog dlg(doc_, with, pairs_, rules_, this);
+      dlg.limitTo(own());
       if (dlg.exec() != QDialog::Accepted) return;
       if (dlg.search()) {
         search_ = dlg.search();
@@ -705,7 +717,7 @@ QString ClusterDialog::cycleMessage() const {
 }
 
 std::string ClusterDialog::addNet(const std::string& net) {
-  const SignalSearch s = sig::searchOf(h_);
+  const SignalSearch s = search();
   std::vector<Signal> was = c_.signalList;
   const std::string why = sig::addNet(*doc_->board(), h_, c_, net, s);
   if (!why.empty()) return why;
@@ -717,7 +729,7 @@ std::string ClusterDialog::addNet(const std::string& net) {
 std::string ClusterDialog::removeNet(const std::string& net) {
   const std::string why = sig::removeNet(*doc_->board(), c_, net);
   if (!why.empty()) return why;
-  if (!auto_ || auto_->isChecked()) sig::refreshSignals(*doc_->board(), h_, c_, sig::searchOf(h_));
+  if (!auto_ || auto_->isChecked()) sig::refreshSignals(*doc_->board(), h_, c_, search());
   netsChanged();
   return {};
 }
@@ -727,7 +739,7 @@ void ClusterDialog::setAutoUpdate(bool on) {
 }
 
 void ClusterDialog::update() {
-  sig::refreshSignals(*doc_->board(), h_, c_, sig::searchOf(h_));
+  sig::refreshSignals(*doc_->board(), h_, c_, search());
   netsChanged();
 }
 
@@ -741,7 +753,7 @@ void ClusterDialog::netsChanged() {
 void ClusterDialog::changeSource() {
   const auto source = pickSignalSource(this, doc_, h_);
   if (!source) return;
-  auto r = sig::buildCluster(*doc_->board(), h_, *source, sig::searchOf(h_));
+  auto r = sig::buildCluster(*doc_->board(), h_, *source, search());
   if (!r.cluster) {
     QMessageBox::information(this, tr("Изменить источник"), QString::fromStdString(r.error));
     return;
@@ -752,23 +764,48 @@ void ClusterDialog::changeSource() {
   netsChanged();
 }
 
-void ClusterDialog::findExtras() {
-  if (mode_ != Mode::Create) return;
-  // Among the design's signals with this cluster's, those that take in one of its signals.
+HiSpeed ClusterDialog::withCluster() const {
   HiSpeed with = h_;
   with.clusters.push_back(c_);
   with.search = search();
-  std::vector<std::string> own;
-  for (const Signal& s : c_.signalList) own.push_back(s.name);
-  auto mine = [&](const std::vector<std::string>& names) { return r::any_of(names, [&](const std::string& n) { return r::contains(own, n); }); };
-  buses_.clear();
+  return with;
+}
+
+std::vector<std::string> ClusterDialog::own() const {
+  std::vector<std::string> out;
+  for (const Signal& s : c_.signalList) out.push_back(s.name);
+  return out;
+}
+
+void ClusterDialog::findExtras() {
+  if (mode_ != Mode::Create) return;
+  // Among the design's signals with this cluster's, those that take in one of its signals.
+  const HiSpeed with = withCluster();
+  const std::vector<std::string> mine = own();
+  const auto wasBuses = std::exchange(buses_, {}), hadBuses = std::exchange(chosenBuses_, {});
+  const auto hadPairs = std::exchange(chosenPairs_, {});
   for (auto& bus : sig::findBuses(with))
-    if (mine(bus.members)) buses_.push_back(std::move(bus));
+    if (shares(bus.members, mine)) buses_.push_back(std::move(bus));
   pairs_.clear();
   for (auto& p : sig::findDiffPairs(*doc_->board(), with, with.search))
-    if (mine({p.positive, p.negative})) pairs_.push_back(std::move(p));
-  chosenBuses_ = buses_;
-  chosenPairs_ = pairs_;
+    if (shares({p.positive, p.negative}, mine)) pairs_.push_back(std::move(p));
+  // What was chosen by hand stays chosen where it is still found.
+  if (convertBuses_->isChecked()) {
+    chosenBuses_ = buses_;
+  } else {
+    for (sig::Bus bus : buses_) {
+      auto had = r::find_if(hadBuses, [&](const sig::Bus& b) { return shares(b.members, bus.members); });
+      if (had == hadBuses.end()) continue;
+      if (auto was = r::find_if(wasBuses, [&](const sig::Bus& b) { return shares(b.members, bus.members); }); was != wasBuses.end())
+        std::erase_if(bus.members, [&](const std::string& s) { return r::contains(was->members, s) && !r::contains(had->members, s); });
+      chosenBuses_.push_back(std::move(bus));
+    }
+  }
+  if (joinPairs_->isChecked()) {
+    chosenPairs_ = pairs_;
+  } else {
+    r::copy_if(pairs_, std::back_inserter(chosenPairs_), [&](const sig::DiffCandidate& p) { return r::any_of(hadPairs, [&](const sig::DiffCandidate& q) { return samePair(p, q); }); });
+  }
 }
 
 void ClusterDialog::showExtras() {
@@ -906,11 +943,21 @@ void BusesDialog::searchWith(const SignalSearch& s) {
   search_ = s;
   HiSpeed h = h_;
   h.search = s;
-  found_ = buses_ = sig::findBuses(h);
+  const auto was = std::exchange(found_, sig::findBuses(h));
+  if (!own_.empty()) std::erase_if(found_, [&](const sig::Bus& b) { return !shares(b.members, own_); });
+  const auto had = std::exchange(buses_, found_);
+  std::vector<size_t> off;  // (the buses are of the signals there are: found again, they stay as they were left here)
+  for (size_t i = 0; i < buses_.size(); ++i)
+    if (auto k = size_t(r::find(was, buses_[i].members, &sig::Bus::members) - was.begin()); k < was.size()) {
+      buses_[i].members = had[k].members;
+      if (list_->item(int(k))->checkState() != Qt::Checked) off.push_back(i);
+    }
   fill();
+  for (size_t i : off) setChecked(int(i), false);
 }
 
 void BusesDialog::showBus(int i) {
+  clearLayout(cardsHolder_->layout());  // (the table cleared does not say its current signal is gone)
   table_->clear();
   table_->setHorizontalHeaderLabels({tr("Имя сигнала"), tr("Источник"), tr("Приёмник"), {}});
   if (i < 0 || i >= int(buses_.size())) {
@@ -1018,8 +1065,14 @@ void DiffPairsDialog::fill() {
 
 void DiffPairsDialog::searchWith(const SignalSearch& s) {
   search_ = s;
+  std::vector<sig::DiffCandidate> off;
+  for (size_t i = 0; i < pairs_.size(); ++i)
+    if (list_->item(int(i))->checkState() != Qt::Checked) off.push_back(pairs_[i]);
   pairs_ = sig::findDiffPairs(*doc_->board(), h_, s);
+  if (!own_.empty()) std::erase_if(pairs_, [&](const sig::DiffCandidate& p) { return !shares({p.positive, p.negative}, own_); });
   fill();
+  for (size_t i = 0; i < pairs_.size(); ++i)
+    if (r::any_of(off, [&](const sig::DiffCandidate& p) { return samePair(p, pairs_[i]); })) setChecked(int(i), false);
 }
 
 void DiffPairsDialog::showPair(int i) {

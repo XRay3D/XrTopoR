@@ -313,7 +313,7 @@ void SignalsPage::setLinks() {
   auto it = r::find_if(h_.clusters, [&](const SignalCluster& c) { return r::contains(c.signalList, signal, &Signal::name); });
   if (it == h_.clusters.end()) return;
   SignalCluster c = *it;
-  ClusterDialog dlg(doc_, h_, c, ClusterDialog::Mode::Links, this);
+  ClusterDialog dlg(doc_, h_, c, ClusterDialog::Mode::Links, &rules_, this);
   if (dlg.exec() != QDialog::Accepted) return;
   *it = dlg.cluster();
   edited();
@@ -328,7 +328,7 @@ void SignalsPage::createSignal() {
     QMessageBox::information(this, tr("Создание сигналов"), QString::fromStdString(r.error));
     return;
   }
-  ClusterDialog dlg(doc_, h_, *r.cluster, ClusterDialog::Mode::Create, this);
+  ClusterDialog dlg(doc_, h_, *r.cluster, ClusterDialog::Mode::Create, &rules_, this);
   if (dlg.exec() != QDialog::Accepted) return;
   dlg.applyTo(h_);
   edited();

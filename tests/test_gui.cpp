@@ -7607,3 +7607,90 @@ TEST(Gui, DiffPairsAreJoined) {
   s.page->searchDiffPairs();
   EXPECT_TRUE(none);
 }
+
+// The lists of buses and pairs opened from a new cluster's window look among its signals too; the settings changed in
+// one keep what was chosen in the other, and are those the cluster is searched by from then on.
+TEST(Gui, NewClustersListsKnowItsSignals) {
+  SignalsFixture s([](Board& b) {
+    sig::splitDiff(b.hispeed, &*b.rules, "SDCLK_U2");
+    b.hispeed.groups.clear();
+  });
+  const HiSpeed& all = s.f.b().hispeed;
+  auto without = [&](const char* signal, SignalCluster& c) {
+    HiSpeed h = all;
+    auto it = r::find_if(h.clusters, [&](const SignalCluster& k) { return r::contains(k.signalList, signal, &Signal::name); });
+    c = *it;
+    h.clusters.erase(it);
+    return h;
+  };
+  SignalCluster c;
+  {
+    const HiSpeed h = without("SDCLK_B", c);
+    ClusterDialog dlg(&s.f.doc, h, c, ClusterDialog::Mode::Create);
+    ASSERT_EQ(dlg.pairs().size(), 1u);
+    s.answer([&](QDialog* d) {
+      auto* pairs = qobject_cast<DiffPairsDialog*>(d);
+      ASSERT_TRUE(pairs);
+      SignalSearch search = sig::searchOf(h);
+      search.maxNetsInCluster = 7;
+      pairs->searchWith(search);
+      EXPECT_EQ(pairs->chosen().size(), 1u) << "the new cluster's signal is among those searched";
+      d->accept();
+    });
+    dlg.findChild<QPushButton*>("pairsOpen")->click();
+    HiSpeed out = h;
+    dlg.applyTo(out);
+    EXPECT_EQ(out.search.maxNetsInCluster, 7);
+    EXPECT_EQ(out.diffSignals.size(), h.diffSignals.size() + 1);
+  }
+  {
+    const HiSpeed h = without("A1", c);
+    ClusterDialog dlg(&s.f.doc, h, c, ClusterDialog::Mode::Create);
+    ASSERT_EQ(dlg.buses().size(), 1u);
+    s.answer([&](QDialog* d) {
+      auto* buses = qobject_cast<BusesDialog*>(d);
+      ASSERT_TRUE(buses);
+      buses->setChecked(0, false);
+      SignalSearch search = sig::searchOf(h);
+      search.maxNetsInCluster = 7;
+      buses->searchWith(search);
+      EXPECT_TRUE(buses->chosen().empty()) << "unticked it stays";
+      d->accept();
+    });
+    dlg.findChild<QPushButton*>("busesOpen")->click();
+    s.answer([&](QDialog* d) {
+      auto* pairs = qobject_cast<DiffPairsDialog*>(d);
+      ASSERT_TRUE(pairs);
+      SignalSearch search = sig::searchOf(h);
+      search.maxNetsInCluster = 8;
+      search.excludedNets.push_back("SDCLK");
+      pairs->searchWith(search);
+      d->accept();
+    });
+    dlg.findChild<QPushButton*>("pairsOpen")->click();
+    // The cluster is edited by the settings just changed: a net they exclude is not taken.
+    EXPECT_NE(dlg.addNet("SDCLK").find("исключена"), std::string::npos);
+    HiSpeed out = h;
+    dlg.applyTo(out);
+    EXPECT_EQ(out.search.maxNetsInCluster, 8);
+    EXPECT_TRUE(out.groups.empty()) << "the bus unticked is not made a group";
+  }
+}
+
+// Another bus chosen: the card of the signal looked at before goes.
+TEST(Gui, BusesListClearsTheSignalsCard) {
+  SignalsFixture s([](Board& b) { b.hispeed.groups.clear(); });
+  const HiSpeed& h = s.f.b().hispeed;
+  BusesDialog dlg(&s.f.doc, h, sig::findBuses(h));
+  auto* list = dlg.findChild<QListView*>("buses");
+  auto* table = dlg.findChild<QTableView*>("busSignals");
+  ASSERT_GT(list->model()->rowCount(), 1);
+  auto cards = [&] {
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    return r::count_if(dlg.findChildren<QLabel*>(), [](QLabel* l) { return l->text().startsWith("Сигнал \""); });
+  };
+  table->setCurrentIndex(table->model()->index(1, 0));
+  EXPECT_EQ(cards(), 1);
+  list->setCurrentIndex(list->model()->index(1, 0));
+  EXPECT_EQ(cards(), 0);
+}
