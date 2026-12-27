@@ -432,7 +432,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
     ++x.loops;
     if (std::getenv("XR_TOPO_DEBUG") && x.loops <= 5)
       std::println(stderr, "loop: net {} L{} owner {} kind {} path {} points from ({:.3f},{:.3f}) to ({:.3f},{:.3f}), sketch {} points",
-                   b.nets[c.net].name, int(c.layer), w.end[0], int(self.owners[w.end[0]].kind), c.path.size(), c.a().x / 1e6, c.a().y / 1e6,
+                   b.netName(c.net), int(c.layer), w.end[0], int(self.owners[w.end[0]].kind), c.path.size(), c.a().x / 1e6, c.a().y / 1e6,
                    c.b().x / 1e6, c.b().y / 1e6, sk.size());
     for (int ti : c.tracks) self.ownerTracks.push_back({w.end[0], b.tracks[ti].id});  // goes when the owner's self.wires are redrawn
     return std::nullopt;
@@ -473,7 +473,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
   }
   if (displaced) {
     if (std::getenv("XR_TOPO_DEBUG"))
-      std::println(stderr, "wire {} net {} L{} from ({:.3f},{:.3f}) to ({:.3f},{:.3f}) is displaced: {}", wi, b.nets[c.net].name, int(c.layer),
+      std::println(stderr, "wire {} net {} L{} from ({:.3f},{:.3f}) to ({:.3f},{:.3f}) is displaced: {}", wi, b.netName(c.net), int(c.layer),
                    sk.front().x / 1e6, sk.front().y / 1e6, sk.back().x / 1e6, sk.back().y / 1e6, ok ? "through a keepout area" : why);
     x.displaced.push_back(wi);
     ok = true;
@@ -481,7 +481,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
     along = -1;
   } else if (!ok) {
     if (std::getenv("XR_TOPO_DEBUG"))
-      std::println(stderr, "wire {} net {} L{} from ({:.3f},{:.3f}) to ({:.3f},{:.3f}), {} points: {}", wi, b.nets[c.net].name, int(c.layer),
+      std::println(stderr, "wire {} net {} L{} from ({:.3f},{:.3f}) to ({:.3f},{:.3f}), {} points: {}", wi, b.netName(c.net), int(c.layer),
                    sk.front().x / 1e6, sk.front().y / 1e6, sk.back().x / 1e6, sk.back().y / 1e6, sk.size(), why);
     Violation v;
     v.kind = Violation::Kind::OutsideBoard;
@@ -575,8 +575,8 @@ void orderOnEdge(Topology& self, const Board& b, const LayerMesh& m, const std::
       const Edge& E = m.edges[e];
       std::println(stderr, "order against geometry on layer {} edge {} ({:.3f},{:.3f})-({:.3f},{:.3f}): {} (t {:.3f}, {}/{}) vs {} (t {:.3f}, {}/{}): fwd {} back {}",
                    int(m.layer), e, m.verts[E.v[0]].p.x / 1e6, m.verts[E.v[0]].p.y / 1e6, m.verts[E.v[1]].p.x / 1e6, m.verts[E.v[1]].p.y / 1e6,
-                   b.nets[self.wires[laid[a.first].wire].net].name, hA.t, a.second, laid[a.first].hits.size(),
-                   b.nets[self.wires[laid[c.first].wire].net].name, hB.t, c.second, laid[c.first].hits.size(), f, bk);
+                   b.netName(self.wires[laid[a.first].wire].net), hA.t, a.second, laid[a.first].hits.size(),
+                   b.netName(self.wires[laid[c.first].wire].net), hB.t, c.second, laid[c.first].hits.size(), f, bk);
     }
     return r != 0 ? r > 0 : hA.t < hB.t;
   };
@@ -920,7 +920,7 @@ void Topology::relayDisplaced(const Board& b, BuildScratch& scratch) {
       continue;
     }
     if (std::getenv("XR_TOPO_DEBUG"))
-      std::println(stderr, "wire {} net {} L{}: no way round the keepout", wi, b.nets[w.net].name, int(w.layer));
+      std::println(stderr, "wire {} net {} L{}: no way round the keepout", wi, b.netName(w.net), int(w.layer));
     Violation v;
     v.kind = Violation::Kind::Blocked;
     v.wireA = wi;

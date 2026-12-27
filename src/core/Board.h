@@ -44,6 +44,7 @@ struct Layer {
 };
 
 struct NetClass {
+  bool operator==(const NetClass&) const = default;
   std::string name = "Default";
   Coord trackWidth = mmToNm(0.25);
   Coord clearance = mmToNm(0.2);
@@ -67,6 +68,7 @@ struct Net {
 
 // Layer-specific override of width/clearance for some nets (empty = all), applied in order.
 struct LayerRule {
+  bool operator==(const LayerRule&) const = default;
   std::vector<int> nets;
   LayerMask layers = 0;  // 0 = all copper layers
   Coord width = 0;       // 0 = keep
@@ -85,6 +87,7 @@ struct LayerRule {
 // The clearance between two sets of nets (TopoR's «зазор между группами цепей»), applied in order after
 // the nets' own clearances: a later rule for the pair takes priority.
 struct ClearancePair {
+  bool operator==(const ClearancePair&) const = default;
   std::vector<int> netsA, netsB;  // empty = all nets
   LayerMask layers = 0;           // 0 = all copper layers
   Coord clearance = 0;
@@ -435,6 +438,7 @@ struct Board {
   // `every`), the narrowest width; valid for the nets and layers there were then (`minWidthsFor`: their counts;
   // else, as for rules not compiled, resolved at each query).
   struct MinWidthRule {
+    bool operator==(const MinWidthRule&) const = default;
     LayerMask layers = 0;
     bool every = false;
     std::vector<int> nets;
@@ -444,6 +448,7 @@ struct Board {
   // The component clearance rules as compileRules resolved them, in the rules' order (the last one naming both
   // components on the layer wins): the layers (0: all, of any kind), the components sorted (`all*`: every one).
   struct CompClearance {
+    bool operator==(const CompClearance&) const = default;
     LayerMask layers = 0;
     bool allA = true, allB = true;
     std::vector<int> a, b;
@@ -516,6 +521,9 @@ struct Board {
   std::shared_ptr<SourceDoc> source;       // original file tree for lossless round-trip
   std::optional<DisplayControl> display;   // display settings saved with the design (TopoR .fst)
   std::optional<DesignRules> rules;        // TopoR-style rules the classes are compiled from, if any
+  // What compileRules makes of them (a design without rules has these from its file): as it is, and put back.
+  struct CompiledRules compiledRules() const;
+  void setCompiledRules(const struct CompiledRules& c);
   DesignSettings settings;                 // labels, pad corners, the warnings shown (TopoR's settings of a design)
 
   // Layers
@@ -535,6 +543,8 @@ struct Board {
   // Nets
   int findNet(const std::string& name) const;
   int addNet(const std::string& name);  // returns existing index if present
+  // For messages: "-" for no net.
+  std::string netName(int net) const { return net >= 0 && net < int(nets.size()) ? nets[size_t(net)].name : std::string("-"); }
   const NetClass& classOf(int net) const;
   // Effective rules of a net on a copper layer (net class + layer rules); layer < 0 = class only.
   Coord trackWidth(int net, LayerId layer) const;
@@ -601,6 +611,18 @@ struct Board {
 
  private:
   std::map<std::string, int> netIndex_;
+};
+
+struct CompiledRules {
+  std::vector<NetClass> netClasses;
+  std::vector<LayerRule> layerRules;
+  std::vector<ClearancePair> pairRules, nominalRules;
+  std::vector<Board::MinWidthRule> minWidthRules;
+  std::pair<size_t, size_t> minWidthsFor;
+  std::vector<Board::CompClearance> compClearances;
+  std::vector<int> netPair, planeNets;  // (planeNets: per layer)
+  Coord edgeClearance = 0, edgeCompClearance = 0;
+  bool operator==(const CompiledRules&) const = default;
 };
 
 // How many texts use each style.

@@ -17,6 +17,7 @@ add_executable(xrtests
   test_edit.cpp
   test_freestyle.cpp
   test_refine.cpp
+  test_regress.cpp
   test_router.cpp
   test_topo.cpp
 )

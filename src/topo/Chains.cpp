@@ -79,7 +79,7 @@ void effectiveWidths(const Board& b, WireGraph& g, const OwnCopper& copper) {
       }
       if (debug && (w0 > 0 || w1 > 0)) {
         const Track& t = b.tracks[run.front()];
-        std::println(stderr, "run net {} L{} w{:.3f} len {:.3f} mm near ({:.3f},{:.3f}): beyond {:.3f} / {:.3f}, ends {} / {} -> {:.3f}", b.nets[t.net].name,
+        std::println(stderr, "run net {} L{} w{:.3f} len {:.3f} mm near ({:.3f},{:.3f}): beyond {:.3f} / {:.3f}, ends {} / {} -> {:.3f}", b.netName(t.net),
                      int(t.layer), w / 1e6, len / 1e6, t.a.x / 1e6, t.a.y / 1e6, w0 / 1e6, w1 / 1e6, degree[size_t(endV[0])], degree[size_t(endV[1])], to / 1e6);
       }
       if (to != w) {

@@ -1202,9 +1202,9 @@ struct Writer {
       x.close();
     }
     x.close();
-    Coord edge = rules_.edgeWires > 0 ? rules_.edgeWires : b.edgeClearance;
+    Coord edge = rules_.edgeWires >= 0 ? rules_.edgeWires : b.edgeClearance;
     x.empty("RulesClearancesToBoard",
-            {{"wires", mm(edge)}, {"comps", mm(rules_.edgeComps > 0 ? rules_.edgeComps : edge)}});
+            {{"wires", mm(edge)}, {"comps", mm(rules_.edgeComps >= 0 ? rules_.edgeComps : edge)}});
     x.open("RulesViastacksOfNets");
     for (auto& v : rules_.vias) {
       x.open("ViastacksOfNets", {{"enabled", onOff(v.enabled)}});

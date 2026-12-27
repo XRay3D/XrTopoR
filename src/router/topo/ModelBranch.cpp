@@ -160,7 +160,7 @@ BranchResult splitBranches(Board& b, Topology& t, const BranchOptions& o) {
       if (now - best < o.gain) continue;
       ++n;
       sum += now - best;
-      std::println(stderr, "  branch point of {} at ({:.3f}, {:.3f}) off its balance: {:.2f} mm to gain at ({:.3f}, {:.3f})", b.nets[V.net].name, V.c.x / 1e6, -V.c.y / 1e6,
+      std::println(stderr, "  branch point of {} at ({:.3f}, {:.3f}) off its balance: {:.2f} mm to gain at ({:.3f}, {:.3f})", b.netName(V.net), V.c.x / 1e6, -V.c.y / 1e6,
                    (now - best) / 1e6, f.x / 1e6, -f.y / 1e6);
     }
     std::println(stderr, "branch points off their balance: {}, {:.2f} mm to gain", n, sum / 1e6);
@@ -354,7 +354,7 @@ BranchResult splitBranches(Board& b, Topology& t, const BranchOptions& o) {
         if (near < len - std::max(0.3 * kNmPerMm, 0.05 * len)) {
           ++dReattach;
           gReattach += len - near;
-          std::println(stderr, "  wire of {} from ({:.3f}, {:.3f}) to its branch point: {:.2f} mm, another wire of the net {:.2f} mm away", b.nets[size_t(w.net)].name,
+          std::println(stderr, "  wire of {} from ({:.3f}, {:.3f}) to its branch point: {:.2f} mm, another wire of the net {:.2f} mm away", b.netName(w.net),
                        T.c.x / 1e6, -T.c.y / 1e6, len / 1e6, near / 1e6);
         }
       }
@@ -436,7 +436,7 @@ BranchResult splitBranches(Board& b, Topology& t, const BranchOptions& o) {
         if (r::any_of(m.violations, [](const Violation& v) { return v.kind == Violation::Kind::Crossing || v.kind == Violation::Kind::ThroughPad; })) {
           out[k] = 1;
           any = true;
-          if (debug) std::println(stderr, "new branch point of {} at ({:.3f}, {:.3f}) left out: its wires would cross what lies between", b.nets[t.wires[splits[k].x.wire].net].name, splits[k].p.x / 1e6, -splits[k].p.y / 1e6);
+          if (debug) std::println(stderr, "new branch point of {} at ({:.3f}, {:.3f}) left out: its wires would cross what lies between", b.netName(t.wires[splits[k].x.wire].net), splits[k].p.x / 1e6, -splits[k].p.y / 1e6);
         }
       }
       if (!any) break;
@@ -547,7 +547,7 @@ BranchResult reattachBranches(Board& b, Topology& t, const BranchOptions& o) {
     };
     auto why = [&](const char* what) {
       if (debug)
-        std::println(stderr, "branch of {} at ({:.3f}, {:.3f}), {:.2f} mm, the near wire {:.2f} mm away: {}", b.nets[size_t(A.net)].name, T.c.x / 1e6, -T.c.y / 1e6,
+        std::println(stderr, "branch of {} at ({:.3f}, {:.3f}), {:.2f} mm, the near wire {:.2f} mm away: {}", b.netName(A.net), T.c.x / 1e6, -T.c.y / 1e6,
                      c.len / 1e6, c.near / 1e6, what);
     };
     if (!toOwner && (overlaps() || !offOwnCopper(t, f, A.net, A.layer, width / 2))) {
@@ -641,7 +641,7 @@ BranchResult reattachBranches(Board& b, Topology& t, const BranchOptions& o) {
     std::optional<Redrawn> drawn = redrawTracks(eb, o.flips, r.drawings, live);
     const bool better = drawn && betterDrawing(drawn->score, was);
     r.log.push_back(std::format("branch of {} at ({:.3f}, {:.3f}) re-attached: {:.2f} mm to the branch point, the near {} {:.2f} mm away, {:.2f} mm in the model{}: {}",
-                                b.nets[size_t(A.net)].name, T.c.x / 1e6, -T.c.y / 1e6, c.len / 1e6, toOwner ? "pad or via" : "wire", c.near / 1e6,
+                                b.netName(A.net), T.c.x / 1e6, -T.c.y / 1e6, c.len / 1e6, toOwner ? "pad or via" : "wire", c.near / 1e6,
                                 (stub + tautLength(mt, ni)) / 1e6,
                                 others != 0 ? std::format(", others {:+.2f}", others / 1e6) : "",
                                 !drawn ? "the model of the tracks does not stand"

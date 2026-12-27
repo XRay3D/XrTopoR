@@ -179,7 +179,7 @@ SimplifyResult simplifyNets(Board& b, Topology& t) {
         ++res.links;
         res.wires += int(l.wires.size());
         for (int o : l.inside) res.vias += t.owners[size_t(o)].kind == Owner::Kind::Via;
-        res.log.push_back(std::format("{}: a {} of {} wire(s), {:.3f} mm, taken out between ({:.3f}, {:.3f}) and ({:.3f}, {:.3f})", b.nets[size_t(n)].name, l.a == l.b ? "loop" : "spare link",
+        res.log.push_back(std::format("{}: a {} of {} wire(s), {:.3f} mm, taken out between ({:.3f}, {:.3f}) and ({:.3f}, {:.3f})", b.netName(n), l.a == l.b ? "loop" : "spare link",
                                       l.wires.size(), l.weight / kNmPerMm, t.owners[size_t(l.a)].c.x / kNmPerMm, t.owners[size_t(l.a)].c.y / kNmPerMm, t.owners[size_t(l.b)].c.x / kNmPerMm,
                                       t.owners[size_t(l.b)].c.y / kNmPerMm));
       }

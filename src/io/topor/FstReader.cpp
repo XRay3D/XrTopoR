@@ -1257,8 +1257,8 @@ struct Reader {
         r.compClearances.push_back(std::move(rule));
       }
     if (auto* rb = rules.find("RulesClearancesToBoard")) {
-      r.edgeWires = len(rb->num("wires"));
-      r.edgeComps = len(rb->num("comps"));
+      if (!rb->attr("wires").empty()) r.edgeWires = len(rb->num("wires"));
+      if (!rb->attr("comps").empty()) r.edgeComps = len(rb->num("comps"));
     }
     if (auto* rv = rules.find("RulesViastacksOfNets"))
       for (auto* v : rv->findAll("ViastacksOfNets")) {

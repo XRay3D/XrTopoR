@@ -80,7 +80,7 @@ std::unique_ptr<CDT> triangulate(const LayerObstacles& ob, int skipNet) {
 // Where a sketch crosses the edges of a triangulation (cancelled back-and-forth crossings removed).
 std::vector<EdgeHit> crossings(const CDT& cdt, const Polyline& sk) {
   std::vector<EdgeHit> out;
-  if (sk.size() < 2) return out;
+  if (sk.size() < 2 || cdt.dimension() < 2) return out;  // (all the obstacles on one line: no edge to cross)
   CDT::Face_handle f = cdt.locate(CPoint(sk[0].x, sk[0].y));
   auto P = [](const CDT::Vertex_handle& v) { return Vec2{v->point().x(), v->point().y()}; };
   for (size_t s = 1; s < sk.size(); ++s) {
@@ -670,7 +670,7 @@ void prepareStubs(const Board& b, const std::vector<RealWire>& wires, const Real
           PadFrame f = padFrame(b.pads[padIndex]);
           const Stub& d = stubs[wi][end];
           std::println(stderr, "stub? net {} L{} end {} at ({:.4f},{:.4f}) pad ({:.4f},{:.4f}) {:.3f} x {:.3f} kind {} -> {}: ({:.4f},{:.4f}) ({:.4f},{:.4f}); sketch {}: ({:.4f},{:.4f}) ({:.4f},{:.4f}) .. ({:.4f},{:.4f})",
-                       b.nets[w.net].name, int(w.layer), end, p.x / 1e6, -p.y / 1e6, f.c.x / 1e6, -f.c.y / 1e6, f.L / 1e6, f.W / 1e6,
+                       b.netName(w.net), int(w.layer), end, p.x / 1e6, -p.y / 1e6, f.c.x / 1e6, -f.c.y / 1e6, f.L / 1e6, f.W / 1e6,
                        int(f.kind), on, d.mid.x / 1e6, -d.mid.y / 1e6, d.to.x / 1e6, -d.to.y / 1e6, sk.size(), sk[0].x / 1e6, -sk[0].y / 1e6,
                        sk[1].x / 1e6, -sk[1].y / 1e6, sk.back().x / 1e6, -sk.back().y / 1e6);
         }
@@ -1525,7 +1525,7 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
     }
     cs.push_back({sk.back(), 0, -1, int(portals.size()) - 1, double(w.width)});
     if (kDebug2) {
-      std::print(stderr, "wire {} net {} sketch {} hits {} bends:", wi, b.nets[w.net].name, sk.size(), hits[wi].size());
+      std::print(stderr, "wire {} net {} sketch {} hits {} bends:", wi, b.netName(w.net), sk.size(), hits[wi].size());
       if (kDebug2Sk) {
         std::print(stderr, "\n  sketch:");
         for (Vec2 q : sk) std::print(stderr, " ({:.2f},{:.2f})", q.x / 1e6, -q.y / 1e6);
@@ -1674,7 +1674,7 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
           };
           auto gap = [&](const Bend& x, const Bend& y) { return ((x.c - y.c).len() - std::abs(x.rho) - std::abs(y.rho)) / 1e6; };
           std::println(stderr, "drop wire {} net {} bend {} of {}: o{} rho {:+.3f} at ({:.3f},{:.3f}); prev o{} rho {:+.3f} gap {:.3f} edge {}; next o{} rho {:+.3f} gap {:.3f} edge {}",
-                       wi, b.nets[w.net].name, bad, n, cs[bad].obst, cs[bad].rho / 1e6, cs[bad].c.x / 1e6, -cs[bad].c.y / 1e6,
+                       wi, b.netName(w.net), bad, n, cs[bad].obst, cs[bad].rho / 1e6, cs[bad].c.x / 1e6, -cs[bad].c.y / 1e6,
                        cs[bad - 1].obst, cs[bad - 1].rho / 1e6, gap(cs[bad - 1], cs[bad]), joined(cs[bad - 1].obst, cs[bad].obst),
                        cs[bad + 1].obst, cs[bad + 1].rho / 1e6, gap(cs[bad], cs[bad + 1]), joined(cs[bad].obst, cs[bad + 1].obst));
         }

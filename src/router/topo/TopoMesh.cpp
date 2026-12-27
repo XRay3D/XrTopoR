@@ -54,6 +54,7 @@ void markDomains(CDT& cdt, CDT::Face_handle start, int index, std::list<CDT::Edg
 
 template <class Border>
 void markDomains(CDT& cdt, const Border& isBorder) {
+  if (cdt.dimension() < 2) return;  // (an empty board: no faces, not even the infinite one's neighbours)
   for (auto f = cdt.all_faces_begin(); f != cdt.all_faces_end(); ++f) f->info().nesting = -1;
   std::list<CDT::Edge> border;
   markDomains(cdt, cdt.infinite_face(), 0, border, isBorder);
@@ -361,6 +362,7 @@ void TopoMesh::build(const Board& b, const MeshOptions& opt) {
     return onOutline(p, q);
   });
 
+  if (cdt.dimension() < 2) return;  // no triangle: nothing to route through
   for (auto f = cdt.finite_faces_begin(); f != cdt.finite_faces_end(); ++f) {
     f->info().id = int(tris.size());
     MTri t;

@@ -355,7 +355,7 @@ RefineResult refine(Board& b, const RefineOptions& o) {
           if (!path && bb.valid()) path = findPath(b, c.a, c.b, l, c.net, narrow, bb.inflated(kNmPerMm), ignore);
         }
       if (kDebug && conflicts0 > 0 && !path)
-        std::fprintf(stderr, "chain net %s L%d tracks %zu conflicts %d: layer %d no path\n", b.nets[c.net].name.c_str(),
+        std::fprintf(stderr, "chain net %s L%d tracks %zu conflicts %d: layer %d no path\n", b.netName(c.net).c_str(),
                      c.layer, c.tracks.size(), conflicts0, l);
       if (!path) continue;
       // Two candidates: the path pulled taut with arcs, and the grid path itself (the taut one can
@@ -432,7 +432,7 @@ RefineResult refine(Board& b, const RefineOptions& o) {
         int was = regionConflicts(b, idx0, judge1).count;
         if (kDebug && conflicts0 > 0)
           std::fprintf(stderr, "chain net %s L%d tracks %zu conflicts %d: layer %d path %zu pts, %s %.2f mm (was %.2f), conflicts %d -> %d\n",
-                       b.nets[c.net].name.c_str(), c.layer, c.tracks.size(), conflicts0, l, path->size(), raw ? "grid" : "realised",
+                       b.netName(c.net).c_str(), c.layer, c.tracks.size(), conflicts0, l, path->size(), raw ? "grid" : "realised",
                        len / 1e6, c.length / 1e6, was, conflicts1);
         // Fewer conflicts first (the gain over the same region); among equals the shorter path.
         int gain = was - conflicts1;

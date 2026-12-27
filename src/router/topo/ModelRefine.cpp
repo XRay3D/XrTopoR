@@ -81,7 +81,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
   for (int n = 0; n < int(b.nets.size()); ++n) fixedNets[size_t(n)] = b.flexFixed(n);
   auto among = [&](const std::vector<int>& ws) {
     std::string out;
-    for (int x : ws) out += std::format("{} wire {} of {}", out.empty() ? " in a clinch with" : ",", x, b.nets[t.wires[size_t(x)].net].name);
+    for (int x : ws) out += std::format("{} wire {} of {}", out.empty() ? " in a clinch with" : ",", x, b.netName(t.wires[size_t(x)].net));
     return out;
   };
   // One pass of re-laying over the model as it stands: the board and the model are left at the best drawing.
@@ -191,14 +191,14 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
       size_t crossings = 0;
       for (const LayerMesh& m : t.layers) crossings += t.findCrossings(m).size();
       if (!bad.empty() || crossings > wasCrossings)
-        std::println(stderr, "F6 model: wire {} of {} re-laid: {} invariant(s) broken ({}), {} crossing(s) (were {})", c.wire, b.nets[t.wires[c.wire].net].name,
+        std::println(stderr, "F6 model: wire {} of {} re-laid: {} invariant(s) broken ({}), {} crossing(s) (were {})", c.wire, b.netName(t.wires[c.wire].net),
                      bad.size(), bad.empty() ? "" : bad.front(), crossings, wasCrossings);
     }
     ++r.found;
     Drawn cur = draw(best.kept);
     const bool kept = betterDrawing(cur.score, best.score);
     r.log.push_back(std::format("wire {} of {}{}: {:.2f} -> {:.2f} mm in the model; {} conflict(s) in {} place(s), {:.3f} mm short, {:.1f} mm: {}", c.wire,
-                                b.nets[t.wires[c.wire].net].name,
+                                b.netName(t.wires[c.wire].net),
                                 among(partners), wasAll / 1e6,
                                 now / 1e6, cur.score.conflicts, cur.score.places, cur.score.shortfall / 1e6, cur.score.length / 1e6, kept ? "kept" : "left as it was"));
     if (kept) {
@@ -243,7 +243,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
     std::vector<int> candidates;
     for (int wi = 0; wi < int(t.wires.size()); ++wi) {
       const Wire& w = t.wires[size_t(wi)];
-      if (!w.locked || w.zone < 0 || t.owners[w.zone].net != w.net || w.tracks.empty() || fixedNets[size_t(w.net)]) continue;
+      if (!w.locked || w.zone < 0 || t.owners[w.zone].net != w.net || w.net < 0 || w.tracks.empty() || fixedNets[size_t(w.net)]) continue;
       const Zone& z = b.zones[t.owners[w.zone].zone];
       std::vector<const Track*> tracks;
       bool handLocked = false;
@@ -280,7 +280,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
       if (linesOf(trial, w.net) > was) continue;  // the pour does not connect what it did
       b = std::move(trial);
       ++removed;
-      r.log.push_back(std::format("wire of {} in the pour of its net taken out ({} tracks)", b.nets[size_t(w.net)].name, w.tracks.size()));
+      r.log.push_back(std::format("wire of {} in the pour of its net taken out ({} tracks)", b.netName(w.net), w.tracks.size()));
     }
     if (removed == 0) return false;
     r.zoneTracksRemoved += removed;

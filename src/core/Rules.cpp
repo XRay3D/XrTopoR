@@ -137,6 +137,26 @@ Coord viaPadDiameter(const ViaType& t, const std::string& layerClass, const std:
   return 0;
 }
 
+CompiledRules Board::compiledRules() const {
+  CompiledRules c{netClasses, layerRules, pairRules, nominalRules, minWidthRules, minWidthsFor, compClearances, netPair, {}, edgeClearance, edgeCompClearance};
+  for (const Layer& l : layers) c.planeNets.push_back(l.planeNet);
+  return c;
+}
+
+void Board::setCompiledRules(const CompiledRules& c) {
+  netClasses = c.netClasses;
+  layerRules = c.layerRules;
+  pairRules = c.pairRules;
+  nominalRules = c.nominalRules;
+  minWidthRules = c.minWidthRules;
+  minWidthsFor = c.minWidthsFor;
+  compClearances = c.compClearances;
+  netPair = c.netPair;
+  edgeClearance = c.edgeClearance;
+  edgeCompClearance = c.edgeCompClearance;
+  for (size_t l = 0; l < layers.size() && l < c.planeNets.size(); ++l) layers[l].planeNet = c.planeNets[l];
+}
+
 void compileRules(Board& b) {
   if (!b.rules) return;
   const DesignRules& r = *b.rules;
@@ -307,8 +327,8 @@ void compileRules(Board& b) {
   for (auto& p : r.planes)
     if (LayerId l = b.findLayer(p.layer); p.enabled && l >= 0)
       if (int n = b.findNet(p.net); n >= 0) b.layers[l].planeNet = n;
-  if (r.edgeWires > 0) b.edgeClearance = r.edgeWires;
-  b.edgeCompClearance = r.edgeComps;
+  if (r.edgeWires >= 0) b.edgeClearance = r.edgeWires;
+  b.edgeCompClearance = std::max<Coord>(r.edgeComps, 0);
 
   b.compClearances.clear();
   for (auto& c : r.compClearances) {

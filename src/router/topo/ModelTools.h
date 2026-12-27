@@ -77,7 +77,8 @@ using SketchKey = std::vector<double>;
 RealWire sketchOf(const Board& b, const Topology& t, int wire, SlotPoints* slots = nullptr, const SlotPoints* slotsWas = nullptr, SketchKey* key = nullptr,
                   const RealWire* was = nullptr, const SketchKey* wasKey = nullptr);
 
-// Re-draws every unlocked wire of the model on the board: their tracks are replaced by the realiser's.
+// Re-draws every unlocked wire of the model on the board: their tracks are replaced by the realiser's. Not drawn
+// (stopped by the violations): the board is as it was, the model — of the board simplified — fit only to say where they are.
 F5ModelResult runF5Model(Board& b, Topology& t, const F5ModelOptions& o = {});
 
 // Stops before anything is drawn when wires cross or a wire runs through another net's copper; else the

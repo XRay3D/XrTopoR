@@ -107,23 +107,35 @@ std::vector<Island> zoneIslands(const Zone& z) {
   return out;
 }
 
+namespace {
+constexpr int kPlanePriority = -1000;  // anything else poured on the layer wins
+}
+
+bool isPlaneZone(const Board& b, const Zone& z) { return z.priority == kPlanePriority && b.layers[size_t(z.layer)].plane && z.name == b.layers[size_t(z.layer)].name; }
+
 void addPlaneZones(Board& b) {
   for (LayerId l = 0; l < LayerId(b.layers.size()); ++l) {
     const Layer& L = b.layers[l];
     if (!L.plane || L.planeNet == kNoNet) continue;
     if (r::any_of(b.zones, [&](const Zone& z) { return z.layer == l && z.net == L.planeNet; })) continue;
-    Zone z;
-    z.layer = l;
-    z.net = L.planeNet;
-    z.name = L.name;
-    z.priority = -1000;  // anything else poured on the layer wins
-    if (!b.outline.empty()) {
-      z.outline = b.outline.front();
-    } else {
+    // One for each board of the design (the outline's outer contours).
+    std::vector<Polyline> boards;
+    const std::vector<int> depth = b.outlineDepth();
+    for (size_t i = 0; i < b.outline.size(); ++i)
+      if (depth[i] % 2 == 0 && b.outline[i].size() >= 3) boards.push_back(b.outline[i]);
+    if (boards.empty()) {
       BBox bb = b.bbox();
-      z.outline = {{bb.minX, bb.minY}, {bb.maxX, bb.minY}, {bb.maxX, bb.maxY}, {bb.minX, bb.maxY}};
+      boards.push_back({{bb.minX, bb.minY}, {bb.maxX, bb.minY}, {bb.maxX, bb.maxY}, {bb.minX, bb.maxY}});
     }
-    b.zones.push_back(std::move(z));
+    for (Polyline& outline : boards) {
+      Zone z;
+      z.layer = l;
+      z.net = L.planeNet;
+      z.name = L.name;
+      z.priority = kPlanePriority;
+      z.outline = std::move(outline);
+      b.zones.push_back(std::move(z));
+    }
   }
 }
 

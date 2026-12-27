@@ -837,7 +837,7 @@ void drawModel(Board& b, Topology& t, bool direct, RealizeStats& stats, int& nWi
       for (Vec2 p : wires[k].sketch) hit |= (p - near).len() < 3 * kNmPerMm;
       if (!hit) continue;
       const LayerMesh& m = *t.mesh(w.layer);
-      std::print(stderr, "wire {} net {} L{} ends {} ({:.3f},{:.3f}) {} ({:.3f},{:.3f}); edges:", chosen[k], b.nets[w.net].name, int(w.layer), w.end[0],
+      std::print(stderr, "wire {} net {} L{} ends {} ({:.3f},{:.3f}) {} ({:.3f},{:.3f}); edges:", chosen[k], b.netName(w.net), int(w.layer), w.end[0],
                  m.verts[w.endVertex[0]].p.x / 1e6, m.verts[w.endVertex[0]].p.y / 1e6, w.end[1], m.verts[w.endVertex[1]].p.x / 1e6,
                  m.verts[w.endVertex[1]].p.y / 1e6);
       for (int cid : w.cross) {
@@ -853,7 +853,7 @@ void drawModel(Board& b, Topology& t, bool direct, RealizeStats& stats, int& nWi
   }
   if (const char* dbg = kNet)
     for (size_t k = 0; k < wires.size(); ++k)
-      if (b.nets[wires[k].net].name == dbg) {
+      if (b.netName(wires[k].net) == dbg) {
         const Wire& w = t.wires[chosen[k]];
         std::print(stderr, "wire {} net {} L{} ends {} {} ({} crossings):", chosen[k], dbg, int(w.layer), w.end[0], w.end[1], w.cross.size());
         for (Vec2 p : wires[k].sketch) std::print(stderr, " ({:.3f},{:.3f})", p.x / 1e6, p.y / 1e6);
@@ -1236,7 +1236,7 @@ std::optional<WireThrough> wireThrough(const Board& b, const Topology& live, int
   // is not led off it.
   {
     std::vector<char> nets(b.nets.size(), 0);
-    nets[size_t(was.net)] = 1;
+    if (was.net >= 0) nets[size_t(was.net)] = 1;
     Board led = b;
     std::set<uint32_t> old(was.tracks.begin(), was.tracks.end());
     for (int x : out.castled) {
@@ -1304,12 +1304,28 @@ F5ModelResult runF5Model(Board& b, Topology& t, const F5ModelOptions& o) {
   F5ModelResult r;
   r.untangled = resolveCrossings(b, t);
   r.ledOut = leadOutOfCopper(b, t);
+  // Stopped by a violation, the board is as it was: what the simplifying takes out goes with a drawing only.
+  struct {
+    std::vector<Track> tracks;
+    std::vector<Via> vias;
+    std::vector<ZippedWire> zips;
+    std::vector<Serpent> serpents;
+  } was;
   if (o.simplify) {
+    was = {b.tracks, b.vias, b.zips, b.serpents};
     const SimplifyResult sr = simplifyNets(b, t);
     r.spareLinks = sr.links;
     r.spareVias = sr.vias;
   }
-  if (!prepareModel(t, o.flips, o.weighted, r.flips, r.violations)) return r;
+  if (!prepareModel(t, o.flips, o.weighted, r.flips, r.violations)) {
+    if (o.simplify) {
+      b.tracks = std::move(was.tracks);
+      b.vias = std::move(was.vias);
+      b.zips = std::move(was.zips);
+      b.serpents = std::move(was.serpents);
+    }
+    return r;
+  }
   // Edited only: the branch points at the edited wires' ends balance, their wires alone drawn (the rest of the
   // board stays as it lies).
   std::vector<int> balanced;
@@ -1371,7 +1387,7 @@ std::vector<DrcViolation> topologyViolations(const Board& b, const Topology& t, 
       if (auto it = trackOfId.find(id); it != trackOfId.end()) return ItemRef{ItemType::Track, it->second};
     return std::nullopt;
   };
-  auto netOf = [&](int wire) { return wire >= 0 && wire < int(t.wires.size()) ? b.nets[t.wires[wire].net].name : std::string("?"); };
+  auto netOf = [&](int wire) { return wire >= 0 && wire < int(t.wires.size()) ? b.netName(t.wires[wire].net) : std::string("?"); };
   // The place the model names for a crossing is the edge where the order of the two wires turns, which may
   // be millimetres from where their tracks touch (MinVia_standard_routing, D4 through the pad of PA1: 7 mm).
   // With tracks on both sides, the mark goes where the two come nearest.
@@ -1427,7 +1443,7 @@ std::vector<DrcViolation> topologyViolations(const Board& b, const Topology& t, 
         std::string whose = "another net's copper";
         if (v.owner >= 0 && v.owner < int(t.owners.size())) {
           const Owner& o = t.owners[size_t(v.owner)];
-          const std::string net = o.net >= 0 && o.net < int(b.nets.size()) ? b.nets[size_t(o.net)].name : std::string("no net");
+          const std::string net = o.net >= 0 && o.net < int(b.nets.size()) ? b.netName(o.net) : std::string("no net");
           if (o.kind == Owner::Kind::Pad && o.pad >= 0 && o.pad < int(b.pads.size())) {
             const Pad& pd = b.pads[size_t(o.pad)];
             whose = std::format("the pad {}.{} ({})", pd.component >= 0 ? b.components[size_t(pd.component)].ref : std::string("?"), pd.number, net);

@@ -589,7 +589,8 @@ Result<std::string> writePcad(const Board& b) {
     }
   }
 
-  // Vias.
+  // Vias. (The section found anew: a layer's contents added above moved the design's sections in memory.)
+  ml = findChild(*design, "multiLayer");
   std::erase_if(ml->kids, [](const Node& n) { return n.is("via"); });
   std::map<std::pair<Coord, Coord>, std::string> styles;
   for (const Via& v : b.vias) {

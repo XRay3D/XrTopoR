@@ -125,7 +125,7 @@ struct DesignRules {
   std::vector<PlaneRule> planes;
   std::vector<LayerNetsRule> layerNets;
   std::vector<CompClearanceRule> compClearances;
-  Coord edgeWires = 0, edgeComps = 0;  // «Зазор до края платы»
+  Coord edgeWires = -1, edgeComps = -1;  // «Зазор до края платы»; below 0: not given
 
   // The layers of a layer group and the components of a component group, with those of the groups in it.
   std::vector<std::string> layersOf(std::string_view group) const;

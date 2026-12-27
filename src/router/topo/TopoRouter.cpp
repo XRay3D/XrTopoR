@@ -2441,8 +2441,14 @@ RouterResult Router::run() {
   auto t0 = std::chrono::steady_clock::now();
   // What is not to be routed stays on the board as it is and is copper to route round: the locked tracks, the
   // flexibly fixed nets (their topology is fixed: they are neither re-routed nor finished) and the nets whose
-  // «Трассировать» is off.
-  auto stays = [&](int net) { return net >= 0 && (b_.nets[size_t(net)].flexFixed || !b_.nets[size_t(net)].route); };
+  // «Трассировать» is off; when only some nets were asked for, all the others.
+  std::vector<char> asked(b_.nets.size(), o_.nets.empty());
+  for (const std::string& name : o_.nets)
+    if (int n = b_.findNet(name); n >= 0) asked[size_t(n)] = 1;
+  auto stays = [&](int net) {
+    if (net < 0) return !o_.nets.empty();
+    return b_.nets[size_t(net)].flexFixed || !b_.nets[size_t(net)].route || !asked[size_t(net)];
+  };
   if (o_.ripupExisting) {
     // The fanouts that stand unused are not routing to be made anew: they are what the routing is to start from.
     std::vector<char> fanTrack(b_.tracks.size(), 0), fanVia(b_.vias.size(), 0);
@@ -2451,8 +2457,20 @@ RouterResult Router::run() {
         fanVia[size_t(f.via)] = 1;
         for (int ti : f.tracks) fanTrack[size_t(ti)] = 1;
       }
+    std::vector<char> goes(b_.tracks.size(), 0);
+    std::set<int, std::greater<>> zipsGone, serpsGone;
+    for (size_t i = 0; i < b_.tracks.size(); ++i) {
+      const Track& t = b_.tracks[i];
+      if (fanTrack[i] || t.locked || stays(t.net)) continue;
+      goes[i] = 1;
+      if (t.zip >= 0) zipsGone.insert(t.zip);
+      if (t.serp >= 0) serpsGone.insert(t.serp);
+    }
+    // A zipped section or a serpent that loses a piece is none any more (the last first: those behind move down).
+    for (int z : zipsGone) b_.removeZip(z);
+    for (int s : serpsGone) b_.removeSerpent(s);
     size_t ti = 0, vi = 0;
-    std::erase_if(b_.tracks, [&](const Track& t) { return !fanTrack[ti++] && !t.locked && !stays(t.net); });
+    std::erase_if(b_.tracks, [&](const Track&) { return goes[ti++] != 0; });
     std::erase_if(b_.vias, [&](const Via& v) { return !fanVia[vi++] && !v.locked && !stays(v.net); });
   }
   keptRouting_ = !b_.tracks.empty() || !b_.vias.empty();
@@ -2655,7 +2673,8 @@ RouterResult Router::run() {
     res_.vias = int(bestGeom->vias.size());
     showSketch("realised", true);
   }
-  if (o_.optimizeIterations > 0 && !cancelled() && !std::getenv("XR_SKETCH")) {
+  // (No net to route: the lists of nets below would be empty, which is every net.)
+  if (o_.optimizeIterations > 0 && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) {
     OptimizeOptions oo;
     oo.iterations = o_.optimizeIterations;
     if (!o_.ripupExisting || !o_.nets.empty() || keptRouting_)
@@ -2677,7 +2696,7 @@ RouterResult Router::run() {
     return runDrc(b_, d).size();
   };
   res_.log.push_back(std::format("DRC before refine: {} violation(s)", drcCount()));
-  if (o_.refine && !cancelled() && !std::getenv("XR_SKETCH")) {
+  if (o_.refine && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) {
     // The grid refinement: every wire still in violation looks for a path around the copper as it
     // lies now, over the whole board if need be.
     RefineOptions ro;

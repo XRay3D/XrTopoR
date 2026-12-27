@@ -58,8 +58,8 @@ std::vector<EcoChange> netlistDiff(const Board& base, const Board& now) {
       const auto np = nowPins.find(name);
       if (np == nowPins.end() || np->second != pins->second) continue;
       renamed[n.name] = name;
-      newNames.erase(name);
       out.push_back({Kind::RenameNet, n.name, name, {}, {}, {line("NetRename", n.name, name)}});
+      newNames.erase(name);  // (`name` goes with it)
       break;
     }
   }

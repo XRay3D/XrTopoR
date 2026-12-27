@@ -73,7 +73,7 @@ RelayStats relayStats(const Board& b) {
       if (v.degree == 1 && !v.centre) {
         ++s.deadEnds;
         if (std::getenv("XR_TOPO_DEBUG"))
-          std::println(stderr, "end off the centre: net {} at ({:.3f},{:.3f}) in {} {}, {:.3f} mm from its centre", v.net == kNoNet ? "-" : b.nets[v.net].name,
+          std::println(stderr, "end off the centre: net {} at ({:.3f},{:.3f}) in {} {}, {:.3f} mm from its centre", v.net == kNoNet ? "-" : b.netName(v.net),
                        v.p.x / 1e6, -v.p.y / 1e6, pad ? "pad" : "via",
                        pad ? std::format("{}-{}", b.pads[size_t(v.in->index)].component >= 0 ? b.components[size_t(b.pads[size_t(v.in->index)].component)].ref : "?",
                                          b.pads[size_t(v.in->index)].number)
@@ -115,7 +115,7 @@ RelayStats relayStats(const Board& b) {
       if (ia->type == ItemType::Via) {
         ++s.inVia;
         if (std::getenv("XR_TOPO_DEBUG"))
-          std::println(stderr, "run inside a via: net {} ({:.4f},{:.4f}) - ({:.4f},{:.4f}){}, the via at ({:.4f},{:.4f}) d {:.3f}", b.nets[size_t(t.net)].name,
+          std::println(stderr, "run inside a via: net {} ({:.4f},{:.4f}) - ({:.4f},{:.4f}){}, the via at ({:.4f},{:.4f}) d {:.3f}", b.netName(t.net),
                        t.a.x / 1e6, -t.a.y / 1e6, t.b.x / 1e6, -t.b.y / 1e6, t.mid ? " arc" : "", b.vias[size_t(ia->index)].pos.x / 1e6,
                        -b.vias[size_t(ia->index)].pos.y / 1e6, b.vias[size_t(ia->index)].diameter / 1e6);
       }
@@ -163,7 +163,7 @@ RelayStats relayStats(const Board& b) {
       if (!bridge && std::getenv("XR_TOPO_DEBUG")) {
         const Pad& p = b.pads[size_t(in->index)];
         std::println(stderr, "side exit: pad {}-{} net {} at ({:.3f},{:.3f}), leaves at local ({:.3f},{:.3f}) of half sizes {:.3f} x {:.3f}",
-                     p.component >= 0 ? b.components[size_t(p.component)].ref : "?", p.number, b.nets[size_t(t.net)].name, f.c.x / 1e6, f.c.y / 1e6,
+                     p.component >= 0 ? b.components[size_t(p.component)].ref : "?", p.number, b.netName(t.net), f.c.x / 1e6, f.c.y / 1e6,
                      f.local(outside).x / 1e6, f.local(outside).y / 1e6, f.L / 1e6, f.W / 1e6);
       }
     }

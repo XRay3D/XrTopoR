@@ -45,5 +45,7 @@ struct Island {
 std::vector<Island> zoneIslands(const Zone& z);
 // Plane layers become board-wide zones of their net (so connectivity, DRC and outputs see them).
 void addPlaneZones(Board& b);
+// The pour addPlaneZones made (not an area drawn on the plane layer, nor one of the file's).
+bool isPlaneZone(const Board& b, const Zone& z);
 
 }  // namespace xr

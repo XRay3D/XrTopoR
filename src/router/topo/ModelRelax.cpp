@@ -649,8 +649,8 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
     if (debug) {
       std::println(stderr, "relax {}: attempts refused by copper {}, by the mesh {}, by the room {}", r.iterations + 1, why[0], why[1], why[2]);
       for (const Place& v : addedBy(cur))
-        std::println(stderr, "  added: {} / {} at ({:.3f}, {:.3f}) {:.3f} mm short{}", v.nets.first >= 0 ? b.nets[v.nets.first].name : "-",
-                     v.nets.second >= 0 ? b.nets[v.nets.second].name : "-", v.pos.x / 1e6, -v.pos.y / 1e6, v.depth / 1e6, v.shorted ? ", shorted" : "");
+        std::println(stderr, "  added: {} / {} at ({:.3f}, {:.3f}) {:.3f} mm short{}", v.nets.first >= 0 ? b.netName(v.nets.first) : "-",
+                     v.nets.second >= 0 ? b.netName(v.nets.second) : "-", v.pos.x / 1e6, -v.pos.y / 1e6, v.depth / 1e6, v.shorted ? ", shorted" : "");
     }
     // Who to blame for a place the drawing added: the objects that stepped near it, and those of its two nets
     // further off (a via's step re-lays its wires far from it) — wider with every try; the nearest if none.
@@ -682,7 +682,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
         for (const Place& v : addedBy(cur))
           std::println(stderr, "  try {}: {} {} / {} at ({:.3f}, {:.3f}), {:.3f} mm short", tries,
                        v.nets.first == v.nets.second && v.depth == 0 ? "a connection lost," : v.shorted ? "shorted" : "added",
-                       v.nets.first >= 0 ? b.nets[size_t(v.nets.first)].name : "-", v.nets.second >= 0 ? b.nets[size_t(v.nets.second)].name : "-",
+                       v.nets.first >= 0 ? b.netName(v.nets.first) : "-", v.nets.second >= 0 ? b.netName(v.nets.second) : "-",
                        v.pos.x / 1e6, -v.pos.y / 1e6, v.depth / 1e6);
       auto blamed = blameFor(addedBy(cur), tries);
       std::vector<size_t> back;  // the objects taken out by this try
@@ -718,7 +718,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
     if (cur.unrouted > prev.unrouted)
       for (const Place& v : lostLinks(prev.loose, cur.loose))
         r.log.push_back(std::format("relax {}: a connection of {} lost, an end at ({:.3f}, {:.3f})", r.iterations + 1,
-                                    v.nets.first >= 0 ? b.nets[size_t(v.nets.first)].name : "-", v.pos.x / 1e6, -v.pos.y / 1e6));
+                                    v.nets.first >= 0 ? b.netName(v.nets.first) : "-", v.pos.x / 1e6, -v.pos.y / 1e6));
     if (!kept) {
       // Still worse: all of it goes back, and whoever stepped anywhere near what it added stands still a while.
       auto blamed = blameFor(addedBy(cur), 3);
@@ -805,7 +805,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
           at.push_back(i);
         }
         if (debug && (arc || at.empty()))
-          std::println(stderr, "merge: branch point of {} at ({:.3f}, {:.3f}) stays: {}", b.nets[j.net].name, j.c.x / 1e6, -j.c.y / 1e6, arc ? "an arc ends at it" : "no track ends at it");
+          std::println(stderr, "merge: branch point of {} at ({:.3f}, {:.3f}) stays: {}", b.netName(j.net), j.c.x / 1e6, -j.c.y / 1e6, arc ? "an arc ends at it" : "no track ends at it");
         if (arc || at.empty()) continue;
         std::vector<Track> was = mb.tracks;
         std::set<uint32_t> gone;
@@ -819,7 +819,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
         std::erase_if(mb.tracks, [&](const Track& tr) { return (tr.id && gone.contains(tr.id)) || (!tr.isArc() && tr.a == tr.b); });
         Topology merged;
         if (stopping(mb, merged) > 0) {
-          if (debug) std::println(stderr, "merge: branch point of {} at ({:.3f}, {:.3f}) stays: its wires would cross what lies between", b.nets[j.net].name, j.c.x / 1e6, -j.c.y / 1e6);
+          if (debug) std::println(stderr, "merge: branch point of {} at ({:.3f}, {:.3f}) stays: its wires would cross what lies between", b.netName(j.net), j.c.x / 1e6, -j.c.y / 1e6);
           mb.tracks = std::move(was);
           continue;
         }

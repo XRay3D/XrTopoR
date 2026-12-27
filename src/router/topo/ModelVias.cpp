@@ -323,7 +323,7 @@ ViaResult removeVias(Board& b, Topology& t, const ViaOptions& o) {
                                                        drawn->score.length / 1e6, was.vias, was.conflicts, was.places, was.length / 1e6, better ? "taken" : "no better")));
       if (debug)
         for (const Cand& c : laid)
-          std::println(stderr, "via of {} at ({:.3f}, {:.3f}){}: {}", b.nets[size_t(t.owners[size_t(c.v)].net)].name, t.owners[size_t(c.v)].c.x / 1e6,
+          std::println(stderr, "via of {} at ({:.3f}, {:.3f}){}: {}", b.netName(t.owners[size_t(c.v)].net), t.owners[size_t(c.v)].c.x / 1e6,
                        -t.owners[size_t(c.v)].c.y / 1e6, std::format(", wire of {:.2f} mm{}{}", c.length / 1e6, c.both ? ", both" : "", c.retype >= 0 ? ", its neighbour to another type" : ""),
                        better ? "gone" : "stays");
       if (better) {

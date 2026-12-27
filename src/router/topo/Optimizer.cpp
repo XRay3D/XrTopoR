@@ -40,7 +40,7 @@ int conflictCount(const Board& b) {
 // The violations on `now` with none of the same nets close by on `was`: what a change added.
 std::vector<DrcViolation> addedViolations(const Board& was, const std::vector<DrcViolation>& wasV, const Board& now,
                                           const std::vector<DrcViolation>& nowV) {
-  auto netsOf = [](const Board& x, const DrcViolation& v) { return std::minmax(itemNet(x, v.a), v.hasB ? itemNet(x, v.b) : kNoNet); };
+  auto netsOf = [](const Board& x, const DrcViolation& v) { return std::minmax({itemNet(x, v.a), v.hasB ? itemNet(x, v.b) : kNoNet}); };
   std::vector<char> used(wasV.size(), 0);  // one to one: a second violation at a place is a new one
   std::vector<DrcViolation> added;
   for (const DrcViolation& v : nowV) {
