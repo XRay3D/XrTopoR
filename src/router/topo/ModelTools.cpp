@@ -304,6 +304,7 @@ RealizeStats realizeFromModel(Board& b, const Topology& t, const std::vector<int
       int id;
       switch (o.kind) {
         case Owner::Kind::Pad:
+        case Owner::Kind::Hole:
           if (o.net == kNoNet && o.shape.kind == Shape::Kind::Point) {  // a hole without copper
             id = ob.add(x.p, o.halfWidth, clr, kNoNet);
             break;
@@ -350,7 +351,7 @@ RealizeStats realizeFromModel(Board& b, const Topology& t, const std::vector<int
           ob.side(E.v[0], E.v[1], 0);
           continue;
         }
-        if (oa.kind != Owner::Kind::Pad) continue;
+        if (oa.kind != Owner::Kind::Pad && oa.kind != Owner::Kind::Hole) continue;
         bool aCentre = a.t == 0 && a.off.len2() < 1, cCentre = c.t == 0 && c.off.len2() < 1;
         if (aCentre || cCentre) continue;  // a spoke, not a side
         ob.side(E.v[0], E.v[1], oa.shape.r);
@@ -1441,9 +1442,9 @@ std::vector<DrcViolation> topologyViolations(const Board& b, const Topology& t, 
         if (v.owner >= 0 && v.owner < int(t.owners.size())) {
           const Owner& o = t.owners[size_t(v.owner)];
           const std::string net = o.net >= 0 && o.net < int(b.nets.size()) ? b.netName(o.net) : std::string("no net");
-          if (o.kind == Owner::Kind::Pad && o.pad >= 0 && o.pad < int(b.pads.size())) {
+          if ((o.kind == Owner::Kind::Pad || o.kind == Owner::Kind::Hole) && o.pad >= 0 && o.pad < int(b.pads.size())) {
             const Pad& pd = b.pads[size_t(o.pad)];
-            whose = std::format("the pad {}.{} ({})", pd.component >= 0 ? b.components[size_t(pd.component)].ref : std::string("?"), pd.number, net);
+            whose = std::format("the {} {}.{} ({})", o.kind == Owner::Kind::Hole ? "hole of the pad" : "pad", pd.component >= 0 ? b.components[size_t(pd.component)].ref : std::string("?"), pd.number, net);
           } else if (o.kind == Owner::Kind::Via) {
             whose = std::format("a via ({})", net);
           } else if (o.kind == Owner::Kind::Zone) {

@@ -355,6 +355,7 @@ void Topology::buildOwners(const Board& b, BuildScratch& scratch) {
   const LayerMask cuMask = b.allCopperMask();
   std::vector<std::vector<Vec2>>& corners = scratch.corners;
   padOwner.assign(b.pads.size(), -1);
+  holeOwner.assign(b.pads.size(), -1);
   viaOwner.assign(b.vias.size(), -1);
   auto add = [&](Owner o) {
     owners.push_back(std::move(o));
@@ -387,6 +388,19 @@ void Topology::buildOwners(const Board& b, BuildScratch& scratch) {
     int id = add(std::move(o));
     corners[id] = std::move(cs);
     padOwner[pi] = id;
+    if (const LayerMask bare = b.holeLayers(p); bare) {
+      Owner h;
+      h.kind = Owner::Kind::Hole;
+      h.pad = pi;
+      h.net = p.net;
+      h.shape = p.holeShape();
+      h.layers = bare;
+      std::vector<Vec2> hs;
+      padGeometry(h.shape, h, hs);
+      const int hole = add(std::move(h));
+      corners[hole] = std::move(hs);
+      holeOwner[pi] = hole;
+    }
   }
   for (int vi = 0; vi < int(b.vias.size()); ++vi) {
     const Via& v = b.vias[vi];
@@ -512,7 +526,7 @@ void Topology::buildMeshes(const Board& b, BuildScratch& scratch) {
       // An oval has its two ends (the realiser's points; from a centre, an edge leaving at a slant would
       // put the slot nearer the side than the rule), a polygon its centre and its corners, the rest their
       // centre.
-      if (o.kind == Owner::Kind::Pad && o.axis.len2() > 0 && !hasCorners && o.shape.kind == Shape::Kind::Segment) {
+      if ((o.kind == Owner::Kind::Pad || o.kind == Owner::Kind::Hole) && o.axis.len2() > 0 && !hasCorners && o.shape.kind == Shape::Kind::Segment) {
         int a = vertex(oi, -1, {}), c = vertex(oi, 1, {});
         in.constraints.push_back({a, c});
         in.border.push_back(2);

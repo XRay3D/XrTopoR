@@ -24,6 +24,7 @@
 #include "io/topor/Fst.h"
 #include "router/topo/ModelBranch.h"
 #include "router/topo/ModelRefine.h"
+#include "router/topo/ModelRelax.h"
 #include "router/topo/ModelTools.h"
 #include "router/topo/Refine.h"
 #include "router/topo/TopoRouter.h"
@@ -1799,4 +1800,95 @@ TEST(Regress, DsnPlacesAndPlanes) {
   EXPECT_NEAR(std::abs(polygonArea(solid->outline)) / 1e12, 24, 0.01);
   ASSERT_EQ(same.keepouts.size(), 1u);
   EXPECT_TRUE(same.keepouts[0].pour && same.keepouts[0].layers == 1);
+}
+
+// A pad left out on a layer: its hole is there, and F5 and F7 lay the wires of others round it, its own net's over it.
+TEST(Regress, ModelSeesHolesOfPads) {
+  for (const bool slot : {false, true}) {
+    Small x;
+    Board& b = x.b;
+    b.netClasses[0].clearance = b.netClasses[0].trackWidth = mmToNm(0.2);
+    x.pad("A", 5, 15), x.pad("A", 35, 15.3), x.pad("H", 20, 28, 1, 2);
+    const int h = x.pad("H", 20, 15, 2, 2, 1.2);  // copper on the bottom alone
+    if (slot) b.pads[size_t(h)].drillH = mmToNm(0.6);
+    x.track("A", 5, 15, 20, 15.5), x.track("A", 20, 15.5, 35, 15.3);
+    x.track("H", 20, 28, 20, 15, 1);
+    b.rebuildNetIndex();
+    topo::Topology::assignIds(b);
+    topo::Topology t;
+    t.build(b);
+    ASSERT_GE(t.holeOwner[size_t(h)], 0);
+    EXPECT_EQ(t.owners[size_t(t.holeOwner[size_t(h)])].layers, 1u);
+    EXPECT_TRUE(t.check().empty());
+    // The model's file has it.
+    const auto dir = scratch("holes");
+    const std::string path = (dir / "a.xrtopo").string();
+    ASSERT_TRUE(topo::saveTopology(t, b, path));
+    auto l = topo::loadTopology(b, path);
+    ASSERT_TRUE(l) << l.error();
+    EXPECT_EQ(l->holeOwner, t.holeOwner);
+    EXPECT_EQ(l->padOwner, t.padOwner);
+    std::filesystem::remove_all(dir);
+    // The component moved: the hole goes with it.
+    Board now = b;
+    now.moveComponent(b.pads[size_t(h)].component, Point(mm(21, 17)));
+    topo::Topology f = t;
+    ASSERT_TRUE(f.follow(b, now));
+    EXPECT_LT((f.owners[size_t(f.holeOwner[size_t(h)])].c - mm(21, 17)).len(), 5);
+    DrcOptions o;
+    o.unconnected = false;
+    EXPECT_FALSE(runDrc(b, o).empty());
+    Board five = b;
+    topo::Topology m = t;
+    EXPECT_TRUE(topo::runF5Model(five, m).drawn);
+    for (const DrcViolation& v : runDrc(five, o)) ADD_FAILURE() << "F5: " << v.message;
+    m = t;
+    Board seven = b;
+    EXPECT_TRUE(topo::optimizeModel(seven, m).drawn);
+    for (const DrcViolation& v : runDrc(seven, o)) ADD_FAILURE() << "F7: " << v.message;
+  }
+  // Its own net over it: nothing stops the wire, and it is as it was.
+  Small y;
+  y.pad("H", 5, 15), y.pad("H", 35, 15);
+  y.pad("H", 20, 15, 2, 2, 1.2);
+  y.track("H", 5, 15, 35, 15);
+  topo::Topology::assignIds(y.b);
+  topo::Topology t;
+  t.build(y.b);
+  EXPECT_TRUE(t.violations.empty());
+  EXPECT_TRUE(topo::runF5Model(y.b, t).drawn);
+  double len = 0;
+  for (const Track& k : y.b.tracks) len += (k.b.v() - k.a.v()).len();
+  EXPECT_NEAR(len / 1e6, 30, 0.01);
+}
+
+// Two vias pressed together by a force on one of them go as one, whichever comes first on the board (the one at rest
+// first had no share of it, and both stood).
+TEST(Regress, TouchingViasShareTheForce) {
+  double went[2];
+  for (const bool restingFirst : {true, false}) {
+    Small x;
+    Board& b = x.b;
+    b.netClasses[0].clearance = b.netClasses[0].trackWidth = mmToNm(0.2);
+    for (double px : {6.0, 34.0}) x.pad("REST", px, 15);
+    x.pad("PULL", 10, 17), x.pad("PULL", 30, 17), x.pad("PULL", 2, 5, 1, 2), x.pad("PULL", 38, 5, 1, 2);
+    Via rest, pull;
+    rest.pos = Point(mm(20, 15)), pull.pos = Point(mm(20, 15.8));
+    rest.net = b.findNet("REST"), pull.net = b.findNet("PULL");
+    rest.layers = pull.layers = 3;
+    rest.diameter = pull.diameter = mmToNm(0.6);
+    rest.drill = pull.drill = mmToNm(0.3);
+    b.vias = restingFirst ? std::vector{rest, pull} : std::vector{pull, rest};
+    x.track("REST", 6, 15, 20, 15), x.track("REST", 20, 15, 34, 15);
+    x.track("PULL", 10, 17, 20, 15.8), x.track("PULL", 30, 17, 20, 15.8);
+    x.track("PULL", 20, 15.8, 2, 5, 1), x.track("PULL", 20, 15.8, 38, 5, 1);
+    topo::Topology::assignIds(b);
+    topo::Topology t;
+    t.build(b);
+    EXPECT_TRUE(topo::optimizeModel(b, t).drawn);
+    ASSERT_EQ(b.vias.size(), 2u);
+    went[restingFirst] = mm(0, 15).y - b.vias[restingFirst ? 0 : 1].pos.v().y;
+  }
+  EXPECT_GT(went[true], mmToNm(1));
+  EXPECT_GT(went[false], mmToNm(1));
 }

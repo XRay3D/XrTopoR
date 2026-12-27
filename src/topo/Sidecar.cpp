@@ -118,7 +118,7 @@ bool inOrder(const Topology& t, const Board& b) {
   auto or1 = [&](int i, int n) { return i == -1 || in(i, n); };
   auto net = [&](int n) { return n < nNet; };  // (below zero: no net, the outline's)
   for (const Owner& o : t.owners)
-    if (int(o.kind) < 0 || int(o.kind) > int(Owner::Kind::Clasp) || !net(o.net) || !net(o.net2) || !or1(o.junction, nJ) || !or1(o.zone, int(b.zones.size())) || !or1(o.zip, nZip) ||
+    if (int(o.kind) < 0 || int(o.kind) > int(Owner::Kind::Hole) || !net(o.net) || !net(o.net2) || !or1(o.junction, nJ) || !or1(o.zone, int(b.zones.size())) || !or1(o.zip, nZip) ||
         (o.kind == Owner::Kind::Clasp && (o.net < 0 || o.net2 < 0)) || (o.shape.kind == Shape::Kind::Polygon && o.shape.poly.size() < 3))
       return false;
   for (const Junction& j : t.junctions)
@@ -526,6 +526,8 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
     t.boardHash = hash;
     t.padOwner.assign(b.pads.size(), -1);
     t.viaOwner.assign(b.vias.size(), -1);
+    t.holeOwner.assign(b.pads.size(), -1);
+    auto holesOf = padsOf;
     t.takeViaBars(b);
     for (const json::value& v : root.at("owners").as_array()) {
       const json::object& o = v.as_object();
@@ -543,12 +545,14 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       ow.layers = *m;
       if (auto* pk = o.if_contains("pad")) {
         const json::array& a = pk->as_array();
-        auto it = padsOf.find({std::string(a[0].as_string()), std::string(a[1].as_string())});
-        if (it == padsOf.end() || it->second.empty()) return std::unexpected("model file " + path + " is stale (a pad is gone)");
+        const bool hole = ow.kind == Owner::Kind::Hole;  // (its pad has an owner of its own besides)
+        auto& from = hole ? holesOf : padsOf;
+        auto it = from.find({std::string(a[0].as_string()), std::string(a[1].as_string())});
+        if (it == from.end() || it->second.empty()) return std::unexpected("model file " + path + " is stale (a pad is gone)");
         auto near = r::min_element(it->second, {}, [&](int i) { return (b.pads[size_t(i)].pos.v() - ow.c).len(); });
         ow.pad = *near;
         it->second.erase(near);
-        t.padOwner[ow.pad] = int(t.owners.size());
+        (hole ? t.holeOwner : t.padOwner)[ow.pad] = int(t.owners.size());
       }
       if (auto* vk = o.if_contains("via")) {
         const json::array& a = vk->as_array();
@@ -570,6 +574,9 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       ow.locked = o.at("locked").as_bool();
       t.owners.push_back(std::move(ow));
     }
+    // (A model of before the holes were in it.)
+    for (size_t i = 0; i < b.pads.size(); ++i)
+      if (b.pads[i].copper && (b.holeLayers(b.pads[i]) != 0) != (t.holeOwner[i] >= 0)) return std::unexpected("model file " + path + " is stale (the holes of the pads)");
     for (const json::value& v : root.at("junctions").as_array()) {
       const json::object& o = v.as_object();
       auto n = net(o.at("net").to_number<int>());

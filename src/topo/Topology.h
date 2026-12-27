@@ -24,7 +24,9 @@ struct Owner {
   // Clasp («замок»): the end of a zipped section of a differential pair, three vertices in a line across the
   // pair: the two conductors' ends (t = -1 the negative net's, +1 the positive's) where the single wires to
   // the pads start, and the centre (t = 0) where the pair's one wire ends. Moves with F7 as a junction.
-  enum class Kind { Pad, Via, Junction, Outline, Keepout, Zone, Clasp };
+  // Hole: of a pad with no copper on some layers, on those — nothing ends there, others keep the clearance of the
+  // pad's net from it, wires of the net itself may go over. (A bare hole is a Pad of no net on every layer.)
+  enum class Kind { Pad, Via, Junction, Outline, Keepout, Zone, Clasp, Hole };
   Kind kind = Kind::Pad;
   Vec2 c;             // centre
   Vec2 axis;          // half-vector along the long axis; 0 for round owners
@@ -162,6 +164,7 @@ struct Topology {
   int untangled = 0;  // double crossings of wires taken apart when the tracks were converted (Chains.h untangleChains)
   int twins = 0;      // tracks lying exactly on another of their net and layer: listed with its wire, no wire of their own
   std::vector<int> padOwner, viaOwner;  // board index -> owner (-1: none)
+  std::vector<int> holeOwner;           // ... a pad's Hole (-1: copper of the pad on every layer, or a bare hole)
   // The keepouts that keep vias out (areas, circles, lines as capsules): no mesh of their own, a via is
   // held off them where it is placed (insertVertex) and moved (F7's push).
   struct ViaBar {

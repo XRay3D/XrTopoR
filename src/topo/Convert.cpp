@@ -1080,7 +1080,8 @@ bool Topology::follow(const Board& old, const Board& now, std::vector<int>* wire
       inBody[size_t(pi)] = 1;
       // (The board's pads are the body turned and shifted, to the rounding of their places.)
       if ((now.pads[size_t(pi)].pos.v() - (c.pos.v() + rotateBoard(old.pads[size_t(pi)].pos.v() - a.pos.v(), turn))).len() > 3) return refused(8);
-      if (size_t(pi) < padOwner.size() && padOwner[size_t(pi)] >= 0) body.push_back(padOwner[size_t(pi)]);
+      for (const std::vector<int>* of : {&padOwner, &holeOwner})
+        if (size_t(pi) < of->size() && (*of)[size_t(pi)] >= 0) body.push_back((*of)[size_t(pi)]);
     }
     if (body.empty() || (turn == 0 && shift.len2() < 1)) continue;
     elsewhere.insert(body.begin(), body.end());
@@ -1088,7 +1089,8 @@ bool Topology::follow(const Board& old, const Board& now, std::vector<int>* wire
     if (shift.len2() >= 1 && moveOwners(*this, body, shift) < 1 - 1e-9) return refused(6);
   }
   for (size_t i = 0; i < now.pads.size(); ++i)
-    if (!inBody[i] && !moved(i < padOwner.size() ? padOwner[i] : -1, now.pads[i].pos.v() - old.pads[i].pos.v())) return refused(6);
+    for (const std::vector<int>* of : {&padOwner, &holeOwner})
+      if (!inBody[i] && !moved(i < of->size() ? (*of)[i] : -1, now.pads[i].pos.v() - old.pads[i].pos.v())) return refused(6);
   // A via that is new: an owner with a vertex in the mesh of every layer it is copper on. The wires crossing the
   // edges round the new vertex are laid again by their tracks (the insertion passes them round it on the side the
   // split triangle says, the tracks say where they are drawn), and so are the tracks of its net that end in its

@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <format>
+#include <numbers>
 #include <print>
 
 #include "core/Connectivity.h"
@@ -286,6 +288,45 @@ TEST(Freestyle, ViaPushesVia) {
   EXPECT_GT(b.vias[0].pos.x, other.x - 0.6 * kNmPerMm);  // (inside the rule: nearer than diameter + clearance)
   EXPECT_EQ(Connectivity::compute(b).ratsnest.size(), 0u);
   expectModelOfBoard(b, m);
+}
+
+// A move that adds a conflict is taken back; where the mesh does not let an owner all the way back by the same steps
+// (an edge it flipped does not flip again), the model is the one the move began with.
+TEST(Freestyle, TakenBackWhereTheMeshHolds) {
+  struct Move {
+    bool via;
+    int index;
+    double angle, length;
+    topo::Push push;
+  };
+  auto all = [](const char* file, std::initializer_list<Move> moves) {
+    auto lb = io::loadBoard(data(file));
+    ASSERT_TRUE(lb);
+    const topo::Topology m0 = modelOf(**lb);
+    const Board& b0 = **lb;
+    for (const Move& q : moves) {
+      Board b = b0;
+      topo::Topology m = m0;
+      topo::FreestyleTarget t;
+      (q.via ? t.fragment.vias : t.fragment.components) = {q.index};
+      auto at = [&](const Board& x) { return q.via ? x.vias[size_t(q.index)].pos.v() : x.components[size_t(q.index)].pos.v(); };
+      const double a = q.angle * std::numbers::pi / 180;
+      const auto r = topo::freestyle(b, m, t, Vec2{std::cos(a), std::sin(a)} * (q.length * kNmPerMm), 0, at(b0), q.push);
+      SCOPED_TRACE(std::format("{} {} {} of {}", q.via ? "via" : "component", q.index, q.angle, file));
+      EXPECT_TRUE(r.blocked);
+      EXPECT_LT((at(b) - at(b0) - r.moved).len(), 5);
+      expectModelOfBoard(b, m);
+      if (r.moved.len() > 0) continue;
+      // Nothing went: everything stands where it stood.
+      for (size_t i = 0; i < b.components.size(); ++i) EXPECT_LT((b.components[i].pos.v() - b0.components[i].pos.v()).len(), 5) << i;
+      for (size_t i = 0; i < b.vias.size(); ++i) EXPECT_LT((b.vias[i].pos.v() - b0.vias[i].pos.v()).len(), 5) << i;
+      ASSERT_EQ(m.owners.size(), m0.owners.size());
+      for (size_t i = 0; i < m.owners.size(); ++i) EXPECT_LT((m.owners[i].c - m0.owners[i].c).len(), 10) << i;
+    }
+  };
+  const topo::Push vias = topo::Push::Vias, both = topo::Push::ViasAndComponents;
+  all("topor/Example_06/Signals.fst", {{false, 3, 332, 2.1, vias}, {false, 8, 44, 1.6, vias}, {false, 2, 36, 1.2, both}, {true, 61, 152, 2.4, both}});
+  all("el4134_pcad_ascii.pcb", {{true, 1, 35, 2.5, both}, {false, 28, 125, 2.2, vias}});
 }
 
 // By hand, on a board of one's own: XR_FS_BOARD=file XR_FS_REF=DD3 [XR_FS_DX=3 XR_FS_DY=0] — the component dragged

@@ -76,7 +76,8 @@ struct Drag {
     for (int vi = 0; vi < int(t.viaOwner.size()) && vi < int(b.vias.size()); ++vi)
       if (t.viaOwner[size_t(vi)] >= 0) ownerVia[size_t(t.viaOwner[size_t(vi)])] = vi;
     for (int pi = 0; pi < int(t.padOwner.size()) && pi < int(b.pads.size()); ++pi)
-      if (t.padOwner[size_t(pi)] >= 0) ownerPad[size_t(t.padOwner[size_t(pi)])] = pi;
+      for (int o : {t.padOwner[size_t(pi)], t.holeOwner[size_t(pi)]})
+        if (o >= 0) ownerPad[size_t(o)] = pi;
     for (const Wire& w : t.wires)
       if (w.locked)
         for (int e : w.end)
@@ -86,7 +87,9 @@ struct Drag {
   std::vector<int> padsOf(int ci) const {
     std::vector<int> out;
     for (int pi : b.components[size_t(ci)].pads)
-      if (pi >= 0 && pi < int(t.padOwner.size()) && t.padOwner[size_t(pi)] >= 0) out.push_back(t.padOwner[size_t(pi)]);
+      if (pi >= 0 && pi < int(t.padOwner.size()))
+        for (int o : {t.padOwner[size_t(pi)], t.holeOwner[size_t(pi)]})
+          if (o >= 0) out.push_back(o);
     return out;
   }
   int addBody(std::vector<int> owners) {
@@ -105,7 +108,7 @@ struct Drag {
     bool gives = (push != Push::None || O.kind == Owner::Kind::Junction) && !O.locked;
     if (O.kind == Owner::Kind::Via) {
       gives = gives && !b.flexFixed(O.net);  // a flexibly fixed net keeps its vias
-    } else if (O.kind == Owner::Kind::Pad && ownerPad[size_t(o)] >= 0 && b.pads[size_t(ownerPad[size_t(o)])].component >= 0) {
+    } else if ((O.kind == Owner::Kind::Pad || O.kind == Owner::Kind::Hole) && ownerPad[size_t(o)] >= 0 && b.pads[size_t(ownerPad[size_t(o)])].component >= 0) {
       const int ci = b.pads[size_t(ownerPad[size_t(o)])].component;
       owners = padsOf(ci);
       gives = gives && push == Push::ViasAndComponents && !b.components[size_t(ci)].locked;
