@@ -31,8 +31,10 @@ struct RouterOptions {
   // the rip-up, and a wire of the pad may begin or end on the via, on any layer.
   bool useFanouts = true;
   bool softPlanarity = false;        // early passes may cross other nets' routes at a growing cost
-  int optimizeIterations = 2;        // final via optimisation (TopoR F7), 0 = off
-  bool refine = true;                // final F6: wires in violation re-laid around the copper as it lies
+  // The finals, on the topological model: F7 (0: off; the number is of the passes over the copper, where there is no
+  // model to be had of the routing), and F6 before and after it, with the wires left in violation re-laid round the copper.
+  int optimizeIterations = 2;
+  bool refine = true;
   bool fillZones = true;             // pour the zones again when done (they are cleared for routing)
   bool buses = false;                // buses found (Buses.h) are laid first, each on one layer
   std::vector<std::string> nets;     // empty = all nets

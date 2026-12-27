@@ -35,6 +35,47 @@ TEST(Router, AstableFullyRoutedAndClean) {
   EXPECT_TRUE(hasArc);
 }
 
+// The nets laid anew one by one at a dear via, and the finals on the model: 22 and 51 vias before, now 12 and 21 (medians
+// over the via costs), nothing in violation.
+TEST(Router, FewViasAndNoConflicts) {
+  for (auto [file, most] : {std::pair("tt.kicad_pcb", 16u), {"adg508f_tester_v11.kicad_pcb", 34u}}) {
+    SCOPED_TRACE(file);
+    auto b = io::loadBoard(data(file));
+    ASSERT_TRUE(b);
+    auto r = topo::routeBoard(**b, {});
+    EXPECT_EQ(r.routed, r.connections);
+    EXPECT_EQ(Connectivity::compute(**b).ratsnest.size(), 0u);
+    EXPECT_EQ(clearanceViolations(**b), 0);
+    EXPECT_LE((*b)->vias.size(), most);
+    EXPECT_EQ(r.vias, int((*b)->vias.size()));
+  }
+}
+
+// Some nets routed among the others' wires: those are where they were, and as free or fixed as they were (the finals
+// fix them for their own time).
+TEST(Router, OtherNetsStayAsTheyAre) {
+  auto lb = io::loadBoard(data("tt.kicad_pcb"));
+  ASSERT_TRUE(lb);
+  Board& b = **lb;
+  topo::RouterOptions o;
+  for (size_t n = 1; n < b.nets.size() && o.nets.size() < 5; n += 4) o.nets.push_back(b.nets[n].name);
+  auto asked = [&](int net) { return net >= 0 && r::contains(o.nets, b.nets[size_t(net)].name); };
+  for (size_t i = 0; i < b.tracks.size(); i += 3) b.tracks[i].locked = !asked(b.tracks[i].net);
+  auto others = [&] {
+    std::vector<std::tuple<int, Point, Point, bool>> tracks;
+    std::vector<std::tuple<int, Point, bool>> vias;
+    for (const Track& t : b.tracks)
+      if (!asked(t.net)) tracks.push_back({t.net, t.a, t.b, t.locked});
+    for (const Via& v : b.vias)
+      if (!asked(v.net)) vias.push_back({v.net, v.pos, v.locked});
+    return std::pair(tracks, vias);
+  };
+  const auto was = others();
+  topo::routeBoard(b, o);
+  EXPECT_TRUE(others() == was);
+  EXPECT_EQ(Connectivity::compute(b).ratsnest.size(), 0u);
+}
+
 TEST(Router, Adg508fDsn) {
   auto b = io::loadBoard(data("adg508f_single.dsn"));
   ASSERT_TRUE(b);

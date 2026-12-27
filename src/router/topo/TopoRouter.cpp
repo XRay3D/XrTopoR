@@ -24,12 +24,15 @@
 #include <set>
 #include <ranges>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/Fanouts.h"
 #include "core/Connectivity.h"
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "router/topo/Buses.h"
+#include "router/topo/ModelRefine.h"
+#include "router/topo/ModelRelax.h"
 #include "router/topo/Optimizer.h"
 #include "router/topo/Realizer.h"
 #include "router/topo/Refine.h"
@@ -53,6 +56,7 @@ static const bool kSites = std::getenv("XR_SITES") != nullptr;    // pre-seeded 
 static const bool kEdgeVia = std::getenv("XR_EDGEVIA") != nullptr;
 constexpr double kOffLayer = 10 * kUnit;      // each edge crossed on a layer the net is not assigned to
 constexpr double kOffBus = 2 * kUnit;         // each edge crossed by a bus's net off the bus's layer
+constexpr double kCleanUpVia = 4;            // in the clean-up a via costs so many times the setting
 constexpr double kNarrowCost = 0.5 * kUnit;  // a crossing at the minimum width («подрезка»)
 
 // rows x cols table indexed as grid[r, c]; the columns grow with the mesh (vias split triangles).
@@ -184,6 +188,7 @@ class Router {
   std::vector<NetJob> jobs_;
   std::vector<int> padCluster_;  // pads joined by the wires kept on the board (Connectivity clusters)
   double presFac_ = 1;
+  double viaCost_ = o_.viaCost;  // mm of wire; dearer in the clean-up
   bool hardCap_ = false;
   // Soft planarity (PathFinder for topology): crossing another net's chord is allowed at a cost in
   // early passes; the nets involved are ripped up and rerouted until the crossings disappear.
@@ -264,7 +269,6 @@ class Router {
   BBox targetBox_;
   int startPad_ = -1;
   bool relaxed_ = false;
-  bool keptRouting_ = false;  // tracks or vias left on the board when the routing began
   std::vector<std::vector<int>> fanVerts_;  // per pad: the vertices of the vias of its fanouts (useFanouts)
 
   bool cancelled() const { return o_.cancel && o_.cancel->load(); }
@@ -484,6 +488,8 @@ class Router {
   };
   std::vector<Conflict> checkRealized(size_t firstTrack, const std::vector<int>& trackWire) const;
   int penalizeAround(int wire, Vec2 pos, double radius);
+  void finishOnModel();
+  void cleanUp(double viaWorth);
   std::vector<int> realizedWires_;  // s_.wires index of each RealWire passed to realize()
 };
 
@@ -1572,7 +1578,7 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
       v.via = true;
       v.edgeVia = true;
       v.narrow = false;
-      v.g = c.g - cc + ccVia + cj + penX + o_.viaCost * kUnit;
+      v.g = c.g - cc + ccVia + cj + penX + viaCost_ * kUnit;
       v.parent = ci;
       push(v, keyEdge(lj, t2, v.le, v.gap));
     }
@@ -1625,7 +1631,7 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
         d.chordTri = -1;
         d.via = true;
         d.parent = tIdx;
-        d.g = c.g + o_.viaCost * kUnit + pen;
+        d.g = c.g + viaCost_ * kUnit + pen;
         push(d, keyVertex(li2, w));
       }
     }
@@ -1658,7 +1664,7 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
       d.chordTri = -1;
       d.via = true;
       d.parent = tIdx;
-      d.g = c.g + o_.viaCost * kUnit + pen;
+      d.g = c.g + viaCost_ * kUnit + pen;
       push(d, keyVia(li2, t));
     }
   };
@@ -2442,6 +2448,141 @@ int Router::penalizeAround(int wire, Vec2 pos, double radius) {
   return n;
 }
 
+// The nets one by one taken out and laid anew among the others as they all lie now, a via worth `viaWorth` mm of wire:
+// what was laid early went round what is not there any more, or left the layer for a wire that has gone since. The new
+// wires stay when they are cheaper, leave no more unconnected and overfill nothing.
+void Router::cleanUp(double viaWorth) {
+  viaCost_ = viaWorth;
+  hardCap_ = true;
+  hist_ = Grid<double>(hist_.rows(), hist_.cols());
+  auto cost = [&](int net) {
+    double c = 0;
+    for (const Wire& w : s_.wires)
+      if (w.alive && w.net == net)
+        for (const auto pts = sketchPoints(w); size_t i : v::iota(1uz, pts.size())) c += (pts[i] - pts[i - 1]).len();
+    return c + double(r::count(s_.viaNet, net)) * viaWorth * kUnit;
+  };
+  int overflow = countOverflow(), better = 0, tried = 0;
+  const int vias0 = int(r::count_if(s_.viaNet, [](int n) { return n >= 0; }));
+  for (int round = 0; round < 3 && !cancelled(); ++round) {
+    int gained = 0;
+    for (int j = 0; j < int(jobs_.size()) && !cancelled(); ++j) {
+      const double was = cost(jobs_[j].net);
+      const size_t failed = s_.failed[j].size();
+      Full before = snapshot();
+      ripup(j);
+      routeJob(j);
+      ++tried;
+      if (o_.progress) o_.progress(j + 1, int(jobs_.size()), std::format("clean-up {}", round + 1));
+      const int over = countOverflow();
+      const bool fewerFailed = s_.failed[j].size() < failed;
+      if (s_.failed[j].size() > failed || over > overflow || (!fewerFailed && over == overflow && cost(jobs_[j].net) > was - 0.05 * kUnit)) {
+        restore(std::move(before));
+        continue;
+      }
+      overflow = over;
+      ++gained;
+    }
+    better += gained;
+    if (!gained) break;
+  }
+  res_.log.push_back(std::format("clean-up: {} net(s) laid anew of {} tried, vias {} -> {}", better, tried, vias0,
+                                 int(r::count_if(s_.viaNet, [](int n) { return n >= 0; }))));
+  viaCost_ = o_.viaCost;
+}
+
+// The finals on the topological model, as F6 and F7 have them: the wires re-laid by shorter ways among one another, the
+// vias not needed gone, the rest moved, and the wires re-laid once more round where the vias are now. The wires of the
+// nets not routed here are fixed meanwhile.
+void Router::finishOnModel() {
+  Topology::assignIds(b_);
+  std::unordered_set<uint32_t> held;  // fixed for the time being only
+  std::vector<char> routed(b_.nets.size(), 0);
+  for (const auto& j : jobs_) routed[size_t(j.net)] = 1;
+  auto hold = [&](auto& items) {
+    for (auto& x : items)
+      if ((x.net < 0 || !routed[size_t(x.net)]) && !std::exchange(x.locked, true)) held.insert(x.id);
+  };
+  hold(b_.tracks);
+  hold(b_.vias);
+  std::vector<int> nets;
+  for (const auto& j : jobs_) nets.push_back(j.net);
+  auto conflicts = [&] {
+    DrcOptions d;
+    d.unconnected = d.widths = false;
+    return runDrc(b_, d).size();
+  };
+  // The wires in violation look for a path round the copper as it lies, over the whole board if need be.
+  auto repair = [&] {
+    const size_t was = conflicts();
+    if (!was) return;
+    RefineOptions o;
+    o.cancel = o_.cancel;
+    o.progress = o_.progress;
+    o.nets = nets;
+    o.layers.assign(layers_.begin(), layers_.end());
+    const RefineResult r = refine(b_, o);
+    res_.log.push_back(std::format("refined: {} wire(s) re-laid, {} repaired, {} moved to another layer, {} via(s) removed; DRC {} -> {}", r.improved,
+                                   r.repaired, r.layerChanges, r.viasRemoved, was, conflicts()));
+    showSketch("refined", true);
+  };
+  Topology t;
+  auto done = [&](const char* what, const auto& r) {
+    res_.log.push_back(r.drawn ? std::format("{}: conflicts {} -> {}, length {:.1f} -> {:.1f} mm, {} vias", what, r.conflictsBefore, r.conflictsAfter,
+                                             r.lengthBefore / 1e6, r.lengthAfter / 1e6, b_.vias.size())
+                               : std::format("{}: stopped by {} violation(s) of the model", what, r.violations.size()));
+    showSketch(what, true);
+    return r.drawn;
+  };
+  auto relay = [&] {
+    RefineModelOptions o;
+    o.cancel = o_.cancel;
+    if (o_.progress) o_.progress(0, 0, "re-laying");
+    return done("re-laid", refineModel(b_, t, o));
+  };
+  auto move = [&] {
+    OptimizeModelOptions o;
+    o.cancel = o_.cancel;
+    if (o_.progress) o_.progress(0, 0, "moving the vias");
+    return done("moved", optimizeModel(b_, t, o));
+  };
+  auto onModel = [&] {
+    Topology::assignIds(b_);
+    t = {};
+    t.build(b_);
+    if (o_.refine && !relay()) return false;
+    if (o_.optimizeIterations > 0 && !cancelled()) {
+      if (!move()) return false;
+      if (o_.refine && !cancelled()) relay();
+    }
+    return true;
+  };
+  bool fit = onModel();
+  if (!fit && o_.refine && !cancelled()) {  // wires crossing or run through a pad: repaired on the copper, and again
+    repair();
+    fit = onModel();
+  }
+  if (!fit && o_.optimizeIterations > 0 && !cancelled()) {  // no model to be had of it: the vias moved on the copper
+    OptimizeOptions o;
+    o.iterations = o_.optimizeIterations;
+    o.nets = nets;
+    o.cancel = o_.cancel;
+    o.progress = o_.progress;
+    const auto r = optimize(b_, o);
+    res_.log.push_back(std::format("optimised: {} via move(s), conflicts {} -> {}, length {:.1f} -> {:.1f} mm", r.viaMoves, r.conflictsBefore,
+                                   r.conflictsAfter, r.lengthBefore / 1e6, r.lengthAfter / 1e6));
+  }
+  if (o_.refine && !cancelled()) repair();
+  auto release = [&](auto& items) {
+    for (auto& x : items)
+      if (held.contains(x.id)) x.locked = false;
+  };
+  release(b_.tracks);
+  release(b_.vias);
+  res_.vias = int(b_.vias.size());
+  res_.length = r::fold_left(b_.tracks | v::transform(&Track::length), 0.0, std::plus{});
+}
+
 RouterResult Router::run() {
   auto t0 = std::chrono::steady_clock::now();
   // What is not to be routed stays on the board as it is and is copper to route round: the locked tracks, the
@@ -2478,7 +2619,6 @@ RouterResult Router::run() {
     std::erase_if(b_.tracks, [&](const Track&) { return goes[ti++] != 0; });
     std::erase_if(b_.vias, [&](const Via& v) { return !fanVia[vi++] && !v.locked && !stays(v.net); });
   }
-  keptRouting_ = !b_.tracks.empty() || !b_.vias.empty();
   int clearedZones = 0;
   for (auto& z : b_.zones)
     if (!z.filled.empty() && !z.alwaysCopper()) { z.filled.clear(); ++clearedZones; }
@@ -2616,6 +2756,7 @@ RouterResult Router::run() {
   res_.log.push_back(std::format("mesh after routing: {} vertices ({} added for vias)", m_.verts.size(), m_.verts.size() - verts0));
   softPlanar_ = false;
   crossPenalty_ = 0;
+  if (NL_ > 1 || r::any_of(s_.failed, [](const auto& f) { return !f.empty(); })) cleanUp(kCleanUpVia * o_.viaCost);
   for (auto [v, vn] : v::enumerate(s_.viaNet))
     if (m_.verts[v].kind == VKind::ViaSite)
       vshape_[v] = Shape::circle(P(int(v)), vn >= 0 ? b_.classOf(vn).viaDiameter / 2.0 : 0.0);
@@ -2678,44 +2819,8 @@ RouterResult Router::run() {
     res_.vias = int(bestGeom->vias.size());
     showSketch("realised", true);
   }
-  // (No net to route: the lists of nets below would be empty, which is every net.)
-  if (o_.optimizeIterations > 0 && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) {
-    OptimizeOptions oo;
-    oo.iterations = o_.optimizeIterations;
-    if (!o_.ripupExisting || !o_.nets.empty() || keptRouting_)
-      for (auto& j : jobs_) oo.nets.push_back(j.net);  // the wires kept on the board stay as they are
-    oo.cancel = o_.cancel;
-    oo.progress = o_.progress;
-    auto r = optimize(b_, oo);
-    res_.vias = int(b_.vias.size());
-    res_.length = r.lengthAfter;
-    res_.log.push_back(std::format("optimised: {} via move(s), conflicts {} -> {}, length {:.1f} -> {:.1f} mm",
-                                   r.viaMoves, r.conflictsBefore, r.conflictsAfter, r.lengthBefore / 1e6,
-                                   r.lengthAfter / 1e6));
-    showSketch("vias optimised", true);
-  }
-  auto drcCount = [&] {
-    DrcOptions d;
-    d.unconnected = false;
-    d.widths = false;
-    return runDrc(b_, d).size();
-  };
-  res_.log.push_back(std::format("DRC before refine: {} violation(s)", drcCount()));
-  if (o_.refine && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) {
-    // The grid refinement: every wire still in violation looks for a path around the copper as it
-    // lies now, over the whole board if need be.
-    RefineOptions ro;
-    ro.cancel = o_.cancel;
-    ro.progress = o_.progress;
-    for (auto& j : jobs_) ro.nets.push_back(j.net);  // the nets routed here, not the wires kept
-    ro.layers.assign(layers_.begin(), layers_.end());
-    auto r = refine(b_, ro);
-    res_.vias = int(b_.vias.size());
-    res_.length = r.lengthAfter;
-    res_.log.push_back(std::format("refined: {} wire(s) re-laid, {} repaired, {} moved to another layer, {} via(s) removed; DRC {} violation(s)",
-                                   r.improved, r.repaired, r.layerChanges, r.viasRemoved, drcCount()));
-    showSketch("refined", true);
-  }
+  // (No net to route: the lists of nets of the finals would be empty, which is every net.)
+  if ((o_.optimizeIterations > 0 || o_.refine) && !jobs_.empty() && !cancelled() && !std::getenv("XR_SKETCH")) finishOnModel();
   if (o_.fillZones && !b_.zones.empty() && !std::getenv("XR_SKETCH")) {
     auto zs = xr::fillZones(b_);
     res_.log.push_back(std::format("poured {} zone(s): {} polygon(s)", zs.zones, zs.polygons));
