@@ -1138,6 +1138,7 @@ Fragment paste(Board& b, const Clip& c, Vec2 at) {
     for (auto& g : z.shape) transform(g, m, true);
     for (auto& poly : z.filled)
       for (auto& p : poly) p = m.apply(p);
+    z.source = -1;  // (no area of the file: one of its own)
     f.zones.push_back(int(b.zones.size()));
     b.zones.push_back(std::move(z));
   }
@@ -1149,6 +1150,7 @@ Fragment paste(Board& b, const Clip& c, Vec2 at) {
     if (k.layers && !lm) continue;
     k.layers = lm;
     for (auto& g : k.shape) transform(g, m, true);
+    k.source = -1;
     f.keepouts.push_back(int(b.keepouts.size()));
     b.keepouts.push_back(std::move(k));
   }

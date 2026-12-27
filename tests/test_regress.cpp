@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <numeric>
 
 #include "core/Connectivity.h"
@@ -439,4 +440,150 @@ TEST(Regress, ModelOfOtherLeastWidths) {
   for (WidthRule& w : b.rules->widths) w.min = std::max<Coord>(w.min - 20000, 10000);
   compileRules(b);
   EXPECT_NE(topo::boardHashOf(b), was);
+}
+
+// ---------------------------------------------------------------- formats: KiCad
+
+// What the editor changes of a KiCad design is in the file: nets given anew and renamed, areas added, changed and
+// taken out, the board's drawings; what it does not know stays.
+TEST(Regress, KicadNetsAndAreas) {
+  for (const char* file : {"tt.kicad_pcb", "astable.kicad_pcb", "adg508f_tester_v11.kicad_pcb"}) {
+    SCOPED_TRACE(file);
+    auto read = io::loadBoard(data(file));
+    ASSERT_TRUE(read);
+    Board& b = **read;
+    {  // untouched: as it was
+      auto same = again(b, "same.kicad_pcb");
+      ASSERT_TRUE(same);
+      Board was = b;
+      for (Board* x : {&was, same.get()}) {  // (the nodes are counted anew: the routing goes to the end)
+        for (Zone& z : x->zones) z.source = -1;
+        for (Keepout& k : x->keepouts) k.source = -1;
+      }
+      EXPECT_TRUE(same->zones == was.zones);
+      EXPECT_TRUE(same->keepouts == was.keepouts);
+      EXPECT_TRUE(same->graphics == was.graphics);
+    }
+    const auto nodes = [](const Board& x, const char* head) {
+      const std::string text = io::writeKicad(x);
+      size_t n = 0;
+      for (size_t at = 0; (at = text.find(std::string("\n\t(") + head, at)) != std::string::npos; ++at) ++n;
+      return n;
+    };
+    // A net renamed, with everything on it.
+    ASSERT_FALSE(b.tracks.empty());
+    const int net = b.tracks[0].net;
+    const auto pads = r::count(b.pads, net, &Pad::net), tracks = r::count(b.tracks, net, &Track::net), zones = r::count(b.zones, net, &Zone::net);
+    ASSERT_EQ(edit::renameNet(b, net, "RENAMED"), "");
+    // A pad given another net, one taken off its net.
+    int other = -1, off = -1;
+    for (int i = 0; i < int(b.pads.size()); ++i) {
+      if (b.pads[size_t(i)].net == net || b.pads[size_t(i)].net < 0) continue;
+      if (other < 0) other = i;
+      else if (off < 0) off = i;
+    }
+    ASSERT_GE(off, 0);
+    b.pads[size_t(other)].net = b.addNet("FRESH");
+    b.pads[size_t(off)].net = kNoNet;
+    const size_t had = b.zones.size(), hadNodes = nodes(b, "zone");
+    Zone z;
+    z.net = net;
+    z.layer = b.topCopper();
+    z.name = "NEW";
+    z.outline = {mm(1, 1), mm(5, 1), mm(5, 5)};
+    b.zones.push_back(z);
+    Graphic line;
+    line.a = mm(2, 2);
+    line.b = mm(3, 2);
+    line.width = mmToNm(0.1);
+    line.layer = b.findLayer("F.SilkS");
+    if (line.layer < 0) line.layer = b.findLayer("F.Silkscreen");
+    const size_t drawings = b.graphics.size();
+    if (line.layer >= 0) b.graphics.push_back(line);
+    auto c = again(b, "nets.kicad_pcb");
+    ASSERT_TRUE(c);
+    const int to = c->findNet("RENAMED");
+    ASSERT_GE(to, 0);
+    EXPECT_EQ(r::count(c->pads, to, &Pad::net), pads);
+    EXPECT_EQ(r::count(c->tracks, to, &Track::net), tracks);
+    EXPECT_EQ(r::count(c->zones, to, &Zone::net), zones + 1);
+    EXPECT_EQ(c->netName(c->pads[size_t(other)].net), "FRESH");
+    EXPECT_EQ(c->pads[size_t(off)].net, kNoNet);
+    EXPECT_EQ(c->junkRemoved.netless, 0);
+    ASSERT_EQ(c->zones.size(), had + 1);
+    EXPECT_EQ(nodes(b, "zone"), hadNodes + 1);
+    if (line.layer >= 0) EXPECT_EQ(c->graphics.size(), drawings + 1);
+    if (had == 0) continue;
+    // The first of the file's taken out, the last of them changed.
+    Board d = b;
+    d.zones.erase(d.zones.begin());
+    d.zones[had > 1 ? had - 2 : 0].priority = 7;
+    d.zones[had > 1 ? had - 2 : 0].name = "CHANGED";
+    auto e = again(d, "areas.kicad_pcb");
+    ASSERT_TRUE(e);
+    EXPECT_EQ(e->zones.size(), d.zones.size());
+    EXPECT_EQ(r::count(e->zones, 7, &Zone::priority), 1);
+    EXPECT_EQ(r::count(e->zones, std::string("CHANGED"), &Zone::name), 1);
+    d.zones.clear();
+    auto none = again(d, "none.kicad_pcb");
+    ASSERT_TRUE(none);
+    EXPECT_TRUE(none->zones.empty());
+  }
+}
+
+// Forms of KiCad's files met in the wild: arcs by an angle, areas on «F&B.Cu», rule areas, a hole off the middle of
+// its pad, «locked» as a word; blind vias are said to be so.
+TEST(Regress, KicadForms) {
+  const char* text = R"((kicad_pcb (version 20171130)
+  (layers (0 F.Cu signal) (1 In1.Cu signal) (2 In2.Cu signal) (31 B.Cu signal) (44 Edge.Cuts user))
+  (net 0 "") (net 1 GND) (net 2 A)
+  (module P (layer F.Cu) (at 10 10 90)
+    (pad 1 thru_hole oval (at 1 0 90) (size 3 1.5) (drill 0.8 (offset 0.5 0)) (layers *.Cu) (net 2 A)))
+  (gr_line (start 0 5) (end 0 25) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 5 0) (end 35 0) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 40 5) (end 40 25) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 5 30) (end 35 30) (layer Edge.Cuts) (width 0.1))
+  (gr_arc (start 5 5) (end 0 5) (angle 90) (layer Edge.Cuts) (width 0.1))
+  (gr_arc (start 35 5) (end 35 0) (angle 90) (layer Edge.Cuts) (width 0.1))
+  (gr_arc (start 35 25) (end 40 25) (angle 90) (layer Edge.Cuts) (width 0.1))
+  (gr_arc (start 5 25) (end 5 30) (angle 90) (layer Edge.Cuts) (width 0.1))
+  (segment locked (start 20 10) (end 30 10) (width 0.3) (layer F.Cu) (net 2))
+  (via blind (at 30 10) (size 0.6) (drill 0.3) (layers F.Cu In1.Cu) (net 2))
+  (zone (net 1) (net_name GND) (layers F&B.Cu) (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25)
+    (fill (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy 2 2) (xy 38 2) (xy 38 28) (xy 2 28))))
+  (zone (net 0) (net_name "") (layers F&B.Cu) (hatch edge 0.5) (name KEEP)
+    (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints not_allowed)) (polygon (pts (xy 4 20) (xy 8 20) (xy 8 24))))
+  (zone (net 0) (net_name "") (layers F.Cu) (hatch edge 0.5) (name NOPARTS)
+    (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints not_allowed)) (polygon (pts (xy 14 20) (xy 18 20) (xy 18 24))))
+))";
+  auto read = io::readKicad(text, "x.kicad_pcb");
+  ASSERT_TRUE(read) << read.error();
+  Board& b = **read;
+  ASSERT_EQ(b.outline.size(), 1u);
+  EXPECT_NEAR(std::abs(polygonArea(b.outline[0])) / 1e12, 40 * 30 - (4 - std::numbers::pi) * 25, 0.5);
+  EXPECT_TRUE(b.tracks[0].locked);
+  // The hole where the pad is said to be, the copper half a millimetre from it along the pad.
+  const Pad& p = b.pads[0];
+  EXPECT_LE((p.pos.v() - (mm(10, 10) + rotateBoard(mm(1, 0), 90))).len(), 1.0);
+  EXPECT_LE((p.shapeGeom().bbox().center() - (p.pos.v() + rotateBoard(mm(0.5, 0), 90))).len(), 3000.0);
+  ASSERT_EQ(b.zones.size(), 2u);
+  EXPECT_EQ(b.zones[0].layer, b.topCopper());
+  EXPECT_EQ(b.zones[1].layer, b.bottomCopper());
+  ASSERT_EQ(b.keepouts.size(), 1u);
+  EXPECT_EQ(b.keepouts[0].layers, (LayerMask(1) << b.topCopper()) | (LayerMask(1) << b.bottomCopper()));
+  // Written: the via blind, the rule area the program knows nothing of there; one area of the two changed by itself.
+  b.zones[1].priority = 3;
+  b.keepouts[0].vias = true;
+  const std::string out = io::writeKicad(b);
+  EXPECT_NE(out.find("(via blind"), std::string::npos);
+  EXPECT_NE(out.find("NOPARTS"), std::string::npos);
+  EXPECT_NE(out.find("KEEP"), std::string::npos);
+  auto back = io::readKicad(out, "y.kicad_pcb");
+  ASSERT_TRUE(back);
+  ASSERT_EQ((*back)->zones.size(), 2u);
+  EXPECT_EQ(r::count((*back)->zones, 3, &Zone::priority), 1);
+  ASSERT_EQ((*back)->keepouts.size(), 1u);
+  EXPECT_TRUE((*back)->keepouts[0].vias);
+  EXPECT_EQ((*back)->keepouts[0].layers, b.keepouts[0].layers);
+  EXPECT_EQ((*back)->vias[0].layers, b.vias[0].layers);
 }

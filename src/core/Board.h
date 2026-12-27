@@ -337,7 +337,8 @@ struct Zone {
   bool removeIslands = true;     // pieces with no copper of the net go
   double minIslandArea = 1e10;   // nm²: smaller pieces go (TopoR's 0.01 mm²)
   Coord minWidth = 0;            // 0 = fill default
-  int source = -1;               // P-CAD: which pour of the file (counted through it) the area was read from
+  // P-CAD: which pour of the file (counted through it) the area was read from; KiCad: which node (SourceDoc::zones).
+  int source = -1;
 };
 
 // «Запрет». A routing keepout keeps wires and/or vias off its copper layers — or only the pours («Металлизация»: a
@@ -351,6 +352,7 @@ struct Keepout {
   LayerMask layers = 0;            // routing: copper layers, 0 = all
   Side side = Side::None;          // placement: Top, Bottom, None = both sides
   std::vector<Graphic> shape;      // layer unused
+  int source = -1;                 // KiCad: the node of the file it was read from (SourceDoc::keepouts)
   bool onLayer(LayerId l) const { return role == Role::Route && (!layers || ((layers >> l) & 1)); }
   // Areas as polygons and circles, lines as zero-width capsules (arcs and unfilled circles in chords).
   std::vector<Shape> shapes() const;
@@ -648,8 +650,11 @@ struct SourceDoc {
   std::shared_ptr<sexpr::Node> tree;
   // KiCad: footprint node index (in tree children) for each component.
   std::vector<int> componentNodes;
-  // KiCad: zone node index (in tree children) for each model zone (multi-layer zones map many-to-one).
-  std::vector<int> zoneNodes;
+  // KiCad: the areas, keepouts and drawings of the board as they were read. Zone::source and Keepout::source are
+  // the index of the node (in tree children) each came from: several zones of one for an area on several layers.
+  std::vector<Zone> zones;
+  std::vector<Keepout> keepouts;
+  std::vector<std::pair<int, Graphic>> graphics;  // the node, the drawing
   // P-CAD: layer number of each board layer (-1 = none) and the file's default unit.
   std::vector<int> layerNums;
   double unitNm = 0;

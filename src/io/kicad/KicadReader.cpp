@@ -35,6 +35,14 @@ bool wildcardMatch(const std::string& pat, const std::string& s) {
   }
 }
 
+// Locked: «(locked yes)» of KiCad 8 and later, the word alone of 6 and 7 — a footprint's name is not it.
+bool isLocked(const Node& n, size_t from = 1) {
+  if (const Node* l = n.find("locked")) return l->arg(0) != "no";
+  for (size_t i = from; i < n.kids.size(); ++i)
+    if (!n.kids[i].isList && !n.kids[i].quoted && n.kids[i].text == "locked") return true;
+  return false;
+}
+
 struct Reader {
   Board& b;
   std::map<int, std::string> netCodes;  // old numeric net table
@@ -132,7 +140,8 @@ struct Reader {
         g.b = tr(xy(n.find("end")));
       } else {  // legacy: start = centre, end = arc start, (angle a)
         Vec2 c = xy(n.find("start")), s = xy(n.find("end"));
-        double sweep = n.find("angle") ? n.find("angle")->num(0) : 90;
+        // (its angle grows from x to y, y down: clockwise on the screen)
+        double sweep = -(n.find("angle") ? n.find("angle")->num(0) : 90);
         Vec2 m = c + rotateBoard(s - c, sweep / 2), e = c + rotateBoard(s - c, sweep);
         g.a = tr(s); g.m = tr(m); g.b = tr(e);
       }
@@ -190,6 +199,24 @@ struct Reader {
       if (oval) i = 1;
       p.drill = mm(d->num(i));
       p.drillH = oval ? mm(d->num(i + 1, d->num(i))) : 0;
+      // The hole off the middle of the copper: `at` is the hole, the copper lies `offset` from it. The pad stands
+      // where the hole does, its copper a polygon.
+      if (const Node* o = d->find("offset"); o && xy(o).len() > 1) {
+        Pad flat = p;
+        flat.pos = {};
+        flat.angle = 0;
+        std::vector<Vec2> poly = flat.shapeGeom().outline(2000);
+        for (Vec2& q : poly) q = q + xy(o);
+        if (poly.size() >= 3) {
+          BBox bb;
+          for (Vec2 q : poly) bb.add(q);
+          p.shape = {};
+          p.shape.kind = PadShapeKind::Polygon;
+          p.shape.w = Coord(std::llround(bb.width()));
+          p.shape.h = Coord(std::llround(bb.height()));
+          p.shape.poly = std::move(poly);
+        }
+      }
     }
     p.plated = type != "np_thru_hole";
     p.copper = layerMask(n.find("layers"));
@@ -212,7 +239,7 @@ struct Reader {
     }
     const Node* layer = n.find("layer");
     c.side = layer && layer->arg(0) == "B.Cu" ? Side::Bottom : Side::Top;
-    c.locked = n.find("locked") != nullptr || (n.arg(1) == "locked");
+    c.locked = isLocked(n, 2);
     for (auto* pr : n.findAll("property")) {
       if (pr->arg(0) == "Reference") c.ref = pr->arg(1);
       else if (pr->arg(0) == "Value") c.value = pr->arg(1);
@@ -248,7 +275,7 @@ struct Reader {
     t.layer = l ? b.findLayer(l->arg(0)) : b.topCopper();
     if (t.layer < 0) return;
     t.net = netOf(n.find("net"));
-    t.locked = n.find("locked") != nullptr;
+    t.locked = isLocked(n);
     b.tracks.push_back(t);
   }
 
@@ -270,7 +297,7 @@ struct Reader {
     }
     if (!v.layers) v.layers = b.allCopperMask();
     v.net = netOf(n.find("net"));
-    v.locked = n.find("locked") != nullptr;
+    v.locked = isLocked(n);
     b.vias.push_back(v);
   }
 
@@ -291,9 +318,13 @@ struct Reader {
     else if (const Node* ls = n.find("layers"))
       for (size_t i = 0; i < ls->argc(); ++i) names.push_back(ls->arg(i));
     for (auto& nm : names) {
-      if (nm == "*.Cu" || nm == "F&B.Cu") {
+      if (nm == "*.Cu") {
         k.layers = 0;
         break;
+      }
+      if (nm == "F&B.Cu") {
+        k.layers |= (LayerMask(1) << b.topCopper()) | (LayerMask(1) << b.bottomCopper());
+        continue;
       }
       if (LayerId l = b.findLayer(nm); l >= 0 && b.layers[l].kind == LayerKind::Copper) k.layers |= LayerMask(1) << l;
     }
@@ -320,7 +351,17 @@ struct Reader {
     std::vector<LayerId> layers;
     if (l) layers.push_back(b.findLayer(l->arg(0)));
     else if (const Node* ls = n.find("layers"))
-      for (size_t i = 0; i < ls->argc(); ++i) layers.push_back(b.findLayer(ls->arg(i)));
+      for (size_t i = 0; i < ls->argc(); ++i) {
+        const std::string& nm = ls->arg(i);
+        std::vector<LayerId> of{b.findLayer(nm)};
+        if (nm == "*.Cu") {
+          const auto cu = b.copperLayers();
+          of.assign(cu.begin(), cu.end());
+        }
+        if (nm == "F&B.Cu") of = {b.topCopper(), b.bottomCopper()};
+        for (LayerId x : of)
+          if (!r::contains(layers, x)) layers.push_back(x);
+      }
     if (const Node* cp = n.find("connect_pads")) {
       if (const Node* c = cp->find("clearance")) z.clearance = mm(c->num(0));
       const std::string& mode = cp->arg(0);
@@ -466,13 +507,17 @@ Result<BoardPtr> readKicad(const std::string& text, const std::string& path) {
     else if (h == "arc") r.readTrack(n, true);
     else if (h == "via") r.readVia(n);
     else if (h == "zone") {
-      size_t before = b->zones.size();
+      const size_t zones = b->zones.size(), keepouts = b->keepouts.size();
       r.readZone(n);
-      for (size_t z = before; z < b->zones.size(); ++z) src->zoneNodes.push_back(int(k));
+      for (size_t z = zones; z < b->zones.size(); ++z) b->zones[z].source = int(k);
+      for (size_t z = keepouts; z < b->keepouts.size(); ++z) b->keepouts[z].source = int(k);
     }
     else if (h.rfind("gr_", 0) == 0 && h != "gr_text") {
       Graphic g;
-      if (r.readGraphic(n, {}, 0, g)) b->graphics.push_back(g);
+      if (r.readGraphic(n, {}, 0, g)) {
+        b->graphics.push_back(g);
+        src->graphics.push_back({int(k), g});
+      }
     }
   }
   r.readProject(path);
@@ -483,6 +528,8 @@ Result<BoardPtr> readKicad(const std::string& text, const std::string& path) {
   b->rebuildNetIndex();
   // A zone's clearance in KiCad is the larger of its own and its net class's.
   for (Zone& z : b->zones) z.useClearance = z.clearance > b->clearance(z.net, z.layer);
+  src->zones = b->zones;
+  src->keepouts = b->keepouts;
   return b;
 }
 

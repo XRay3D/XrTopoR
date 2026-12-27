@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <boost/json.hpp>
 #include <cmath>
+#include <map>
+#include <set>
 
 #include "core/ZoneFill.h"
 #include "io/BoardIO.h"
@@ -87,6 +89,8 @@ void appendRouting(const Board& b, const NetStyle& st, Node& root) {
     for (LayerId l : cu)
       if (v.onLayer(l)) { if (first < 0) first = l; last = l; }
     if (first < 0) { first = b.topCopper(); last = b.bottomCopper(); }
+    // Not through the whole board: said by the word (without it KiCad drills the via through).
+    if (first != b.topCopper() || last != b.bottomCopper()) n.kids.insert(n.kids.begin() + 1, Node::atom("blind"));
     ls.addAtom(b.layers[first].name, true);
     ls.addAtom(b.layers[last].name, true);
     n.add(std::move(ls));
@@ -96,53 +100,55 @@ void appendRouting(const Board& b, const NetStyle& st, Node& root) {
   }
 }
 
-void appendZones(const Board& b, const NetStyle& st, Node& root) {
-  for (size_t zi = 0; zi < b.zones.size(); ++zi) {
-    const Zone& z = b.zones[zi];
-    // (A stripe of copper: KiCad's areas are polygons — the stripe's contour.)
-    const Polyline outline = z.open() ? zoneContour(z) : z.outline;
-    if (outline.size() < 3) continue;
-    Node n = Node::list("zone");
-    n.add(netNode(b, st, z.net));
-    n.add(strNode("net_name", z.net >= 0 ? b.nets[z.net].name : ""));
-    n.add(strNode("layer", b.layers[z.layer].name));
-    n.add(strNode("uuid", uuidFor(zi, 5)));
-    if (!z.name.empty()) n.add(strNode("name", z.name));
-    Node hatch = Node::list("hatch");
-    hatch.addAtom("edge");
-    hatch.addAtom("0.5");
-    n.add(std::move(hatch));
-    if (z.priority > 0) {
-      Node pr = Node::list("priority");
-      pr.addAtom(std::to_string(z.priority));
-      n.add(std::move(pr));
-    }
-    Node cp = Node::list("connect_pads");
-    if (z.pads.connection == PadConnection::Solid) cp.addAtom("yes");
-    else if (z.pads.connection == PadConnection::None) cp.addAtom("no");
-    cp.add(numNode("clearance", double(b.zoneClearance(z))));
-    n.add(std::move(cp));
-    n.add(numNode("min_thickness", double(z.minWidth > 0 ? z.minWidth : mmToNm(0.2))));
-    Node fill = Node::list("fill");
-    fill.addAtom("yes");
-    fill.add(numNode("thermal_gap", double(z.pads.gap > 0 ? z.pads.gap : mmToNm(0.5))));
-    fill.add(numNode("thermal_bridge_width", double(z.pads.spoke > 0 ? z.pads.spoke : mmToNm(0.5))));
-    n.add(std::move(fill));
-    Node poly = Node::list("polygon");
-    Node pts = Node::list("pts");
-    for (auto& p : outline) pts.add(xyNode("xy", p));
-    poly.add(std::move(pts));
-    n.add(std::move(poly));
-    for (auto& f : z.filled) {
-      Node fp = Node::list("filled_polygon");
-      fp.add(strNode("layer", b.layers[z.layer].name));
-      Node fpts = Node::list("pts");
-      for (auto& p : f) fpts.add(xyNode("xy", p));
-      fp.add(std::move(fpts));
-      n.add(std::move(fp));
-    }
-    root.add(std::move(n));
+void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi) {
+  const Zone& z = b.zones[zi];
+  // (A stripe of copper: KiCad's areas are polygons — the stripe's contour.)
+  const Polyline outline = z.open() ? zoneContour(z) : z.outline;
+  if (outline.size() < 3) return;
+  Node n = Node::list("zone");
+  n.add(netNode(b, st, z.net));
+  n.add(strNode("net_name", z.net >= 0 ? b.nets[z.net].name : ""));
+  n.add(strNode("layer", b.layers[z.layer].name));
+  n.add(strNode("uuid", uuidFor(zi, 5)));
+  if (!z.name.empty()) n.add(strNode("name", z.name));
+  Node hatch = Node::list("hatch");
+  hatch.addAtom("edge");
+  hatch.addAtom("0.5");
+  n.add(std::move(hatch));
+  if (z.priority > 0) {
+    Node pr = Node::list("priority");
+    pr.addAtom(std::to_string(z.priority));
+    n.add(std::move(pr));
   }
+  Node cp = Node::list("connect_pads");
+  if (z.pads.connection == PadConnection::Solid) cp.addAtom("yes");
+  else if (z.pads.connection == PadConnection::None) cp.addAtom("no");
+  cp.add(numNode("clearance", double(b.zoneClearance(z))));
+  n.add(std::move(cp));
+  n.add(numNode("min_thickness", double(z.minWidth > 0 ? z.minWidth : mmToNm(0.2))));
+  Node fill = Node::list("fill");
+  fill.addAtom("yes");
+  fill.add(numNode("thermal_gap", double(z.pads.gap > 0 ? z.pads.gap : mmToNm(0.5))));
+  fill.add(numNode("thermal_bridge_width", double(z.pads.spoke > 0 ? z.pads.spoke : mmToNm(0.5))));
+  n.add(std::move(fill));
+  Node poly = Node::list("polygon");
+  Node pts = Node::list("pts");
+  for (auto& p : outline) pts.add(xyNode("xy", p));
+  poly.add(std::move(pts));
+  n.add(std::move(poly));
+  for (auto& f : z.filled) {
+    Node fp = Node::list("filled_polygon");
+    fp.add(strNode("layer", b.layers[z.layer].name));
+    Node fpts = Node::list("pts");
+    for (auto& p : f) fpts.add(xyNode("xy", p));
+    fp.add(std::move(fpts));
+    n.add(std::move(fp));
+  }
+  root.add(std::move(n));
+}
+
+void appendZones(const Board& b, const NetStyle& st, Node& root) {
+  for (size_t zi = 0; zi < b.zones.size(); ++zi) appendZone(b, st, root, zi);
 }
 
 void setAt(Node& at, Vec2 p, double angle, bool withAngle) {
@@ -200,10 +206,10 @@ void flipFootprint(Node& fp) {
   }
 }
 
-// Routing keepouts as KiCad rule areas; KiCad has areas only, so keepout lines are left out.
-void appendKeepouts(const Board& b, Node& root) {
-  for (const Keepout& k : b.keepouts) {
-    if (k.role != Keepout::Role::Route) continue;
+// A routing keepout as KiCad rule areas; KiCad has areas only, so keepout lines are left out.
+void appendKeepout(const Board& b, const Keepout& k, Node& root) {
+  {
+    if (k.role != Keepout::Role::Route) return;
     for (auto& s : k.shapes()) {
       if (s.kind == Shape::Kind::Segment) continue;
       Node z = Node::list("zone");
@@ -242,6 +248,107 @@ void appendKeepouts(const Board& b, Node& root) {
   }
 }
 
+void appendKeepouts(const Board& b, Node& root) {
+  for (const Keepout& k : b.keepouts) appendKeepout(b, k, root);
+}
+
+Node graphicNode(const Board& b, const Graphic& g, const char* prefix, Vec2 origin, double angle);
+
+// The one node of the name in `n` replaced by `with`, or `with` added.
+void put(Node& n, Node with) {
+  if (Node* had = n.find(with.head())) *had = std::move(with);
+  else n.add(std::move(with));
+}
+void take(Node& n, const char* head) {
+  std::erase_if(n.kids, [&](const Node& k) { return k.is(head); });
+}
+
+Node pointsNode(const Polyline& pts) {
+  Node n = Node::list("pts");
+  for (Vec2 p : pts) n.add(xyNode("xy", p));
+  return n;
+}
+
+// The name of the net a node of the file is of: «(net "GND")», «(net 3 "GND")» or, by the table, «(net 3)».
+std::string netOfFile(const Node& item, const std::map<std::string, int>& codes) {
+  const Node* n = item.find("net");
+  if (!n) return {};
+  if (n->argc() >= 2) return n->arg(1);
+  if (codes.empty() || n->argc() < 1 || n->kids[1].quoted) return n->arg(0);
+  const auto it = r::find_if(codes, [code = int(n->num(0))](const auto& x) { return x.second == code; });
+  return it != codes.end() ? it->first : std::string();
+}
+
+// Whether two areas say the same of what KiCad keeps, the layer and the pour apart.
+bool sameArea(const Zone& x, const Zone& y) {
+  return x.net == y.net && x.name == y.name && x.outline == y.outline && x.shape == y.shape && x.priority == y.priority &&
+         (x.useClearance ? x.clearance : 0) == (y.useClearance ? y.clearance : 0) && x.pads == y.pads && x.minWidth == y.minWidth;
+}
+
+// The file's area as it is now: `now`, all alike but the layer and the pour, `was` the area as read. What the editor
+// has not changed stays as the file says it, with all the program knows nothing of.
+Node patchedZone(const Board& b, const NetStyle& st, Node n, const std::vector<const Zone*>& now, const Zone& was, const std::set<LayerId>& wasLayers,
+                 const std::string& wasNet) {
+  const Zone& z = *now.front();
+  std::set<LayerId> layers;
+  for (const Zone* x : now) layers.insert(x->layer);
+  if (layers != wasLayers) {
+    take(n, "layer");
+    take(n, "layers");
+    Node l = Node::list(layers.size() == 1 ? "layer" : "layers");
+    for (LayerId x : layers) l.addAtom(b.layers[size_t(x)].name, true);
+    n.kids.insert(n.kids.begin() + 1, std::move(l));
+  }
+  if (const std::string net = z.net >= 0 ? b.netName(z.net) : std::string(); net != wasNet) {
+    put(n, netNode(b, st, z.net));
+    if (st.numeric || n.find("net_name")) put(n, strNode("net_name", net));
+  }
+  if (z.name != was.name) {
+    if (z.name.empty()) take(n, "name");
+    else put(n, strNode("name", z.name));
+  }
+  if (z.priority != was.priority) {
+    Node pr = Node::list("priority");
+    pr.addAtom(std::to_string(std::max(0, z.priority)));
+    put(n, std::move(pr));
+  }
+  const Coord own = z.useClearance ? z.clearance : 0;
+  if (own != (was.useClearance ? was.clearance : 0) || z.pads.connection != was.pads.connection) {
+    Node* cp = n.find("connect_pads");
+    if (!cp) cp = &n.add(Node::list("connect_pads"));
+    if (z.pads.connection != was.pads.connection) {
+      std::erase_if(cp->kids, [&](const Node& k) { return !k.isList && k.text != "connect_pads"; });
+      if (z.pads.connection != PadConnection::Thermal) cp->kids.insert(cp->kids.begin() + 1, Node::atom(z.pads.connection == PadConnection::Solid ? "yes" : "no"));
+    }
+    if (own != (was.useClearance ? was.clearance : 0)) put(*cp, numNode("clearance", double(own)));
+  }
+  if (z.minWidth != was.minWidth) put(n, numNode("min_thickness", double(z.minWidth > 0 ? z.minWidth : mmToNm(0.2))));
+  const bool filled = r::any_of(now, [](const Zone* x) { return !x->filled.empty(); });
+  if (Node* fill = n.find("fill"); fill || filled || z.pads.gap != was.pads.gap || z.pads.spoke != was.pads.spoke) {
+    if (!fill) fill = &n.add(Node::list("fill"));
+    if (filled && fill->arg(0) != "yes") fill->kids.insert(fill->kids.begin() + 1, Node::atom("yes"));
+    if (z.pads.gap != was.pads.gap) put(*fill, numNode("thermal_gap", double(z.pads.gap > 0 ? z.pads.gap : mmToNm(0.5))));
+    if (z.pads.spoke != was.pads.spoke) put(*fill, numNode("thermal_bridge_width", double(z.pads.spoke > 0 ? z.pads.spoke : mmToNm(0.5))));
+  }
+  if (z.outline != was.outline || z.shape != was.shape) {
+    take(n, "polygon");
+    Node poly = Node::list("polygon");
+    poly.add(pointsNode(z.open() ? zoneContour(z) : z.outline));
+    n.add(std::move(poly));
+  }
+  // The pour is written from the model: poured anew, or cleared (KiCad refills it).
+  take(n, "filled_polygon");
+  take(n, "fill_segments");
+  for (const Zone* x : now)
+    for (const auto& f : x->filled) {
+      Node fp = Node::list("filled_polygon");
+      fp.add(strNode("layer", b.layers[size_t(x->layer)].name));
+      fp.add(pointsNode(f));
+      n.add(std::move(fp));
+    }
+  return n;
+}
+
 std::string patchSource(const Board& b) {
   Node tree = *b.source->tree;
   Node& root = tree.kids[0];
@@ -251,6 +358,14 @@ std::string patchSource(const Board& b) {
       st.numeric = true;
       st.codes[n->arg(1)] = int(n->num(0));
     }
+  const std::map<std::string, int> netsOfFile = st.codes;
+  int lastCode = 0;
+  for (auto& [name, code] : st.codes) lastCode = std::max(lastCode, code);
+  if (st.numeric)
+    for (const Net& n : b.nets)  // (new and renamed ones)
+      if (st.codes.try_emplace(n.name, lastCode + 1).second) ++lastCode;
+  std::set<int> dead;  // the nodes taken out at the end: the others keep their numbers till then
+  std::vector<Node> added;
   // Update placement of footprints we know about.
   for (size_t ci = 0; ci < b.components.size() && ci < b.source->componentNodes.size(); ++ci) {
     Node& fp = root.kids[b.source->componentNodes[ci]];
@@ -283,27 +398,117 @@ std::string patchSource(const Board& b) {
       if (!k.is("pad") || pi >= c.pads.size()) continue;
       const Pad& p = b.pads[c.pads[pi++]];
       if (Node* at = k.find("at")) setAt(*at, p.localPos.v(), p.angle, true);
-      // Net reassignment is not edited in stage 1; keep the original (net ...) node.
+      // Its net, when it is another now (given anew, renamed, taken out).
+      if (const std::string now = p.net >= 0 ? b.netName(p.net) : std::string(); now != netOfFile(k, netsOfFile)) {
+        if (now.empty()) take(k, "net");
+        else put(k, netNode(b, st, p.net, true));
+      }
+    }
+    // The designator and the value, where they were edited.
+    for (Node& k : fp.kids)
+      if ((k.is("property") || k.is("fp_text")) && k.kids.size() > 2 && !k.kids[2].isList) {
+        const std::string& of = k.kids[1].text;
+        if ((of == "Reference" || of == "reference") && !c.ref.empty() && k.kids[2].text != c.ref) k.kids[2] = Node::atom(c.ref, true);
+        if ((of == "Value" || of == "value") && !c.value.empty() && k.kids[2].text != c.value) k.kids[2] = Node::atom(c.value, true);
+      }
+  }
+  // The areas: each node of the file with the zones left of it. Those changed alike stay one node; a layer of an
+  // area on several that was changed by itself is an area of its own from now on.
+  const SourceDoc& src = *b.source;
+  std::map<int, std::vector<const Zone*>> wasOf, nowOf;
+  for (const Zone& z : src.zones) wasOf[z.source].push_back(&z);
+  for (size_t zi = 0; zi < b.zones.size(); ++zi) {
+    if (wasOf.contains(b.zones[zi].source)) nowOf[b.zones[zi].source].push_back(&b.zones[zi]);
+    else {
+      Node made = Node::list("");
+      appendZone(b, st, made, zi);
+      for (size_t k = 1; k < made.kids.size(); ++k) added.push_back(std::move(made.kids[k]));
     }
   }
-  // Zone fills cleared in the model (e.g. by the router) must be dropped so KiCad refills them.
-  // Zone fills are written from the model (refilled or cleared), replacing what the file had.
-  for (auto& k : root.kids)
-    if (k.is("zone")) std::erase_if(k.kids, [](const Node& n) { return n.is("filled_polygon"); });
-  for (size_t zi = 0; zi < b.zones.size() && zi < b.source->zoneNodes.size(); ++zi) {
-    Node& zn = root.kids[b.source->zoneNodes[zi]];
-    for (auto& f : b.zones[zi].filled) {
-      Node fp = Node::list("filled_polygon");
-      fp.add(strNode("layer", b.layers[b.zones[zi].layer].name));
-      Node pts = Node::list("pts");
-      for (auto& p : f) pts.add(xyNode("xy", p));
-      fp.add(std::move(pts));
-      zn.add(std::move(fp));
+  size_t split = 0;
+  for (auto& [node, was] : wasOf) {
+    auto it = nowOf.find(node);
+    if (it == nowOf.end()) {
+      dead.insert(node);
+      continue;
+    }
+    std::set<LayerId> layers;
+    for (const Zone* z : was) layers.insert(z->layer);
+    std::vector<std::vector<const Zone*>> alike;
+    for (const Zone* z : it->second) {
+      auto same = r::find_if(alike, [&](const auto& list) { return sameArea(*list.front(), *z) && r::none_of(list, [&](const Zone* x) { return x->layer == z->layer; }); });
+      if (same != alike.end()) same->push_back(z);
+      else alike.push_back({z});
+    }
+    const Node file = root.kids[size_t(node)];
+    for (size_t i = 0; i < alike.size(); ++i) {
+      Node n = patchedZone(b, st, file, alike[i], *was.front(), layers, netOfFile(file, netsOfFile));
+      if (i == 0) {
+        root.kids[size_t(node)] = std::move(n);
+        continue;
+      }
+      if (n.find("uuid") || n.find("tstamp")) put(n, strNode(n.find("uuid") ? "uuid" : "tstamp", uuidFor(split++, 6)));
+      added.push_back(std::move(n));
     }
   }
-  // Keepout rule areas are written again from the model.
-  std::erase_if(root.kids, [](const Node& n) { return n.is("zone") && n.find("keepout"); });
-  appendKeepouts(b, root);
+  // The rule areas: those not changed stay as they are (with what the program does not keep: footprints, pads, the
+  // name), and so do those that forbid nothing it knows; the changed ones are written from the model.
+  for (const Keepout& k : src.keepouts)
+    if (r::find(b.keepouts, k) == b.keepouts.end()) dead.insert(k.source);
+  for (const Keepout& k : b.keepouts) {
+    if (r::find(src.keepouts, k) != src.keepouts.end()) continue;
+    Node made = Node::list("");
+    appendKeepout(b, k, made);
+    const Node* file = k.source > 0 && r::contains(src.keepouts, k.source, &Keepout::source) ? &root.kids[size_t(k.source)] : nullptr;
+    for (size_t i = 1; i < made.kids.size(); ++i) {
+      if (Node& n = made.kids[i]; file && i == 1) {
+        // What it says of the pads and the footprints, its name.
+        if (Node* ko = n.find("keepout"))
+          if (const Node* had = file->find("keepout"))
+            for (const char* what : {"pads", "footprints"})
+              if (const Node* x = had->find(what)) put(*ko, *x);
+        for (const char* what : {"name", "locked", "placement"})
+          if (const Node* x = file->find(what)) put(n, *x);
+      }
+      added.push_back(std::move(made.kids[i]));
+    }
+  }
+  // The drawings of the board (its outline among them): those that are there no more go, the new ones are added.
+  std::vector<char> taken(b.graphics.size(), 0);
+  for (auto& [node, g] : src.graphics) {
+    size_t i = 0;
+    while (i < b.graphics.size() && (taken[i] || !(b.graphics[i] == g))) ++i;
+    if (i < b.graphics.size()) taken[i] = 1;
+    else dead.insert(node);
+  }
+  for (size_t i = 0; i < b.graphics.size(); ++i)
+    if (!taken[i] && b.graphics[i].layer >= 0) added.push_back(graphicNode(b, b.graphics[i], "gr_", {}, 0));
+  // The nets of the table no longer in the design go, the new ones come after the others.
+  if (st.numeric) {
+    size_t last = 0;
+    for (size_t k = 0; k < root.kids.size(); ++k)
+      if (const Node& n = root.kids[k]; n.is("net") && n.argc() >= 2) {
+        last = k;
+        if (!n.arg(1).empty() && !r::contains(b.nets, n.arg(1), &Net::name)) dead.insert(int(k));
+      }
+    std::vector<Node> fresh;
+    for (const Net& n : b.nets)
+      if (!netsOfFile.contains(n.name)) {
+        Node x = Node::list("net");
+        x.addAtom(std::to_string(st.codes.at(n.name)));
+        x.addAtom(n.name, true);
+        fresh.push_back(std::move(x));
+      }
+    std::vector<Node> kids;
+    for (size_t k = 0; k < root.kids.size(); ++k) {
+      if (!dead.contains(int(k))) kids.push_back(std::move(root.kids[k]));
+      if (k == last) r::move(fresh, std::back_inserter(kids));
+    }
+    root.kids = std::move(kids);
+  } else {
+    for (int k : dead | v::reverse) root.kids.erase(root.kids.begin() + k);
+  }
+  for (Node& n : added) root.add(std::move(n));
   // Replace routing.
   std::erase_if(root.kids, [](const Node& n) { return n.is("segment") || n.is("arc") || n.is("via"); });
   appendRouting(b, st, root);

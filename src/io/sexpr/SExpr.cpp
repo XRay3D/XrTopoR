@@ -77,6 +77,7 @@ struct Parser {
         switch (n) {
           case 'n': out += '\n'; break;
           case 't': out += '\t'; break;
+          case 'r': out += '\r'; break;
           case '\\': out += '\\'; break;
           case '"': out += '"'; break;
           default: out += '\\'; out += n; break;
@@ -151,6 +152,7 @@ std::string quote(const std::string& s) {
   for (char c : s) {
     if (c == '"' || c == '\\') out += '\\';
     if (c == '\n') { out += "\\n"; continue; }
+    if (c == '\r') { out += "\\r"; continue; }
     out += c;
   }
   out += '"';
