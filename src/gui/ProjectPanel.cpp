@@ -302,10 +302,17 @@ void ProjectPanel::deleteFromDisk(const QString& path) {
     QMessageBox::warning(this, tr("Удалить с диска"), tr("Файл открыт в редакторе."));
     return;
   }
-  if (QMessageBox::question(this, tr("Удалить с диска"), tr("Удалить файл «%1» с диска?").arg(QFileInfo(path).fileName())) !=
-      QMessageBox::Yes)
-    return;
-  QFile::remove(path);
+  QString what = tr("Удалить файл «%1» с диска?").arg(QFileInfo(path).fileName());
+  if (const QStringList beside = filesBeside(path); !beside.isEmpty()) {
+    QStringList names;
+    for (const QString& f : beside) names << QFileInfo(f).fileName();
+    what += "\n\n" + tr("С ним будут удалены: %1.").arg(names.join(", "));
+  }
+  if (QMessageBox::question(this, tr("Удалить с диска"), what) != QMessageBox::Yes) return;
+  if (!QFile::remove(path) || !removeBeside(path)) {
+    QMessageBox::warning(this, tr("Удалить с диска"), tr("Не удалось удалить файл."));
+    if (QFileInfo::exists(path)) return;
+  }
   if (project_) {
     project_->remove(path);
     emit projectEdited();
@@ -323,6 +330,8 @@ void ProjectPanel::renameFile(const QString& path) {
     QMessageBox::warning(this, tr("Переименовать"), tr("Не удалось переименовать файл."));
     return;
   }
+  if (!renameBeside(path, target))
+    QMessageBox::warning(this, tr("Переименовать"), tr("Файл переименован, а файлы программы рядом с ним (правила и сигналы, модель) — не все."));
   if (doc_->hasBoard() && doc_->path() == path) doc_->setPath(target);
   if (project_) {
     project_->rename(path, target);

@@ -812,7 +812,7 @@ TEST(Gui, UnsavedWorkRecoveredAfterACrash) {
   QTemporaryDir dir, stash;
   const QString file = dir.filePath("Arcs.fst");
   ASSERT_TRUE(QFile::copy(QString::fromStdString(data("topor/Example_04/Arcs_master_f5f7.fst")), file));
-  const QString folder = Recovery::folderOf(file), copy = folder + "/Arcs.fst";
+  const QString folder = Recovery::folderOf(file), copies = folder + "/copy", copy = copies + "/Arcs.fst";
   size_t vias = 0;
   {
     MainWindow w;
@@ -834,15 +834,15 @@ TEST(Gui, UnsavedWorkRecoveredAfterACrash) {
     Recovery second(&other);
     EXPECT_TRUE(second.leftOver(file).isEmpty());
     // What a crash would leave.
-    for (const QFileInfo& f : QDir(folder).entryInfoList(QDir::Files))
-      if (f.fileName() != "lock") ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), stash.filePath(f.fileName())));
+    for (const QFileInfo& f : QDir(copies).entryInfoList(QDir::Files))
+      ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), stash.filePath(f.fileName())));
   }
   EXPECT_FALSE(QFileInfo::exists(folder)) << "a normal end takes the copy away";
   auto crash = [&] {
-    QDir().mkpath(folder);
+    QDir().mkpath(copies);
     for (const QFileInfo& f : QDir(stash.path()).entryInfoList(QDir::Files)) {
-      QFile::remove(folder + "/" + f.fileName());
-      ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), folder + "/" + f.fileName()));
+      QFile::remove(copies + "/" + f.fileName());
+      ASSERT_TRUE(QFile::copy(f.absoluteFilePath(), copies + "/" + f.fileName()));
     }
     QFile c(copy);
     ASSERT_TRUE(c.open(QIODevice::ReadWrite));
@@ -885,8 +885,23 @@ TEST(Gui, UnsavedWorkRecoveredAfterACrash) {
     EXPECT_TRUE(w.document()->undoStack()->isClean());
     EXPECT_FALSE(QFileInfo::exists(copy));
   }
-  // «Нет»: the file as it is, the copy gone.
+  // «Отмена» (Esc): nothing is opened, the copy stays and is offered again.
   crash();
+  {
+    MainWindow w;
+    answer(QMessageBox::Cancel);
+    EXPECT_FALSE(w.openFile(file));
+    EXPECT_FALSE(w.document()->hasBoard());
+    EXPECT_TRUE(QFileInfo::exists(copy));
+    QTimer::singleShot(0, [] {
+      auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+      ASSERT_TRUE(box);
+      QTest::keyClick(box, Qt::Key_Escape);
+    });
+    EXPECT_FALSE(w.openFile(file));
+  }
+  EXPECT_TRUE(QFileInfo::exists(copy));
+  // «Нет»: the file as it is, the copy gone.
   {
     MainWindow w;
     answer(QMessageBox::No);
@@ -895,6 +910,168 @@ TEST(Gui, UnsavedWorkRecoveredAfterACrash) {
     EXPECT_TRUE(w.document()->undoStack()->isClean());
     EXPECT_FALSE(QFileInfo::exists(copy));
   }
+}
+
+namespace {
+
+// A design of its own folder, with a crash's copy of it when asked.
+struct RecoveryFixture {
+  App& a = app();  // (first: the copies lie beside the tests' settings, not the user's)
+  QTemporaryDir dir;
+  QString file = dir.filePath("a.fst"), folder = Recovery::folderOf(file), copy = folder + "/copy/a.fst";
+  RecoveryFixture() {
+    QFile::copy(QString::fromStdString(data("topor/Example_04/Arcs_master_f5f7.fst")), file);
+  }
+  void crash() {
+    QDir().mkpath(folder + "/copy");
+    ASSERT_TRUE(QFile::copy(file, copy));
+    QFile c(copy);
+    ASSERT_TRUE(c.open(QIODevice::ReadWrite));
+    c.setFileTime(QFileInfo(file).lastModified().addSecs(60), QFileDevice::FileModificationTime);
+  }
+  void open(Document& doc) const {
+    auto b = io::loadBoard(file.toStdString());
+    ASSERT_TRUE(b);
+    doc.setBoard(std::move(*b), file);
+  }
+  static void edit(Document& doc) {
+    auto was = doc.beginEdit();
+    doc.board()->vias.pop_back();
+    doc.commitEdit(was, "via");
+  }
+};
+
+}  // namespace
+
+// «Сохранить как», the open file renamed: the copy goes by the new path from then on.
+TEST(Gui, RecoveryFollowsThePath) {
+  RecoveryFixture f;
+  const QString other = f.dir.filePath("b.fst"), copy = Recovery::folderOf(other) + "/copy/b.fst";
+  MainWindow w;
+  ASSERT_TRUE(w.openFile(f.file));
+  ASSERT_TRUE(w.saveAs(other));
+  f.edit(*w.document());
+  QSignalSpy written(w.recovery(), &Recovery::written);
+  w.recovery()->writeNow();
+  ASSERT_TRUE(written.wait(20000));
+  EXPECT_EQ(written[0][0].toString(), copy);
+  EXPECT_TRUE(QFileInfo::exists(copy));
+  EXPECT_FALSE(QFileInfo::exists(f.folder));
+}
+
+// A copy nobody was asked about (the design opened by an MCP client) outlives the session, its copies and the file
+// saved since, and is offered to the user; asked again after an opening that failed.
+TEST(Gui, RecoveryKeepsWhatWasNotOffered) {
+  RecoveryFixture f;
+  f.crash();
+  {
+    Document doc;
+    Recovery r(&doc);
+    f.open(doc);
+    f.edit(doc);
+    QSignalSpy written(&r, &Recovery::written);
+    r.writeNow();
+    ASSERT_TRUE(written.wait(20000));
+    EXPECT_TRUE(QFileInfo::exists(f.copy)) << "the session's own";
+    doc.undoStack()->setClean();
+    EXPECT_FALSE(QFileInfo::exists(f.copy));
+  }
+  {  // (saved since: newer than the copy)
+    QFile c(f.file);
+    ASSERT_TRUE(c.open(QIODevice::ReadWrite));
+    c.setFileTime(QDateTime::currentDateTime().addSecs(600), QFileDevice::FileModificationTime);
+  }
+  Document doc;
+  Recovery r(&doc);
+  const QString kept = r.leftOver(f.file);
+  ASSERT_FALSE(kept.isEmpty());
+  EXPECT_EQ(r.leftOver(f.file), kept) << "asked again";
+  r.letGo();
+  EXPECT_EQ(r.leftOver(f.file), kept) << "the opening failed";
+  // Taken: this session's copy, until saved.
+  r.take(kept);
+  f.open(doc);
+  EXPECT_FALSE(QFileInfo::exists(kept));
+  EXPECT_TRUE(QFileInfo::exists(f.copy));
+  doc.undoStack()->resetClean();
+  doc.undoStack()->setClean();
+  EXPECT_FALSE(QFileInfo::exists(f.copy));
+}
+
+// A copy taken while something is dragged has no model (it is of the board before); one that cannot take the place of
+// the copy before leaves that.
+TEST(Gui, RecoveryCopyIsWhole) {
+  RecoveryFixture f;
+  Document doc;
+  Recovery r(&doc);
+  f.open(doc);
+  doc.topology();
+  f.edit(doc);
+  doc.topology();
+  QSignalSpy written(&r, &Recovery::written);
+  r.writeNow();
+  ASSERT_TRUE(written.wait(20000));
+  const QString model = QString::fromStdString(topo::sidecarPath(f.copy.toStdString()));
+  EXPECT_TRUE(QFileInfo::exists(model));
+  const size_t vias = doc.board()->vias.size();
+  auto was = doc.beginEdit();
+  edit::Fragment via;
+  via.vias = {0};
+  edit::Motion m;
+  m.shift = {3 * kNmPerMm, 0};
+  edit::move(*doc.board(), via, m);
+  doc.invalidate();  // (as a drag does)
+  r.writeNow();
+  ASSERT_TRUE(written.wait(20000));
+  EXPECT_FALSE(QFileInfo::exists(model));
+  was.apply(*doc.board());
+  doc.invalidate();
+  f.edit(doc);
+  // The folder the copy is put away into is in the way, and stays.
+  const QString previous = f.folder + "/previous";
+  ASSERT_TRUE(QDir().mkpath(previous + "/x"));
+  QFile::setPermissions(previous, QFile::ReadOwner | QFile::ExeOwner);
+  if (QDir().rmdir(previous + "/x")) GTEST_SKIP() << "permissions mean nothing here (root)";
+  r.writeNow();
+  ASSERT_TRUE(QTest::qWaitFor([&] { return !r.writing(); }, 20000));
+  EXPECT_EQ(written.size(), 2);
+  auto kept = io::loadBoard(f.copy.toStdString());
+  ASSERT_TRUE(kept) << kept.error();
+  EXPECT_EQ((*kept)->vias.size(), vias);
+  QFile::setPermissions(previous, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+  r.writeNow();
+  ASSERT_TRUE(written.wait(20000));
+  kept = io::loadBoard(f.copy.toStdString());
+  ASSERT_TRUE(kept) << kept.error();
+  EXPECT_EQ((*kept)->vias.size(), vias - 1);
+}
+
+// The program's files beside a design go with it; one left of another design under the new name is put aside.
+TEST(Gui, FilesBesideADesignGoWithIt) {
+  app();
+  QTemporaryDir dir;
+  auto write = [&](const QString& name, const char* text) {
+    QFile f(dir.filePath(name));
+    ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+    f.write(text);
+  };
+  auto read = [&](const QString& name) {
+    QFile f(dir.filePath(name));
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+  };
+  write("a.kicad_pcb.xrdesign", "rules");
+  write("a.kicad_pcb.xrtopo", "model");
+  write("b.kicad_pcb.xrdesign", "stale");
+  EXPECT_TRUE(renameBeside(dir.filePath("a.kicad_pcb"), dir.filePath("b.kicad_pcb")));
+  EXPECT_TRUE(filesBeside(dir.filePath("a.kicad_pcb")).isEmpty());
+  EXPECT_EQ(read("b.kicad_pcb.xrdesign"), "rules");
+  EXPECT_EQ(read("b.kicad_pcb.xrdesign.bak"), "stale");
+  EXPECT_EQ(read("b.kicad_pcb.xrtopo"), "model");
+  EXPECT_TRUE(copyBeside(dir.filePath("b.kicad_pcb"), dir.filePath("c.kicad_pcb")));
+  EXPECT_EQ(filesBeside(dir.filePath("b.kicad_pcb")).size(), 2);
+  EXPECT_EQ(read("c.kicad_pcb.xrdesign"), "rules");
+  EXPECT_TRUE(removeBeside(dir.filePath("c.kicad_pcb")));
+  EXPECT_TRUE(filesBeside(dir.filePath("c.kicad_pcb")).isEmpty());
 }
 
 // «Инструменты > Восстановить дифф. пары проводников» with TopoR's three messages: no differential signals; none

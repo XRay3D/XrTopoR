@@ -149,6 +149,7 @@ class MainWindow : public QMainWindow {
   ModeBar* autoBar_ = nullptr;
   ProjectPanel* projectPanel_ = nullptr;
   Recovery* recovery_ = nullptr;  // the unsaved work kept against a crash
+  bool openCancelled_ = false;    // the last openDesign() was called off by the user, not failed
   std::optional<Project> project_;
   DisplayPanel* display_ = nullptr;
   AutorouteWindow* autoroute_ = nullptr;

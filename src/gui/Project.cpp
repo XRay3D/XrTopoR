@@ -1,10 +1,12 @@
 #include "gui/Project.h"
 
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 #include <QUuid>
 
 #include "io/BoardIO.h"
+#include "topo/Sidecar.h"
 
 namespace xr::gui {
 
@@ -40,6 +42,46 @@ QString openableFile(const QString& path) {
     return QFileInfo::exists(fst) ? fst : QString();
   }
   return io::detectFormat(path.toStdString()) != io::Format::Unknown && fi.exists() ? path : QString();
+}
+
+namespace {
+
+QStringList besideNames(const QString& design) {
+  const std::string d = design.toStdString();
+  return {QString::fromStdString(io::designMetaPath(d)), QString::fromStdString(topo::sidecarPath(d))};
+}
+
+// `act` on each file there is beside `from` and its name beside `to`, that name free.
+template <class F>
+bool eachBeside(const QString& from, const QString& to, F&& act) {
+  const QStringList a = besideNames(from), b = besideNames(to);
+  bool ok = true;
+  for (qsizetype i = 0; i < a.size(); ++i) {
+    // (the same file by a name of another case, on a system that does not tell them apart, is no other design's)
+    if (a[i].compare(b[i], Qt::CaseInsensitive) != 0) ok &= io::setAside(b[i].toStdString()).has_value();
+    if (QFileInfo::exists(a[i])) ok &= act(a[i], b[i]);
+  }
+  return ok;
+}
+
+}  // namespace
+
+QStringList filesBeside(const QString& design) {
+  QStringList out = besideNames(design);
+  out.removeIf([](const QString& f) { return !QFileInfo::exists(f); });
+  return out;
+}
+
+bool renameBeside(const QString& from, const QString& to) {
+  return eachBeside(from, to, [](const QString& a, const QString& b) { return QFile::rename(a, b); });
+}
+
+bool copyBeside(const QString& from, const QString& to) {
+  return eachBeside(from, to, [](const QString& a, const QString& b) { return QFile::copy(a, b); });
+}
+
+bool removeBeside(const QString& design) {
+  return r::all_of(filesBeside(design), [](const QString& f) { return QFile::remove(f); });
 }
 
 std::optional<Project> Project::load(const QString& path, QString* error) {

@@ -549,6 +549,7 @@ QDockWidget* MainWindow::addDock(const QString& objectName, const QString& title
 void MainWindow::buildDocks() {
   projectPanel_ = new ProjectPanel(doc_, this);
   recovery_ = new Recovery(doc_, this);
+  recovery_->setBusy([this] { return view_->isDragging(); });
   connect(projectPanel_, &ProjectPanel::openRequested, this, [this](const QString& p) {
     if (maybeSave()) openFile(p);
   });
@@ -1031,6 +1032,7 @@ bool MainWindow::openFile(const QString& path) {
                              : tr("Не удалось открыть «%1»: формат не поддерживается.").arg(fi.fileName()));
     return false;
   }
+  const std::optional<Project> was = project_;
   // A design of the open project stays in it; otherwise a project next to it that lists it is opened.
   if (!project_ || !project_->contains(file)) {
     project_.reset();
@@ -1051,7 +1053,13 @@ bool MainWindow::openFile(const QString& path) {
     }
     projectPanel_->setProject(project());
   }
-  if (!openDesign(file)) return false;
+  if (!openDesign(file)) {
+    if (openCancelled_) {  // as if nothing was asked for
+      project_ = was;
+      projectPanel_->setProject(project());
+    }
+    return false;
+  }
   AppSettings::addRecentFile(project_ && project_->onDisk() ? project_->path() : file);
   projectPanel_->refreshHistory();
   return true;
@@ -1059,19 +1067,34 @@ bool MainWindow::openFile(const QString& path) {
 
 bool MainWindow::openDesign(const QString& file) {
   // TopoR's «Восстановление данных»: a copy of unsaved work a crash left, newer than the file, is offered instead.
-  // (Not to an MCP client: the copy stays for the user.)
-  QString from = file;
-  if (const QString copy = recovery_->leftOver(file); !copy.isEmpty() && !quietError_) {
+  // (Not to an MCP client: the copy is set aside for the user as the design is opened.)
+  QString from = file, copied;
+  openCancelled_ = false;
+  while (!quietError_) {
+    const QString copy = recovery_->leftOver(file);
+    if (copy.isEmpty()) break;
+    copied = QLocale().toString(QFileInfo(copy).lastModified(), QLocale::ShortFormat);
     const auto answer = QMessageBox::question(
         this, tr("Восстановление данных"),
         tr("Работа над «%1» не была сохранена: программа завершилась аварийно. Есть копия, сохранённая автоматически "
-           "%2.\n\nВосстановить её? («Нет» — открыть файл, копия будет удалена.)")
-            .arg(QFileInfo(file).fileName(), QLocale().toString(QFileInfo(copy).lastModified(), QLocale::ShortFormat)));
-    if (answer == QMessageBox::Yes) from = copy;
-    else recovery_->drop(file);
+           "%2.\n\nВосстановить её?\n\n«Нет» — открыть файл, копия будет удалена.\n«Отмена» — не открывать, копия останется.")
+            .arg(QFileInfo(file).fileName(), copied),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+    if (answer == QMessageBox::Yes) {
+      from = copy;
+      recovery_->take(copy);
+      break;
+    }
+    if (answer != QMessageBox::No) {  // (Esc, the box closed)
+      recovery_->letGo();
+      openCancelled_ = true;
+      return false;
+    }
+    if (!recovery_->drop(copy)) break;
   }
   auto r = io::loadBoard(from.toStdString());
   if (!r) {
+    recovery_->letGo();
     warn(tr("Открыть"), QString::fromStdString(r.error()));
     return false;
   }
@@ -1088,8 +1111,7 @@ bool MainWindow::openDesign(const QString& file) {
     if (model) doc_->setTopology(std::make_unique<topo::Topology>(std::move(*model)));
     doc_->undoStack()->resetClean();  // unsaved until saved
     doc_->addLog({LogMessage::Kind::Warning, tr("Документ"),
-                  tr("Восстановлена копия от %1: сохраните дизайн, чтобы записать её в файл.")
-                      .arg(QLocale().toString(QFileInfo(from).lastModified(), QLocale::ShortFormat))});
+                  tr("Восстановлена копия от %1: сохраните дизайн, чтобы записать её в файл.").arg(copied)});
   }
   showHint(tr("Открыт %1").arg(file));
   const Board& b = *doc_->board();
@@ -1102,7 +1124,7 @@ bool MainWindow::openDesign(const QString& file) {
                      ? LogMessage{LogMessage::Kind::Info, tr("Документ"),
                                   tr("Правила и сигналы дизайна прочитаны из %1").arg(QFileInfo(QString::fromStdString(b.designMeta.path)).fileName())}
                      : LogMessage{LogMessage::Kind::Warning, tr("Документ"),
-                                  tr("Не прочитан %1 (правила и сигналы дизайна): %2")
+                                  tr("Не прочитан %1 (правила и сигналы дизайна): %2. При сохранении дизайна он останется рядом как .bak.")
                                       .arg(QFileInfo(QString::fromStdString(b.designMeta.path)).fileName(), QString::fromStdString(b.designMeta.error))});
   if (b.junkRemoved.netless > 0)
     doc_->addLog({LogMessage::Kind::Warning, tr("Документ"),
@@ -1174,11 +1196,15 @@ void MainWindow::copyProject() {
   // The project file and every file it lists that lies in its folder.
   QDir src(project_->dir()), dst(dir);
   int copied = 0;
+  bool beside = true;
   for (const QString& f : QDir(project_->dir()).entryList(QDir::Files)) {
     QString from = src.filePath(f);
     if (from != project_->path() && !project_->contains(from)) continue;
-    if (QFile::copy(from, dst.filePath(f))) ++copied;
+    if (!QFile::copy(from, dst.filePath(f))) continue;
+    ++copied;
+    beside &= copyBeside(from, dst.filePath(f));
   }
+  if (!beside) warn(tr("Скопировать проект"), tr("Правила, сигналы или модель части дизайнов (.xrdesign, .xrtopo) не скопированы."));
   showHint(tr("Скопировано файлов: %1").arg(copied));
 }
 
@@ -1202,6 +1228,7 @@ bool MainWindow::openLastFile() {
   auto recent = AppSettings::recentFiles();
   if (recent.empty() || !QFileInfo::exists(recent.front().path)) return false;
   if (openFile(recent.front().path)) return true;
+  if (openCancelled_) return false;
   // A file that does not read is not tried again at the next start (it stays on the disk, and opens by hand).
   AppSettings::removeRecentFile(recent.front().path);
   return false;

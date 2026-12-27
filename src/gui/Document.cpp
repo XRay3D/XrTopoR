@@ -157,6 +157,12 @@ void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   emit logChanged();
 }
 
+void Document::setPath(const QString& p) {
+  if (p == path_) return;
+  path_ = p;
+  emit pathChanged();
+}
+
 void Document::setActiveLayer(LayerId l) {
   if (l < 0 || !board_ || l >= LayerId(board_->layers.size()) || l == activeLayer_ || layerGroup(*board_, l) < 0) return;
   activeLayer_ = l;

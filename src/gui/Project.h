@@ -43,4 +43,11 @@ class Project {
 // The file to open for a project entry: TopoR's binary .fsx is opened through the .fst saved next to it.
 QString openableFile(const QString& path);
 
+// The program's own files beside a design (its rules and signals, .xrdesign; its model, .xrtopo) go with it: renamed,
+// copied, deleted. One of a design that is no more, found under the new name, is put aside (.bak). False: some was not.
+QStringList filesBeside(const QString& design);  // those there are
+bool renameBeside(const QString& from, const QString& to);
+bool copyBeside(const QString& from, const QString& to);
+bool removeBeside(const QString& design);
+
 }  // namespace xr::gui

@@ -107,7 +107,7 @@ class Document : public QObject {
   Board* board() const { return board_.get(); }
   bool hasBoard() const { return board_ != nullptr; }
   const QString& path() const { return path_; }
-  void setPath(const QString& p) { path_ = p; }
+  void setPath(const QString& p);  // the open design's file is another now (saved as, renamed)
   void setBoard(std::unique_ptr<Board> b, const QString& path);
   QUndoStack* undoStack() { return &undo_; }
 
@@ -196,6 +196,7 @@ class Document : public QObject {
 
  signals:
   void boardReplaced();
+  void pathChanged();  // the same board under another path
   void boardChanged();
   void highlightChanged();  // the nets lit (the board's marks; the properties stay as they are)
   void selectionChanged();
