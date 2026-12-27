@@ -11,6 +11,7 @@
 #include <tuple>
 
 #include "core/Connectivity.h"
+#include "core/SpatialIndex.h"
 #include "core/Padstack.h"
 #include "core/ZoneFill.h"
 #include "geom/Geometry.h"
@@ -109,6 +110,11 @@ TEST(FstIO, MatchesDsn) {
   const Board& f = **fst;
   const Board& d = **dsn;
   EXPECT_EQ(f.nets.size(), d.nets.size());
+  // The boundary of the wires («signal») is no cutout, built anew either.
+  EXPECT_EQ(d.outline.size(), 1u);
+  io::rebuildOutline(**dsn);
+  EXPECT_EQ(d.outline.size(), 1u);
+  EXPECT_NEAR([&] { BBox bb; for (const Vec2& p : d.outline[0]) bb.add(p); return bb.width(); }(), 102.2e6, 1e3);
   int compared = 0, netMismatch = 0;
   for (auto& fc : f.components) {
     int di = d.findComponent(fc.ref);
@@ -123,6 +129,11 @@ TEST(FstIO, MatchesDsn) {
       ASSERT_NE(it, dp.end()) << fc.ref << "-" << num;
       EXPECT_NEAR(dist(pad->pos, it->second->pos), 0, 1000) << fc.ref << "-" << num;
       EXPECT_EQ(pad->isThrough(), it->second->isThrough()) << fc.ref << "-" << num;
+      // (as it lies: TopoR writes the turn of a pin behind its place, and it was not read)
+      auto extent = [](const Board& x, const Pad* p) { return itemShapes(x, {ItemType::Pad, int(p - x.pads.data())}).at(0).bbox(); };
+      const BBox fb = extent(f, pad), db = extent(d, it->second);
+      EXPECT_NEAR(fb.width(), db.width(), 2000) << fc.ref << "-" << num;
+      EXPECT_NEAR(fb.height(), db.height(), 2000) << fc.ref << "-" << num;
       std::string fn = pad->net >= 0 ? f.nets[pad->net].name : "";
       std::string dn = it->second->net >= 0 ? d.nets[it->second->net].name : "";
       if (fn != dn) ++netMismatch;

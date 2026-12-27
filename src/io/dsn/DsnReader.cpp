@@ -176,8 +176,13 @@ struct Reader {
       if (const Node* use = layers[i]->find("use_net")) planeNets.push_back({l, use->arg(0)});
     }
     LayerId edge = b.addLayer("Edge", LayerKind::Edge, Side::None);
-    for (auto* bd : st.findAll("boundary")) {
+    // Beside the board's own contour («pcb») a file may tell where the wires may go («signal»): that is no edge of the
+    // board — on its layer it would be a cutout when the contour is built anew or the board is written as KiCad's.
+    const auto boundaries = st.findAll("boundary");
+    const bool pcb = r::any_of(boundaries, [](const Node* bd) { return r::any_of(bd->kids, [](const Node& k) { return k.isList && k.arg(0) == "pcb"; }); });
+    for (auto* bd : boundaries) {
       for (auto& k : bd->kids) {
+        if (pcb && k.isList && k.arg(0) != "pcb") continue;
         if (k.is("path") || k.is("polygon")) {
           Graphic g;
           g.kind = GraphicKind::Poly;
@@ -198,7 +203,6 @@ struct Reader {
     for (auto& k : st.kids)
       if (keepoutKind(k)) readKeepout(k, [&](Vec2 p) { return pt(p.x, p.y); });
       else if (k.is("plane")) readPlane(k);
-    // Specctra boundaries come as both the pcb outline and the signal keepout; keep the largest.
     if (const Node* rule = st.find("rule")) {
       NetClass& d = b.netClasses[0];
       if (auto* w = rule->find("width")) d.trackWidth = Coord(w->num(0) * s);
@@ -270,19 +274,16 @@ struct Reader {
       Image img;
       for (auto* p : im->findAll("pin")) {
         ImagePin ip;
-        ip.padstack = p->arg(0);
-        size_t i = 1;
-        if (p->kids.size() > 2 && p->kids[2].is("rotate")) {
-          ip.rotate = p->kids[2].num(0);
-          // (pin ps (rotate r) name x y): the rotate list occupies argument slot 1
-          ip.name = p->kids.size() > 3 ? p->kids[3].text : "";
-          // (strtod: a word where a number should be reads as 0, as Node::num does)
-          ip.pos = {p->kids.size() > 4 ? std::strtod(p->kids[4].text.c_str(), nullptr) : 0,
-                    p->kids.size() > 5 ? std::strtod(p->kids[5].text.c_str(), nullptr) : 0};
-        } else {
-          ip.name = p->arg(i);
-          ip.pos = {p->num(i + 1), p->num(i + 2)};
-        }
+        // (pin ps (rotate r) name x y), and with the angle at the end, as TopoR writes it.
+        std::vector<const Node*> words;
+        for (const Node& k : p->kids | v::drop(1))
+          if (!k.isList) words.push_back(&k);
+          else if (k.is("rotate")) ip.rotate = k.num(0);
+        auto word = [&](size_t i) { return i < words.size() ? words[i]->text : std::string(); };
+        ip.padstack = word(0);
+        ip.name = word(1);
+        // (strtod: a word where a number should be reads as 0, as Node::num does)
+        ip.pos = {std::strtod(word(2).c_str(), nullptr), std::strtod(word(3).c_str(), nullptr)};
         img.pins.push_back(ip);
       }
       for (auto& k : im->kids)
