@@ -954,7 +954,7 @@ QWidget* PropertiesPanel::wirePage(const std::vector<int>& tracks) {
   fixed->setCheckState(!lock ? Qt::PartiallyChecked : *lock ? Qt::Checked : Qt::Unchecked);
   connect(fixed, &QCheckBox::clicked, this, [this, tracks](bool on) {
     edit(on ? tr("Фиксировать") : tr("Расфиксировать"), [&](Board& bd) {
-      for (int t : tracks) bd.tracks[t].locked = on || bd.tracks[t].serp >= 0;  // (a serpent's pieces stay fixed)
+      for (int t : tracks) edit::fixTrack(bd, t, on);
     });
   });
   f->addRow(tr("Фиксация:"), fixed);

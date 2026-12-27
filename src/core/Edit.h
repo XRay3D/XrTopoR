@@ -120,15 +120,18 @@ LayerChange changeLayer(Board& b, const std::vector<int>& tracks, LayerId layer)
 // «Отсоединить» (U): the unlocked tracks attached to the fragment's pads and vias from outside it are
 // removed, so the connections show as net lines and later moves do not drag wires. Returns the count.
 int unlink(Board& b, const Fragment& f);
+// «Фиксировать» of a track: a serpent's pieces stay fixed; a conductor of a zipped section is fixed or freed with
+// its section, whole.
+void fixTrack(Board& b, int track, bool on);
 // «Изменить цепь» (Shift+N) of tracks, vias, pads and copper areas.
 void changeNet(Board& b, const Fragment& f, const std::vector<int>& pads, int net);
 // A net taken out of the design: what was of it — pads, wires, vias, areas — is of no net, the nets after it are
 // numbered one less everywhere, the rules are compiled again. Empty: done; else why not (a plane's net; a design
 // whose rules name nets by number and cannot be compiled again).
-std::string removeNet(Board& b, int net);
+std::string removeNet(Board& b, int net, std::vector<int>* tracksAfter = nullptr);
 // ... several at once, the rules compiled once. The nets' names go out of what names nets by name too: the rules
 // of one net, the net groups, the nets assigned to layers, the nets left out of the search of signals.
-std::string removeNets(Board& b, std::vector<int> nets);
+std::string removeNets(Board& b, std::vector<int> nets, std::vector<int>* tracksAfter = nullptr);
 // «Удалить одноконтактные цепи»: the nets of one pin are taken out of the design, the pin left of no net. A net
 // with copper of its own (wires, vias, areas, a plane layer) or one a signal goes through stays: `skipped` names
 // those.
@@ -158,6 +161,7 @@ struct Clip {
   std::vector<Keepout> keepouts;
   std::vector<Text> texts;
   std::vector<Graphic> details;
+  std::vector<Serpent> serpents;          // those copied whole: Track::serp of the clip is into these
   std::vector<std::string> nets, layers;  // names in the source design, by index
   Vec2 origin;                            // centre of the copied objects
   bool empty() const {

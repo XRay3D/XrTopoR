@@ -341,7 +341,13 @@ void MessagesPanel::activate(QTreeWidgetItem* it) {
     const DrcViolation& v = doc_->drc()[size_t(d.toInt())];
     std::vector<ItemRef> items{v.a};
     if (v.hasB) items.push_back(v.b);
-    std::erase_if(items, [](ItemRef r) { return r.index < 0; });
+    // The board may have been edited since the check: an object's number names another now. Those are kept that
+    // still lie where the violation was found.
+    std::erase_if(items, [&](ItemRef r) {
+      if (!doc_->itemExists(r)) return true;
+      const auto shapes = itemShapes(*doc_->board(), r);
+      return !shapes.empty() && r::none_of(shapes, [&](const Shape& s) { return s.distance(v.pos) <= std::max(v.required, 0.0) + 1000.0; });
+    });
     doc_->setSelection(std::move(items), {});
   } else if (QVariant n = it->data(0, NetIndex); n.isValid() && doc_->hasBoard()) {
     if (n.toInt() >= 0 && n.toInt() < int(doc_->board()->nets.size())) doc_->setHighlightedNet(n.toInt());

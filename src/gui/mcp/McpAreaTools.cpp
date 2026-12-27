@@ -168,8 +168,8 @@ bool zoneParams(const Board& b, const QJsonObject& a, Zone& z, Reply& reply) {
   if (!connectionArg(a, "pads", z.pads, reply) || !connectionArg(a, "vias", z.vias, reply)) return false;
   if (a.contains("thermal_gap_mm")) z.pads.gap = z.vias.gap = Coord(std::llround(a.value("thermal_gap_mm").toDouble() * kNmPerMm));
   if (a.contains("spoke_mm")) z.pads.spoke = z.vias.spoke = Coord(std::llround(a.value("spoke_mm").toDouble() * kNmPerMm));
-  if (z.lineWidth < 0) {
-    reply(Result::fail("line_width_mm: not negative"));
+  if (z.lineWidth < 0 || z.pads.gap < 0 || z.pads.spoke < 0) {
+    reply(Result::fail(QString("%1: not negative").arg(z.lineWidth < 0 ? "line_width_mm" : z.pads.gap < 0 ? "thermal_gap_mm" : "spoke_mm")));
     return false;
   }
   return true;

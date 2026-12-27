@@ -109,6 +109,53 @@ std::string hex(uint64_t h) {
 // edges between the pads of a component no wire passes between
 constexpr int kVersion = 4;
 
+// Whether every number in the model read names something in it and on the board: a file cut short, edited or of
+// another program is refused, not followed out of the lists.
+bool inOrder(const Topology& t, const Board& b) {
+  const int nO = int(t.owners.size()), nW = int(t.wires.size()), nX = int(t.crossings.size()), nJ = int(t.junctions.size());
+  const int nNet = int(b.nets.size()), nZip = int(b.zips.size());
+  auto in = [](int i, int n) { return i >= 0 && i < n; };
+  auto or1 = [&](int i, int n) { return i == -1 || in(i, n); };
+  auto net = [&](int n) { return n < nNet; };  // (below zero: no net, the outline's)
+  for (const Owner& o : t.owners)
+    if (int(o.kind) < 0 || int(o.kind) > int(Owner::Kind::Clasp) || !net(o.net) || !net(o.net2) || !or1(o.junction, nJ) || !or1(o.zone, int(b.zones.size())) || !or1(o.zip, nZip) ||
+        (o.kind == Owner::Kind::Clasp && (o.net < 0 || o.net2 < 0)) || (o.shape.kind == Shape::Kind::Polygon && o.shape.poly.size() < 3))
+      return false;
+  for (const Junction& j : t.junctions)
+    if (!net(j.net) || !or1(j.owner, nO)) return false;
+  if (t.layers.size() != b.copperLayers().size()) return false;
+  for (size_t li = 0; li < t.layers.size(); ++li) {
+    const LayerMesh& m = t.layers[li];
+    const int nV = int(m.verts.size()), nE = int(m.edges.size()), nT = int(m.tris.size());
+    if (m.layer != b.copperLayers()[li] || m.ownerClr.size() != t.owners.size()) return false;
+    for (const Vertex& v : m.verts)
+      if (!or1(v.owner, nO)) return false;
+    for (const Tri& T : m.tris)
+      for (int i = 0; i < 3; ++i)
+        if (!or1(T.nb[i], nT) || !(T.inside ? in(T.v[i], nV) && in(T.e[i], nE) : or1(T.v[i], nV) && or1(T.e[i], nE)) || !or1(T.zone, nO)) return false;
+    for (const Edge& e : m.edges) {
+      if (!or1(e.v[0], nV) || !or1(e.v[1], nV) || (e.v[0] < 0) != (e.v[1] < 0) || !or1(e.t[0], nT) || !or1(e.t[1], nT) || !or1(e.along, nW)) return false;
+      if (e.v[0] >= 0 && !e.cross.empty() && (m.verts[size_t(e.v[0])].owner < 0 || m.verts[size_t(e.v[1])].owner < 0)) return false;
+      for (int c : e.cross)
+        if (!in(c, nX) || !in(t.crossings[size_t(c)].wire, nW)) return false;
+    }
+  }
+  for (const Wire& w : t.wires) {
+    if (!in(w.net, nNet) || !or1(w.zone, nO) || !or1(w.zip, nZip)) return false;
+    const auto m = r::find(t.layers, w.layer, &LayerMesh::layer);
+    if (m == t.layers.end()) return false;
+    for (int i = 0; i < 2; ++i)
+      if (!in(w.end[i], nO) || !in(w.endVertex[i], int(m->verts.size()))) return false;
+    for (int c : w.cross)
+      if (!in(c, nX) || !in(t.crossings[size_t(c)].edge, int(m->edges.size()))) return false;
+  }
+  for (auto& [owner, id] : t.ownerTracks)
+    if (!in(owner, nO)) return false;
+  for (const Violation& v : t.violations)
+    if (!or1(v.wireA, nW) || !or1(v.wireB, nW) || !or1(v.owner, nO) || !in(v.layer, int(b.layers.size()))) return false;
+  return true;
+}
+
 }  // namespace
 
 uint64_t boardHashOf(const Board& b, bool places) {
@@ -156,6 +203,14 @@ uint64_t boardHashOf(const Board& b, bool places) {
       for (int n : p.netsB) f.s(netName(b, n));
       for (const std::string& l : maskNames(b, p.layers)) f.s(l);
       f.i(q(double(p.clearance)));
+    });
+  // (Only where there are any: the models of the files without them stay good.)
+  for (const auto& m : b.minWidthRules)
+    item([&](Fnv& f) {
+      f.s(m.every ? "min of all" : "min");
+      for (int n : m.nets) f.s(netName(b, n));
+      for (const std::string& l : maskNames(b, m.layers)) f.s(l);
+      f.i(q(double(m.width)));
     });
   report("rules");
   for (const Pad& p : b.pads)
@@ -339,8 +394,14 @@ std::expected<void, std::string> saveTopology(Topology& t, const Board& b, const
                                  {"end", json::array{w.end[0], w.end[1]}}, {"endVertex", json::array{w.endVertex[0], w.endVertex[1]}},
                                  {"exit", json::array{vec(w.exit[0]), vec(w.exit[1])}}, {"hasExit", json::array{w.hasExit[0], w.hasExit[1]}},
                                  {"cross", std::move(cross)}, {"tracks", std::move(tracks)}, {"locked", w.locked}, {"dirty", w.dirty}, {"zone", w.zone}, {"pair", w.pair}, {"zip", w.zip}});
+    if (w.rerouted) wires.back().as_object()["rerouted"] = true;
   }
   root["wires"] = std::move(wires);
+  // What the tracks were found to break: it stops the tools of the design opened again as it did before.
+  json::array violations;
+  for (const Violation& v : t.violations)
+    violations.push_back(json::object{{"kind", int(v.kind)}, {"a", v.wireA}, {"b", v.wireB}, {"owner", v.owner}, {"layer", int(v.layer)}, {"pos", vec(v.pos)}, {"deficit", v.deficit}});
+  if (!violations.empty()) root["violations"] = std::move(violations);
   json::array crossings;
   for (const Crossing& c : t.crossings) crossings.push_back(json::array{c.wire, c.edge, c.idx, c.width});
   root["crossings"] = std::move(crossings);
@@ -445,9 +506,10 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
     };
     if (integer(root.at("pads")) != int64_t(b.pads.size()) || integer(root.at("vias")) != int64_t(b.vias.size()))
       return std::unexpected("model file " + path + " is stale (other pads or vias)");
-    std::map<std::pair<std::string, std::string>, int> padOf;
+    // (Several pads of a component may bear one number — a thermal pad in parts: of those the nearest.)
+    std::map<std::pair<std::string, std::string>, std::vector<int>> padsOf;
     for (int i = 0; i < int(b.pads.size()); ++i)
-      padOf[{b.pads[i].component >= 0 ? b.components[b.pads[i].component].ref : std::string(), b.pads[i].number}] = i;
+      padsOf[{b.pads[i].component >= 0 ? b.components[b.pads[i].component].ref : std::string(), b.pads[i].number}].push_back(i);
     std::map<std::tuple<int64_t, int64_t, std::string>, std::vector<int>> viasAt;
     for (int i = 0; i < int(b.vias.size()); ++i) viasAt[{q(double(b.vias[i].pos.x)), q(double(b.vias[i].pos.y)), netName(b, b.vias[i].net)}].push_back(i);
     std::map<std::tuple<int64_t, int64_t, std::string>, size_t> viaTaken;
@@ -481,9 +543,11 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       ow.layers = *m;
       if (auto* pk = o.if_contains("pad")) {
         const json::array& a = pk->as_array();
-        auto it = padOf.find({std::string(a[0].as_string()), std::string(a[1].as_string())});
-        if (it == padOf.end()) return std::unexpected("model file " + path + " is stale (a pad is gone)");
-        ow.pad = it->second;
+        auto it = padsOf.find({std::string(a[0].as_string()), std::string(a[1].as_string())});
+        if (it == padsOf.end() || it->second.empty()) return std::unexpected("model file " + path + " is stale (a pad is gone)");
+        auto near = r::min_element(it->second, {}, [&](int i) { return (b.pads[size_t(i)].pos.v() - ow.c).len(); });
+        ow.pad = *near;
+        it->second.erase(near);
         t.padOwner[ow.pad] = int(t.owners.size());
       }
       if (auto* vk = o.if_contains("via")) {
@@ -558,13 +622,17 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       m.ownerVerts.assign(t.owners.size(), {});
       for (int vi = 0; vi < int(m.verts.size()); ++vi) {
         Vertex& x = m.verts[vi];
-        if (x.owner < 0 || x.owner >= int(t.owners.size())) continue;
+        if (x.owner >= int(t.owners.size())) return std::unexpected("model file " + path + " is damaged");
+        if (x.owner < 0) continue;
         t.placeVertex(m, vi);
         m.ownerVerts[x.owner].push_back(vi);
       }
       for (int ti = 0; ti < int(m.tris.size()); ++ti)
         if (m.tris[ti].inside)
-          for (int i = 0; i < 3; ++i) m.verts[m.tris[ti].v[i]].tris.push_back(ti);
+          for (int v : m.tris[ti].v) {
+            if (v < 0 || v >= int(m.verts.size())) return std::unexpected("model file " + path + " is damaged");
+            m.verts[v].tris.push_back(ti);
+          }
       t.layers.push_back(std::move(m));
     }
     for (const json::value& v : root.at("wires").as_array()) {
@@ -596,6 +664,7 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       w.zone = o.at("zone").to_number<int>();
       w.pair = o.at("pair").to_number<int>();
       w.zip = o.at("zip").to_number<int>();
+      if (auto* rr = o.if_contains("rerouted")) w.rerouted = rr->as_bool();
       t.wires.push_back(std::move(w));
     }
     for (const json::value& v : root.at("crossings").as_array()) {
@@ -608,6 +677,22 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       if (!id) return std::unexpected("model file " + path + " is stale (a pad's track is gone)");
       t.ownerTracks.push_back({a[0].to_number<int>(), *id});
     }
+    if (auto* list = root.if_contains("violations"))
+      for (const json::value& v : list->as_array()) {
+        const json::object& o = v.as_object();
+        auto l = layer(o.at("layer").to_number<int>());
+        if (!l) return std::unexpected(l.error());
+        Violation x;
+        x.kind = Violation::Kind(std::clamp(o.at("kind").to_number<int>(), 0, int(Violation::Kind::Blocked)));
+        x.wireA = o.at("a").to_number<int>();
+        x.wireB = o.at("b").to_number<int>();
+        x.owner = o.at("owner").to_number<int>();
+        x.layer = *l;
+        x.pos = vec(o.at("pos"));
+        x.deficit = o.at("deficit").to_number<double>();
+        t.violations.push_back(x);
+      }
+    if (!inOrder(t, b)) return std::unexpected("model file " + path + " is damaged");
     t.takeRules(b);
     for (LayerMesh& m : t.layers)
       for (int e = 0; e < int(m.edges.size()); ++e)

@@ -5514,6 +5514,20 @@ TEST(Mcp, BadArgumentsRefused) {
   EXPECT_TRUE(refused("move_component", {{"ref", QString::fromStdString(b.components[0].ref)}, {"x", "left"}}));
   EXPECT_TRUE(refused("route", {{"from", QJsonArray{0, 0}}, {"to", QJsonArray{1, "y"}}}));
   EXPECT_TRUE(refused("view", {{"x", 0}, {"y", 0}, {"width", -1}}));
+  // A list given as a word, a flag left out, a name misspelt, points that are all one, a serpent that is not there:
+  // each would else do something other than was asked — to every net, to every track.
+  for (const char* tool : {"unroute", "autoroute", "delete", "wires_to_copper"}) EXPECT_TRUE(refused(tool, {{"nets", QString::fromStdString(net)}})) << tool;
+  EXPECT_TRUE(refused("fix", {{"nets", QJsonArray{QString::fromStdString(net)}}}));
+  EXPECT_TRUE(refused("fix", {{"on", true}, {"nets", QJsonArray{"no such net"}}}));
+  EXPECT_TRUE(refused("flex_fix", {{"on", true}, {"nets", QJsonArray{"no such net"}}}));
+  EXPECT_TRUE(refused("unroute", {{"net", QString::fromStdString(net)}}));
+  EXPECT_TRUE(refused("autoroute", {{"nets", QJsonArray{}}}));
+  EXPECT_TRUE(refused("select", {{"serpent", -1}}));
+  EXPECT_TRUE(refused("add_track", with(track, "points", QJsonArray{QJsonArray{1, 1}, QJsonArray{1, 1}})));
+  EXPECT_TRUE(refused("add_zone", {{"layer", QString::fromStdString(layer)}, {"rect", QJsonArray{0, 0, 1e9, 5}}}));
+  EXPECT_TRUE(refused("add_zone", {{"layer", QString::fromStdString(layer)}, {"rect", QJsonArray{0, 0, 5, 5}}, {"spoke_mm", -1}}));
+  EXPECT_TRUE(refused("command", {{"id", "Accel_Duplicate"}}));
+  EXPECT_EQ(w.document()->undoStack()->count(), 0);
   EXPECT_EQ(b.tracks.size(), tracks);
   EXPECT_EQ(b.vias.size(), vias);
   // A width the rules would write is kept to the nanometre (rounded, not cut).
@@ -8091,4 +8105,61 @@ TEST(Gui, MovedComponentsTakeTheirLabels) {
     EXPECT_LT((b.texts[k].pos - was.texts[k].pos - step).len(), 10);
   }
   EXPECT_GT(moved, 0);
+}
+
+// «Изменить цепь» with a net taken out in its dialog: the net chosen goes to the wire selected, not to the one that
+// has its number now.
+TEST(Gui, NetTakenOutInTheDialogOfNets) {
+  app();
+  auto made = bareBoard();
+  addTrackAt(*made, "GONE", 5, 3, 30, 3);
+  addTrackAt(*made, "A", 5, 6, 30, 6);
+  addTrackAt(*made, "A", 5, 12, 30, 12);
+  made->addNet("X");
+  Document doc;
+  BoardView view{&doc};
+  doc.setBoard(std::move(made), "a");
+  const Board& b = *doc.board();
+  doc.setSelection({{ItemType::Track, 1}}, {});
+  SignalsFixture::answer([&](QDialog* d) {
+    auto* list = d->findChild<QListWidget*>("nets");
+    ASSERT_TRUE(list);
+    auto stand = [&](const QString& name) {
+      const auto it = list->findItems(name, Qt::MatchExactly);
+      ASSERT_EQ(it.size(), 1);
+      list->setCurrentItem(it[0]);
+    };
+    stand("GONE");
+    SignalsFixture::answer([](QDialog* q) {
+      auto* box = qobject_cast<QMessageBox*>(q);
+      ASSERT_TRUE(box);
+      box->button(QMessageBox::Yes)->click();
+    });
+    d->findChild<QToolButton*>("deleteNet")->click();
+    stand("X");
+    d->accept();
+  });
+  view.changeNet();
+  ASSERT_EQ(b.tracks.size(), 2u);
+  EXPECT_EQ(b.netName(b.tracks[0].net), "X");
+  EXPECT_EQ(b.netName(b.tracks[1].net), "A");
+}
+
+// F fixes a zipped section with its conductors: an edit of its axis would else let them go.
+TEST(Gui, FixingAZippedPair) {
+  Fixture f("topor/Example_06/Signals.fst");
+  const Board& b = f.b();
+  ASSERT_FALSE(b.zips.empty());
+  int ti = -1;
+  for (int i = 0; i < int(b.tracks.size()) && ti < 0; ++i)
+    if (b.tracks[size_t(i)].zip == 0) ti = i;
+  ASSERT_GE(ti, 0);
+  const bool was = b.zips[0].fixed;
+  for (const bool now : {!was, was}) {
+    f.doc.setSelection({{ItemType::Track, ti}}, {});
+    f.view.toggleFix();
+    EXPECT_EQ(b.zips[0].fixed, now);
+    for (const Track& t : b.tracks)
+      if (t.zip == 0) EXPECT_EQ(t.locked, now);
+  }
 }

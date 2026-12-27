@@ -64,6 +64,10 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
     // ... and the way shown to the target (with the wires that make room for it) is of the board as it was.
     if (route_.on) updateRouteHint();
     if (mode_ == Mode::Swap) swapMarks();  // (pads and their nets may be other)
+    if (measureObjA_ && !measureB_) {  // (the object measured from may be another under its number)
+      measureObjA_.reset();
+      measureA_.reset();
+    }
     refresh();
   });
   // An edit from elsewhere (a panel, the messages) while a pasted fragment follows the cursor: it is set down first,
@@ -1529,6 +1533,7 @@ void BoardView::startDraw(DrawTarget target, DrawShape shape) {
 void BoardView::startSwap(SwapKind kind) {
   if (!doc_->hasBoard()) return;
   swapKind_ = kind;
+  swapPicked_ = -1;  // (one picked for the other kind is no first of this one)
   swapMarks();
   setMode(Mode::Swap);
 }
@@ -2090,7 +2095,8 @@ std::vector<int> BoardView::selectedZips() const {
   if (!doc_->hasBoard()) return out;
   const Board& b = *doc_->board();
   for (ItemRef r : doc_->selectedItems())
-    if (r.type == ItemType::Track && b.tracks[r.index].zip >= 0 && !r::contains(out, b.tracks[r.index].zip)) out.push_back(b.tracks[r.index].zip);
+    if (r.type == ItemType::Track && r.index < int(b.tracks.size()) && b.tracks[r.index].zip >= 0 && !r::contains(out, b.tracks[r.index].zip))
+      out.push_back(b.tracks[r.index].zip);
   return out;
 }
 
@@ -2461,6 +2467,12 @@ void BoardView::changeNet() {
   if (!f.zones.empty()) what << tr("обл. металлизации");
   auto net = askNet(this, doc_, current, what.join(", "));
   if (!net) return;
+  // (a net taken out in the dialog took its wires with it: the selection is numbered anew)
+  f = selectedFragment();
+  pads.clear();
+  for (ItemRef r : doc_->selectedItems())
+    if (r.type == ItemType::Pad) pads.push_back(r.index);
+  if (f.tracks.empty() && f.vias.empty() && f.zones.empty() && pads.empty()) return;
   auto before = doc_->beginEdit();
   edit::changeNet(b, f, pads, *net);
   if (*net == kNoNet && !f.tracks.empty()) doc_->clearSelection();  // (the wires given no net are gone)
@@ -2608,7 +2620,7 @@ void BoardView::toggleFix() {
   for (int ci : comps) allFixed = allFixed && b.components[ci].locked;
   auto before = doc_->beginEdit();
   for (ItemRef r : items) {
-    if (r.type == ItemType::Track) b.tracks[r.index].locked = !allFixed || b.tracks[r.index].serp >= 0;  // (a serpent's pieces stay fixed)
+    if (r.type == ItemType::Track) edit::fixTrack(b, r.index, !allFixed);
     if (r.type == ItemType::Via) b.vias[r.index].locked = !allFixed;
   }
   for (int ci : comps) b.components[ci].locked = !allFixed;

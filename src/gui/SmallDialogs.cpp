@@ -291,8 +291,12 @@ std::optional<int> askNet(QWidget* parent, Document* doc, std::optional<int> cur
                                           QObject::tr("К цепи %1 относится объектов: %2. Её проводники будут удалены, остальные объекты останутся без цепи. Удалить?").arg(netName(n), QString::number(used))) != QMessageBox::Yes)
       return;
     auto before = doc->beginEdit();
-    if (const std::string why = edit::removeNet(*doc->board(), n); !why.empty()) return refuse(why);
-    doc->clearSelection();  // (the net's wires are gone: an index names another track now)
+    std::vector<int> after;
+    if (const std::string why = edit::removeNet(*doc->board(), n, &after); !why.empty()) return refuse(why);
+    // The net's wires are gone: what is selected of the others is so by its number now.
+    std::vector<ItemRef> items = doc->selectedItems();
+    std::erase_if(items, [&](ItemRef& r) { return r.type == ItemType::Track && (r.index = after[size_t(r.index)]) < 0; });
+    doc->setSelection(std::move(items), doc->selectedComponents());
     doc->invalidateModel();
     doc->commitEdit(before, QObject::tr("Удалить цепь"), false);
     if (current) current = *current == n ? kNoNet : *current > n ? *current - 1 : *current;

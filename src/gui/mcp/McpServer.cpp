@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QStringList>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace xr::gui::mcp {
@@ -24,6 +26,53 @@ QJsonObject typeSchema(QString type) {
   if (type.startsWith("array<") && type.endsWith('>'))
     return {{"type", "array"}, {"items", typeSchema(type.mid(6, type.size() - 7))}};
   return {{"type", type}};
+}
+
+// What is wrong with a value for its schema; empty: nothing. A number is checked for being one a board can take: the
+// tools multiply millimetres into nanometres, and one past the range would wrap round.
+QString misfit(const QString& name, const QJsonValue& v, const QJsonObject& schema) {
+  constexpr double kNumber = 1e6, kCoordinate = 1000;
+  QStringList types;
+  if (schema["type"].isArray())
+    for (auto t : schema["type"].toArray()) types << t.toString();
+  else
+    types << schema["type"].toString();
+  auto is = [&](const QString& t) {
+    if (t == "string") return v.isString();
+    if (t == "boolean") return v.isBool();
+    if (t == "array") return v.isArray();
+    if (t == "object") return v.isObject();
+    if (t == "number") return v.isDouble() && std::isfinite(v.toDouble());
+    if (t == "integer") return v.isDouble() && v.toDouble() == std::floor(v.toDouble()) && std::abs(v.toDouble()) <= 4294967295.0;
+    return true;
+  };
+  if (std::none_of(types.begin(), types.end(), is)) return QString("%1: %2 expected").arg(name, types.join(" or "));
+  if (v.isDouble() && types.contains("number") && std::abs(v.toDouble()) > (name.contains("_mm") || name.contains('[') ? kCoordinate : kNumber))
+    return QString("%1: out of range").arg(name);
+  if (const QJsonArray allowed = schema["enum"].toArray(); !allowed.isEmpty() && std::none_of(allowed.begin(), allowed.end(), [&](const QJsonValue& x) { return x.toString().compare(v.toString(), Qt::CaseInsensitive) == 0; })) {
+    QStringList list;
+    for (auto x : allowed) list << x.toString();
+    return QString("%1: %2").arg(name, list.join(", "));
+  }
+  if (v.isArray() && schema.contains("items")) {
+    const QJsonArray items = v.toArray();
+    for (qsizetype i = 0; i < items.size(); ++i)
+      if (QString why = misfit(QString("%1[%2]").arg(name).arg(i), items[i], schema["items"].toObject()); !why.isEmpty()) return why;
+  }
+  return {};
+}
+
+// The arguments against the tool's description: a list given as a word, a flag left out, a name misspelt would
+// else be taken for «not given» and the tool would do something else — with every net, with everything freed.
+QString misfit(const QJsonObject& args, const QJsonObject& schema) {
+  const QJsonObject props = schema["properties"].toObject();
+  for (auto r : schema["required"].toArray())
+    if (args.value(r.toString()).isUndefined() || args.value(r.toString()).isNull()) return QString("%1 is not given").arg(r.toString());
+  for (auto it = args.begin(); it != args.end(); ++it) {
+    if (!props.contains(it.key())) return QString("No argument %1 (there are: %2)").arg(it.key(), props.isEmpty() ? QString("none") : props.keys().join(", "));
+    if (QString why = misfit(it.key(), it.value(), props[it.key()].toObject()); !why.isEmpty()) return why;
+  }
+  return {};
 }
 
 }  // namespace
@@ -123,8 +172,16 @@ void Server::handle(const QJsonObject& msg, std::function<void(QJsonObject)> res
       if (std::exchange(*answered, true)) return;
       respond(response(id, {{"content", r.content}, {"isError", r.error}}));
     };
+    // (An argument given as null is one not given.)
+    QJsonObject args = params.value("arguments").toObject();
+    for (const QString& k : args.keys())
+      if (args.value(k).isNull()) args.remove(k);
+    if (const QString why = misfit(args, it->schema); !why.isEmpty()) {
+      reply(Result::fail(why));
+      return;
+    }
     try {
-      it->run(params.value("arguments").toObject(), reply);
+      it->run(args, reply);
     } catch (const std::exception& e) {
       reply(Result::fail(QString("Internal error: %1").arg(e.what())));
     }

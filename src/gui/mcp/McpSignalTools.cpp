@@ -281,6 +281,16 @@ void Tools::addHiSpeedTools() {
                     reply(Result::fail("heights_mm: four numbers"));
                     return;
                   }
+                  for (const char* k : {"length_mm", "gap_mm", "height_mm"})
+                    if (a.contains(k) && a.value(k).toDouble() < 0) {
+                      reply(Result::fail(QString("%1: not negative").arg(k)));
+                      return;
+                    }
+                  for (auto h : a.value("heights_mm").toArray())
+                    if (h.toDouble() < 0) {
+                      reply(Result::fail("heights_mm: zero or more"));
+                      return;
+                    }
                   auto select = [&](int serp) {
                     std::vector<ItemRef> sel;
                     for (int i = 0; i < int(b.tracks.size()); ++i)

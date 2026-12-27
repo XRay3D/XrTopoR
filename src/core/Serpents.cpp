@@ -127,7 +127,7 @@ std::optional<SerpentRun> serpentRun(const Board& b, int serp) {
   std::vector<int> tracks;
   for (int ti = 0; ti < int(b.tracks.size()); ++ti)
     if (b.tracks[size_t(ti)].serp == serp && b.tracks[size_t(ti)].zip < 0) tracks.push_back(ti);
-  if (serp < 0) return std::nullopt;
+  if (serp < 0 || serp >= int(b.serpents.size())) return std::nullopt;
   return runOf(b, std::move(tracks));
 }
 
@@ -581,7 +581,7 @@ AutoSerpents autoSerpents(Board& b) {
     std::vector<int> own;
     for (int ti : signal.tracks) {
       const Track& t = b.tracks[size_t(ti)];
-      if (t.serp >= 0 && t.zip < 0 && !r::contains(own, t.serp)) own.push_back(t.serp);
+      if (t.serp >= 0 && t.serp < int(b.serpents.size()) && t.zip < 0 && !r::contains(own, t.serp)) own.push_back(t.serp);
     }
     for (int sp : own) {
       const auto run = serpentRun(b, sp);

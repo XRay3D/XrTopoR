@@ -62,7 +62,7 @@ const QStringList kBlocked{"Cmd_NewProject",   "Accel_FileOpen",  "Cmd_ImportDes
                            "Accel_Width",      "Cmd_RotateAngle", "Accel_ShowDPE",    "Cmd_TextStyles",   "Accel_DRC",
                            "Cmd_HotkeysHelp",  "Cmd_Settings",    "Cmd_About",        "Accel_Layer",      "Accel_Paste",
                            "Cmd_Summary",      "Cmd_CopperArea",  "Cmd_WiresToCopper", "Cmd_Eco",
-                           "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter"};
+                           "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter",     "Accel_Duplicate"};
 // The procedures that run in the background: the tools refine and optimize start them and wait for them.
 const QStringList kProcedures{"Accel_RefineWires", "Cmd_RefineLayers", "Cmd_RefineSame", "Accel_AutoStart", "Cmd_MoveVias",
                               "Cmd_MoveViasRefine", "Cmd_MoveCompsVias", "Accel_TO"};
@@ -760,6 +760,15 @@ void Tools::addEditTools() {
                       reply(Result::fail(QString("No copper layer %1").arg(a.value("layer").toString())));
                       return;
                     }
+                    for (const auto* e : {&*from, &*to})
+                      if (!(e->layers >> l & 1)) {
+                        reply(Result::fail(QString("%1 is not on layer %2: route to a point, add_via there, route on").arg(e->name, layerName(b, l))));
+                        return;
+                      }
+                    if (b.layers[size_t(l)].plane) {
+                      reply(Result::fail(QString("%1 is a plane layer: no wires are laid there").arg(layerName(b, l))));
+                      return;
+                    }
                     layers.push_back(l);
                   } else {
                     const LayerMask assigned = b.assignedLayers(net);
@@ -851,6 +860,10 @@ void Tools::addEditTools() {
                       return;
                     }
                     at.push_back(*v);
+                  }
+                  if (r::all_of(at, [&](Vec2 p) { return Point(p) == Point(at.front()); })) {
+                    reply(Result::fail("The points are all one: no track"));
+                    return;
                   }
                   Document* doc = w_->document();
                   auto before = doc->beginEdit();
@@ -1033,12 +1046,14 @@ void Tools::addEditTools() {
                   Document* doc = w_->document();
                   doc->clearSelection();
                   const size_t tracks = b.tracks.size(), vias = b.vias.size();
+                  QStringList missing;
                   if (!a.contains("nets")) {
                     w_->clearRouting();
                   } else {
                     std::set<int> nets;
                     for (auto v : a.value("nets").toArray())
                       if (int n = b.findNet(v.toString().toStdString()); n >= 0) nets.insert(n);
+                      else missing << v.toString();
                     edit::Fragment f;
                     for (int i = 0; i < int(b.tracks.size()); ++i)
                       if (nets.contains(b.tracks[size_t(i)].net) && !b.tracks[size_t(i)].locked) f.tracks.push_back(i);
@@ -1050,8 +1065,9 @@ void Tools::addEditTools() {
                       doc->commitEdit(before, tr("Удалить разводку"));
                     }
                   }
-                  reply(Result::json(QJsonObject{{"tracks_deleted", int(tracks - b.tracks.size())},
-                                                 {"vias_deleted", int(vias - b.vias.size())}}));
+                  QJsonObject o{{"tracks_deleted", int(tracks - b.tracks.size())}, {"vias_deleted", int(vias - b.vias.size())}};
+                  if (!missing.isEmpty()) o["not_found"] = QJsonArray::fromStringList(missing);
+                  reply(Result::json(o));
                 }});
 
   addEdit({"move_component",
@@ -1107,15 +1123,19 @@ void Tools::addEditTools() {
                   auto before = doc->beginEdit();
                   int count = 0;
                   for (auto v : a.value("tracks").toArray())
-                    if (int i = trackById(b, uint32_t(v.toInt())); i >= 0) b.tracks[size_t(i)].locked = on || b.tracks[size_t(i)].serp >= 0, ++count;
+                    if (int i = trackById(b, uint32_t(v.toInt())); i >= 0) edit::fixTrack(b, i, on), ++count;
                   for (auto v : a.value("vias").toArray())
                     if (int i = viaById(b, uint32_t(v.toInt())); i >= 0) b.vias[size_t(i)].locked = on, ++count;
                   for (auto v : a.value("components").toArray())
                     if (int i = b.findComponent(v.toString().toStdString()); i >= 0) b.components[size_t(i)].locked = on, ++count;
-                  for (Track& t : b.tracks)
-                    if (nets.contains(t.net)) t.locked = on || t.serp >= 0, ++count;  // (a serpent's pieces stay fixed)
+                  for (int i = 0; i < int(b.tracks.size()); ++i)
+                    if (nets.contains(b.tracks[size_t(i)].net)) edit::fixTrack(b, i, on), ++count;
                   for (Via& v : b.vias)
                     if (nets.contains(v.net)) v.locked = on, ++count;
+                  if (count == 0) {
+                    reply(Result::fail("Nothing of what is named is there: tracks, vias, components, nets"));
+                    return;
+                  }
                   doc->commitEdit(before, on ? tr("Фиксировать") : tr("Расфиксировать"), false);
                   reply(Result::json(QJsonObject{{"changed", count}}));
                 }});
@@ -1139,6 +1159,10 @@ void Tools::addEditTools() {
                     } else {
                       missing << v.toString();
                     }
+                  if (count == 0) {
+                    reply(Result::fail(missing.isEmpty() ? QString("nets: no net is named") : "Not found: " + missing.join(", ")));
+                    return;
+                  }
                   doc->commitEdit(before, on ? tr("Гибкая фиксация") : tr("Снять гибкую фиксацию"), false);
                   QJsonObject o{{"changed", count}};
                   if (!missing.isEmpty()) o["not_found"] = QJsonArray::fromStringList(missing);
@@ -1208,13 +1232,14 @@ void Tools::addProcedureTools() {
                     QSignalBlocker block(ar->nets_);
                     QSet<QString> only;
                     for (auto v : a.value("nets").toArray()) only.insert(v.toString());
+                    const bool every = !a.contains("nets");  // (an empty list names no net, not all of them)
                     int checked = 0;
                     for (int i = 0; i < all->childCount(); ++i) {
-                      bool on = only.isEmpty() || only.contains(all->child(i)->text(0));
+                      bool on = every || only.contains(all->child(i)->text(0));
                       all->child(i)->setCheckState(1, on ? Qt::Checked : Qt::Unchecked);
                       checked += on;
                     }
-                    all->setCheckState(1, only.isEmpty() ? Qt::Checked : checked ? Qt::PartiallyChecked : Qt::Unchecked);
+                    all->setCheckState(1, every ? Qt::Checked : checked ? Qt::PartiallyChecked : Qt::Unchecked);
                     if (!checked) {
                       job_.running = false;
                       reply(Result::fail("None of the given nets is in the list"));
@@ -1505,6 +1530,10 @@ void Tools::addViewTools() {
                     if (z >= 0 && z < int(b.zones.size())) items.push_back({ItemType::Zone, z});
                   for (int k : intsArg(a, "keepouts"))
                     if (k >= 0 && k < int(b.keepouts.size())) items.push_back({ItemType::Keepout, k});
+                  if (const int serp = intArg(a, "serpent", -1); a.contains("serpent") && (serp < 0 || serp >= int(b.serpents.size()))) {
+                    reply(Result::fail(QString("No serpent %1 (serpents lists them)").arg(serp)));
+                    return;
+                  }
                   if (a.contains("serpent"))
                     for (int i = 0; i < int(b.tracks.size()); ++i)
                       if (b.tracks[size_t(i)].serp == a.value("serpent").toInt(-1) && b.tracks[size_t(i)].zip < 0) items.push_back({ItemType::Track, i});

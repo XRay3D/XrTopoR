@@ -334,6 +334,9 @@ bool move(Board& b, const Fragment& f, const Motion& m) {
         p.localAngle = normDeg(-p.localAngle);
         for (auto& q : p.shape.poly) q.x = -q.x;
         p.copper = mirrorMask(b, p.copper);
+        // (its stack is read from the other side from now on: applied again it would put the pad back)
+        p.mirror = !p.mirror;
+        p.bottomSide = !p.bottomSide;
       }
     } else {
       c.angle = normDeg(c.angle + m.rotate);
@@ -674,7 +677,9 @@ int straighten(Board& b, const std::vector<int>& tracks) {
   // The runs of the given tracks (core/Runs.h: one net, layer, width and fixation, ended at branch points, vias
   // and pads' centres): each one straight segment between its ends (a new track: no id of a piece it replaces).
   std::vector<char> chosen(b.tracks.size(), 0);
-  for (int ti : tracks) chosen[size_t(ti)] = 1;
+  // (The conductors of a zipped section follow its axis: they are not for straightening one by one.)
+  for (int ti : tracks) chosen[size_t(ti)] = b.tracks[size_t(ti)].zip < 0;
+  std::set<int, std::greater<>> serps;  // the serpents straightened: wires from now on
   std::vector<int> remove;
   std::vector<Track> made;
   for (const Run& r : buildRuns(b, {}, &chosen)) {
@@ -686,12 +691,18 @@ int straighten(Board& b, const std::vector<int>& tracks) {
     t.b = r.steps.back().reversed ? last.a : last.b;
     t.mid.reset();
     t.id = 0;
+    t.serp = -1;
     made.push_back(t);
-    for (const ChainStep& st : r.steps) remove.push_back(st.track);
+    for (const ChainStep& st : r.steps) {
+      remove.push_back(st.track);
+      if (const int sp = b.tracks[size_t(st.track)].serp; sp >= 0) serps.insert(sp);
+    }
   }
   r::sort(remove, std::greater{});
   for (int ti : remove) b.tracks.erase(b.tracks.begin() + ti);
   for (auto& t : made) b.tracks.push_back(t);
+  for (int sp : serps)  // (what is left of one in part straightened is no serpent)
+    b.removeSerpent(sp);
   return int(made.size());
 }
 
@@ -735,6 +746,35 @@ LayerChange changeLayer(Board& b, const std::vector<int>& tracks, LayerId layer)
       for (Track& t : zw.axis) t.width = zw.width();
     }
     rebuildZip(b, z, was);
+    // The conductors lie closer or further there: a wire that stayed on its layer ends where they were.
+    const ZipEnds now = zipEnds(b, z);
+    if (!was.ok || !now.ok) continue;
+    const ZippedWire& zn = b.zips[size_t(z)];
+    for (int side = 0; side < 2; ++side)
+      for (int e = 0; e < 2; ++e) {
+        const Vec2 from = was.p[side][e], to = now.p[side][e];
+        const int net = side ? zn.netP : zn.netN;
+        if ((from - to).len() <= 1) continue;
+        if (r::none_of(b.tracks, [&](const Track& t) { return t.zip != z && t.net == net && t.layer != layer && (sameVertex(t.a.v(), from) || sameVertex(t.b.v(), from)); }) &&
+            r::none_of(b.pads, [&](const Pad& p) { return p.net == net && p.onLayer(layer) && p.shapeGeom().contains(from) && !p.shapeGeom().contains(to); }) &&
+            r::none_of(b.vias, [&](const Via& v) { return onVia(v, from, layer, net) && !onVia(v, to, layer, net); }))
+          continue;
+        Track c;
+        c.a = Point(from);
+        c.b = Point(to);
+        c.width = zn.condWidth;
+        c.layer = layer;
+        c.net = net;
+        c.edited = true;
+        b.tracks.push_back(c);
+      }
+  }
+  // (The sections' conductors were laid anew: more of them or fewer, the others under other numbers.)
+  if (!zipsMoved.empty()) {
+    std::vector<char> now(b.tracks.size(), 0);
+    for (size_t ti = 0; ti < b.tracks.size(); ++ti)
+      now[ti] = b.tracks[ti].layer == layer;  // (asked below of the tracks of other layers only)
+    moved = std::move(now);
   }
   std::vector<Vec2> placed;
   LayerChange res;
@@ -804,7 +844,24 @@ int unlink(Board& b, const Fragment& f) {
   return n;
 }
 
+void fixTrack(Board& b, int track, bool on) {
+  Track& t = b.tracks[size_t(track)];
+  if (t.zip < 0 || t.zip >= int(b.zips.size())) {
+    t.locked = on || t.serp >= 0;
+    return;
+  }
+  const int zip = t.zip;
+  b.zips[size_t(zip)].fixed = on;
+  for (Track& c : b.tracks)
+    if (c.zip == zip) c.locked = on;
+}
+
 void changeNet(Board& b, const Fragment& f, const std::vector<int>& pads, int net) {
+  // A zipped section is of its two nets: with a conductor given another it is a pair no more.
+  std::set<int, std::greater<>> apart;
+  for (int ti : f.tracks)
+    if (const Track& t = b.tracks[ti]; t.zip >= 0 && t.net != net) apart.insert(t.zip);
+  for (int z : apart) b.removeZip(z);
   for (int ti : f.tracks) b.tracks[ti].net = net;
   for (int vi : f.vias) b.vias[vi].net = net;
   for (int zi : f.zones) b.zones[zi].net = net;
@@ -812,9 +869,9 @@ void changeNet(Board& b, const Fragment& f, const std::vector<int>& pads, int ne
   if (net == kNoNet) removeNetless(b);  // (a wire given no net goes)
 }
 
-std::string removeNet(Board& b, int net) { return removeNets(b, {net}); }
+std::string removeNet(Board& b, int net, std::vector<int>* tracksAfter) { return removeNets(b, {net}, tracksAfter); }
 
-std::string removeNets(Board& b, std::vector<int> nets) {
+std::string removeNets(Board& b, std::vector<int> nets, std::vector<int>* tracksAfter) {
   r::sort(nets);
   nets.erase(r::unique(nets).begin(), nets.end());
   if (nets.empty()) return {};
@@ -865,7 +922,15 @@ std::string removeNets(Board& b, std::vector<int> nets) {
   }
   std::erase_if(b.hispeed.search.excludedNets, gone);
   b.rebuildNetIndex();  // (the names' numbers moved: a net looked up by name was found under the old one)
-  removeNetless(b);     // (its wires go with it: there are no wires of no net)
+  // Its wires go with it: there are no wires of no net. (A section of one net is no pair.)
+  for (int z = int(b.zips.size()) - 1; z >= 0; --z)
+    if (b.zips[size_t(z)].netP == kNoNet || b.zips[size_t(z)].netN == kNoNet) b.removeZip(z);
+  if (tracksAfter) {
+    tracksAfter->clear();
+    int left = 0;
+    for (const Track& t : b.tracks) tracksAfter->push_back(t.net == kNoNet ? -1 : left++);
+  }
+  removeNetless(b);
   if (b.rules) compileRules(b);
   return {};
 }
@@ -902,7 +967,13 @@ std::string renameNet(Board& b, int net, const std::string& name) {
   if (name.empty()) return "an empty name";
   if (b.nets[size_t(net)].name == name) return {};
   if (r::contains(b.nets, name, &Net::name)) return "the name is taken";
+  // (the signals name their nets too, and the search the nets it leaves out)
+  auto signalsFollow = [was = b.nets[size_t(net)].name, &name](Board& x) {
+    for (SignalCluster& c : x.hispeed.clusters) r::replace(c.nets, was, name);
+    r::replace(x.hispeed.search.excludedNets, was, name);
+  };
   if (!b.rules) {
+    signalsFollow(b);
     b.nets[size_t(net)].name = name;
     b.rebuildNetIndex();  // (the net is looked up by its new name)
     return {};
@@ -920,6 +991,7 @@ std::string renameNet(Board& b, int net, const std::string& name) {
   };
   Board trial = b;
   trial.nets[size_t(net)].name = name;
+  signalsFollow(trial);
   compileRules(trial);
   if (given(trial) != given(b)) return "the design's rules name the net";
   b = std::move(trial);
@@ -987,6 +1059,22 @@ Clip copy(const Board& b, const Fragment& f) {
   for (int di : f.details) c.details.push_back(b.graphics[di]);
   for (auto& n : b.nets) c.nets.push_back(n.name);
   for (auto& l : b.layers) c.layers.push_back(l.name);
+  // The serpents copied whole go with their pieces; of one copied in part only the wire.
+  std::map<int, int> kept;
+  for (Track& t : c.tracks) {
+    if (t.serp < 0) continue;
+    auto it = kept.find(t.serp);
+    if (it == kept.end()) {
+      int to = -1;
+      const bool known = t.serp < int(b.serpents.size());
+      if (known && t.zip < 0 && r::count(b.tracks, t.serp, &Track::serp) == r::count_if(f.tracks, [&](int ti) { return b.tracks[ti].serp == t.serp; })) {
+        to = int(c.serpents.size());
+        c.serpents.push_back(b.serpents[size_t(t.serp)]);
+      }
+      it = kept.emplace(t.serp, to).first;
+    }
+    t.serp = it->second;
+  }
   Fragment g = f;
   g.components.clear();
   BBox bb = bboxOf(b, g);
@@ -1000,6 +1088,7 @@ Fragment paste(Board& b, const Clip& c, Vec2 at) {
   Motion m;
   m.shift = at - c.origin;
   Fragment f;
+  std::map<int, int> serpAt;  // the clip's serpent: the board's
   for (Track t : c.tracks) {
     t.layer = layer(t.layer);
     if (t.layer < 0) continue;
@@ -1008,6 +1097,19 @@ Fragment paste(Board& b, const Clip& c, Vec2 at) {
     t.locked = false;
     t.id = 0;  // new copper: no id of the copied one's
     t.zip = -1;
+    if (t.serp >= 0) {
+      if (t.serp >= int(c.serpents.size())) {
+        t.serp = -1;
+      } else {
+        auto [it, fresh] = serpAt.try_emplace(t.serp, int(b.serpents.size()));
+        if (fresh) {
+          b.serpents.push_back(c.serpents[size_t(t.serp)]);
+          b.serpents.back().id.clear();  // (a serpent of its own)
+        }
+        t.serp = it->second;
+        t.locked = true;  // (as every serpent's pieces)
+      }
+    }
     t.a = m.apply(t.a);
     t.b = m.apply(t.b);
     if (t.mid) t.mid = m.apply(*t.mid);
@@ -1079,6 +1181,9 @@ void erase(Board& b, const Fragment& f) {
     idx.erase(first, last);
     for (int i : idx) list.erase(list.begin() + i);
   };
+  std::set<int, std::greater<>> serps;
+  for (int ti : f.tracks)
+    if (b.tracks[size_t(ti)].serp >= 0) serps.insert(b.tracks[size_t(ti)].serp);
   drop(b.tracks, f.tracks);
   drop(b.vias, f.vias);
   drop(b.zones, f.zones);
@@ -1088,6 +1193,11 @@ void erase(Board& b, const Fragment& f) {
   // A zipped section with no conductor left goes too.
   for (int z = int(b.zips.size()) - 1; z >= 0; --z)
     if (r::none_of(b.tracks, [&](const Track& t) { return t.zip == z; })) b.removeZip(z);
+  // ... and so does a serpent (one on a section's axis is that section's).
+  for (int s : serps)
+    if (r::none_of(b.tracks, [&](const Track& t) { return t.serp == s; }) &&
+        r::none_of(b.zips, [&](const ZippedWire& z) { return r::contains(z.axis, s, &Track::serp); }))
+      b.removeSerpent(s);
 }
 
 std::vector<int> removeDegenerate(Board& b) {
