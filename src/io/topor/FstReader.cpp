@@ -86,7 +86,10 @@ struct Reader {
   };
   std::map<std::string, std::map<int, LibPin>> libPins;                            // schematic component -> pinNum -> its pin
   std::map<std::pair<std::string, std::string>, std::map<int, int>> pinpacks;  // (component, footprint) -> padNum -> pinNum
-  std::map<std::string, int> pinToPad;                 // "comp\x01pinName" and "comp\x02padNum"
+  std::map<std::string, int> pinToPad;                 // "comp\x01name" and "comp\x02padNum"
+  // A PinRef names the pad, by the pad's name: the component's pin on it may have the name of another pad. The files
+  // of XrTopoR to 0.3.1 named the pin.
+  bool pinsFirst = false;
   std::string firstViastack;
   std::string preferredViastack;  // the type the design's own vias use (TopoR routes with it when any type is allowed)
   LayerId edge = -1;
@@ -429,7 +432,8 @@ struct Reader {
   }
 
   // Converts a Figure element (Line, Arc*, Circle, Rect, Polygon, Filled*, Polyline, Contour...)
-  // into drawing primitives in the fst frame.
+  // into drawing primitives in the fst frame. A Line of three sides or more back to its start is
+  // a contour, as a footprint has it.
   void figure(const Element& f, std::vector<FpGraphic>& out, const std::string& layer, double width) const {
     FpGraphic g;
     g.layer = layer;
@@ -437,6 +441,12 @@ struct Reader {
     auto emit = [&](FpGraphic x) { out.push_back(std::move(x)); };
     if (f.is("Line")) {
       auto dots = f.findAll("Dot");
+      if (dots.size() > 3 && (pt(dots.back()) - pt(dots.front())).len() < 1e-6) {
+        g.kind = GraphicKind::Poly;
+        for (size_t i = 0; i + 1 < dots.size(); ++i) g.pts.push_back(pt(dots[i]));
+        emit(g);
+        return;
+      }
       for (size_t i = 1; i < dots.size(); ++i) {
         g.kind = GraphicKind::Line;
         g.a = pt(dots[i - 1]);
@@ -715,8 +725,8 @@ struct Reader {
       pinToPad[key(c.ref, '\x01', fpad.name)] = pi;
       pinToPad[key(c.ref, '\x02', std::to_string(fpad.padNum))] = pi;
     }
-    // The pins of the schematic component on these pads: their equivalence, and their names — the netlist names
-    // a pin by its name, which need not be the pad's.
+    // The pins of the schematic component on these pads: their equivalence, and their names, which need not be the
+    // pads'.
     if (auto lp = libPins.find(compRef); lp != libPins.end()) {
       const auto pack = pinpacks.find({compRef, c.footprint});
       for (auto& fpad : fp.pads) {
@@ -737,7 +747,8 @@ struct Reader {
         p.gate = pin->second.gate;
         p.gateEqual = pin->second.gateEqual;
         if (!pin->second.name.empty()) {
-          pinToPad[key(c.ref, '\x01', pin->second.name)] = pi->second;
+          const auto [at, fresh] = pinToPad.try_emplace(key(c.ref, '\x01', pin->second.name), pi->second);
+          if (!fresh && pinsFirst) at->second = pi->second;
           if (pin->second.name != p.number) p.pin = pin->second.name;
         }
       }
@@ -1575,7 +1586,12 @@ struct Reader {
       for (Track& t : zip.axis) t.width = zip.width();
     }
     if (auto* coppers = cn.find("Coppers"))
-      for (auto* c : coppers->findAll("Copper")) readCopper(*c);
+      for (int at = 0; auto* c : coppers->findAll("Copper")) {
+        const auto own = ownCoppers.find(at++);
+        if (own == ownCoppers.end()) readCopper(*c);
+        else if (own->second->is("Drawing")) readDrawnCopper(*c, *own->second);
+        else readCopper(*c, own->second);
+      }
   }
 
   std::map<std::string, int, std::less<>> serpentIndex, zipIndex;
@@ -1660,11 +1676,35 @@ struct Reader {
     if (it == b.keepouts.end()) b.keepouts.push_back(std::move(k));
     else if (it->layers) it->layers |= k.layers;
   }
-  void readCutouts(const std::string& text) {
-    const std::string mark = "<?" + std::string(kCutoutsMark);
+  // An instruction of the program's after the document.
+  static std::optional<Element> instruction(const std::string& text, std::string_view name) {
+    const std::string mark = "<?" + std::string(name);
     const size_t at = text.rfind(mark), end = at == std::string::npos ? at : text.find("?>", at);
-    if (end == std::string::npos) return;
+    if (end == std::string::npos) return std::nullopt;
     auto doc = xml::parse(std::string_view(text).substr(at + mark.size(), end - at - mark.size()));
+    if (!doc) return std::nullopt;
+    return std::move(*doc);
+  }
+
+  // The areas that are stripes or drawings here, by their place (kCoppersMark).
+  std::optional<Element> ownCoppersDoc;
+  std::map<int, const Element*> ownCoppers;
+  void readOwnCoppers(const std::string& text) {
+    ownCoppersDoc = instruction(text, kCoppersMark);
+    if (!ownCoppersDoc) return;
+    for (const Element& e : ownCoppersDoc->kids) ownCoppers[int(e.num("copper", -1))] = &e;
+  }
+  void readDrawnCopper(const Element& c, const Element& drawing) {
+    const Element* lr = c.find("LayerRef");
+    const LayerId layer = lr ? copperByName(lr->attr("name")) : -1;
+    if (layer < 0) return;
+    std::vector<FpGraphic> figs;
+    for (auto& f : drawing.kids) figure(f, figs, "", drawing.num("lineWidth"));
+    for (auto& f : figs) b.graphics.push_back(toGraphic(f, layer));
+  }
+
+  void readCutouts(const std::string& text) {
+    const auto doc = instruction(text, kCutoutsMark);
     if (!doc) return;
     cutoutsApart = true;
     for (auto* e : doc->findAll("Cutout")) {
@@ -1683,7 +1723,8 @@ struct Reader {
     }
   }
 
-  void readCopper(const Element& c) {
+  // `stripe`: its lines and width, when the area is one.
+  void readCopper(const Element& c, const Element* stripe = nullptr) {
     const Element* lr = c.find("LayerRef");
     if (!lr) return;
     LayerId layer = copperByName(lr->attr("name"));
@@ -1709,11 +1750,11 @@ struct Reader {
     connection(z.vias, "connectVia", "ThermalVia");
     z.removeIslands = c.flag("deleteUnconnected");
     z.minIslandArea = c.num("minSquare") * double(len(1)) * double(len(1));
-    z.lineWidth = len(c.num("lineWidth"));
+    z.lineWidth = len((stripe ? *stripe : c).num("lineWidth"));
     z.solid = c.attr("state") == "Locked";  // (TopoR's «Зафиксирована»: the copper stays as it is)
     // The area's figure as TopoR drew it: a circle, a rectangle, a contour with arcs — or lines and arcs end to
     // start (a stripe of copper).
-    if (auto* sh = c.find("Shape"))
+    if (auto* sh = stripe ? stripe : c.find("Shape"))
       for (auto& f : sh->kids) {
         std::vector<FpGraphic> figs;
         figure(f, figs, "", 0);
@@ -1778,6 +1819,7 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
   if (!root.is("TopoR_PCB_File")) return std::unexpected(std::string("not a TopoR PCB file"));
   auto b = std::make_unique<Board>();
   Reader r(*b);
+  if (auto* program = root.path({"Header", "Program"})) r.pinsFirst = program->text == "XrTopoR";
   if (auto* units = root.path({"Header", "Units"})) {
     auto d = units->attr("dist", "mm");
     if (d == "mm") r.s = double(kNmPerMm);
@@ -1807,6 +1849,7 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
   if (auto* groups = root.find("Groups")) r.readGroups(*groups);
   if (auto* cs = root.find("Constructive")) r.readKeepouts(*cs);
   r.readCutouts(text);
+  r.readOwnCoppers(text);
   if (auto* hs = root.find("HiSpeedRules")) r.readHiSpeed(*hs);
   if (auto* cn = root.find("Connectivity"))
     if (auto* vias = cn->find("Vias")) {

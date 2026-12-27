@@ -13,6 +13,9 @@ namespace xr::io {
 // The instruction after the document (<?xrtopor-cutouts …?>, skipped by every other program) with the cutouts of the
 // pours the format has no place for: those that reach no area.
 inline constexpr std::string_view kCutoutsMark = "xrtopor-cutouts";
+// ... and what some of its areas of copper, by their place among them, are here: TopoR has only closed ones, so a
+// stripe goes as its contour, and so do the drawings on a layer of copper, which it has nowhere else.
+inline constexpr std::string_view kCoppersMark = "xrtopor-coppers";
 
 Result<BoardPtr> readFst(const std::string& text, const std::string& path);
 std::string writeFst(const Board& b);

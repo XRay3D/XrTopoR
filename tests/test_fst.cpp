@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <functional>
 
 #include <cmath>
 #include <algorithm>
@@ -10,7 +11,9 @@
 #include <tuple>
 
 #include "core/Connectivity.h"
+#include "core/Padstack.h"
 #include "core/ZoneFill.h"
+#include "geom/Geometry.h"
 #include "io/BoardIO.h"
 #include "io/Report.h"
 #include "io/topor/Fst.h"
@@ -1258,4 +1261,129 @@ TEST(FstIO, SignalGroupsAndSearchRoundTrip) {
   EXPECT_FALSE(h.search.names[0].enabled);
   EXPECT_EQ(h.search.names[0].pos, "_P");
   EXPECT_EQ(h.search.excludedNets, (std::vector<std::string>{"GND", "1V8"}));
+}
+
+// A PinRef names the pad, not the pin of the schematic component: they part in MinVia.fst, whose nets are the master's.
+TEST(FstIO, PinRefsNameThePads) {
+  auto nets = [](const Board& b) {
+    std::map<std::tuple<std::string, long, long>, std::string> m;
+    for (const Pad& p : b.pads)
+      if (p.component >= 0) {
+        const Vec2 at = p.localPos.v();
+        m[{b.components[size_t(p.component)].ref, std::lround(at.x / 20000), std::lround(at.y / 20000)}] = p.net >= 0 ? b.nets[size_t(p.net)].name : "";
+      }
+    return m;
+  };
+  auto fst = io::loadBoard(data("topor/Example_05/MinVia.fst")), master = io::loadBoard(data("topor/Example_05/MinVia_master.PCB"));
+  ASSERT_TRUE(fst && master);
+  const auto is = nets(**fst), was = nets(**master);
+  int common = 0;
+  for (auto& [pad, net] : was)
+    if (auto it = is.find(pad); it != is.end()) {
+      ++common;
+      EXPECT_EQ(it->second, net) << std::get<0>(pad);
+    }
+  EXPECT_GT(common, 400);
+  EXPECT_FALSE(r::all_of((*fst)->pads, [](const Pad& p) { return p.designator() == p.number; })) << "the pins have names of their own";
+  // Written, every reference is to a pad by its name or its place, and the nets are the same.
+  const std::string text = io::writeFst(**fst);
+  auto again = io::readFst(text, "rt.fst");
+  ASSERT_TRUE(again) << again.error();
+  EXPECT_TRUE(nets(**again) == is);
+  auto doc = xml::parse(text);
+  ASSERT_TRUE(doc);
+  std::set<std::pair<std::string, std::string>> pads;
+  for (const Component& c : (*fst)->components)
+    for (int p : c.pads) pads.emplace(c.ref, (*fst)->pads[size_t(p)].number);
+  int refs = 0;
+  for (auto* n : doc->find("NetList")->findAll("Net"))
+    for (auto* ref : n->findAll("PinRef")) {
+      ++refs;
+      EXPECT_TRUE(pads.contains({std::string(ref->attr("compName")), std::string(ref->attr("pinName"))}));
+    }
+  EXPECT_GT(refs, 50);
+}
+
+// What TopoR's importer stops at (tried on TopoR 7.0): a contour among a footprint's drawings, an area of copper or an
+// island without its Voids, an open area. A drawing on copper it takes for the board's outline. All of it comes back.
+TEST(FstIO, WrittenAsTopoRsImporterTakesIt) {
+  auto t = io::loadBoard(data("tt.kicad_pcb"));
+  ASSERT_TRUE(t) << t.error();
+  Board& b = **t;
+  const LayerId top = b.topCopper();
+  auto figure = [&](GraphicKind kind, LayerId l, Vec2 from, Vec2 to, bool filled) {
+    Graphic g;
+    g.kind = kind, g.layer = l, g.a = from, g.b = to, g.filled = filled, g.width = 200000;
+    return g;
+  };
+  auto poly = [&](LayerId l, std::vector<Vec2> pts, std::vector<double> arcs, bool filled) {
+    Graphic g = figure(GraphicKind::Poly, l, {}, {}, filled);
+    g.pts = std::move(pts), g.arcs = std::move(arcs);
+    return g;
+  };
+  const std::vector<Vec2> corner{{150e6, 110e6}, {156e6, 110e6}, {156e6, 114e6}};
+  const size_t drawn = b.graphics.size();
+  b.graphics.push_back(figure(GraphicKind::Line, top, {150e6, 105e6}, {160e6, 105e6}, false));
+  b.graphics.push_back(figure(GraphicKind::Circle, top, {165e6, 108e6}, {167e6, 108e6}, false));
+  b.graphics.push_back(figure(GraphicKind::Rect, top, {176e6, 106e6}, {180e6, 110e6}, true));
+  b.graphics.push_back(poly(top, corner, {0, 60, 0}, false));
+  const std::vector<Graphic> onCopper(b.graphics.begin() + long(drawn), b.graphics.end());
+  const auto silk = LayerId(r::find_if(b.layers, [](const Layer& l) { return l.kind == LayerKind::Silk; }) - b.layers.begin());
+  Component& c = b.components[0];
+  for (bool filled : {false, true})
+    for (const std::vector<double>& arcs : {std::vector<double>{}, std::vector<double>{0, 60, 0}}) c.graphics.push_back(poly(silk, corner, arcs, filled));
+  Zone s;
+  s.layer = top;
+  s.lineWidth = mmToNm(0.8);
+  s.setShape(std::vector<Graphic>{figure(GraphicKind::Line, top, {182e6, 106e6}, {188e6, 106e6}, false)});
+  refreshSolidZone(s);
+  b.zones.push_back(s);
+  syncPadsFromStacks(b);
+
+  const std::string text = io::writeFst(b);
+  auto doc = xml::parse(text);
+  ASSERT_TRUE(doc);
+  std::function<void(const xml::Element&, const xml::Element*)> look = [&](const xml::Element& e, const xml::Element* parent) {
+    if (e.is("Copper") || e.is("Island")) EXPECT_TRUE(e.find("Voids")) << e.name;
+    if (parent && parent->is("Copper") && e.is("Shape")) EXPECT_FALSE(e.find("Polyline"));
+    if (parent && parent->is("Details")) EXPECT_FALSE(e.find("Contour") || e.find("Polyline") || e.find("FilledContour"));
+    if (parent && parent->is("MechLayerObjects")) EXPECT_NE(e.find("LayerRef")->attr("name"), b.layers[size_t(top)].name);
+    if (e.is("Padstack")) EXPECT_NE(e.attr("type"), "MountHole");
+    for (auto& k : e.kids) look(k, &e);
+  };
+  look(*doc, nullptr);
+  EXPECT_TRUE(text.contains("type=\"MountingHole\""));
+
+  auto again = io::readFst(text, "rt.fst");
+  ASSERT_TRUE(again) << again.error();
+  const Board& a = **again;
+  std::vector<Graphic> back;
+  r::copy_if(a.graphics, std::back_inserter(back), [&](const Graphic& g) { return a.layers[size_t(g.layer)].kind == LayerKind::Copper; });
+  ASSERT_EQ(back.size(), onCopper.size());
+  for (size_t i = 0; i < back.size(); ++i) {
+    EXPECT_EQ(back[i].kind, onCopper[i].kind);
+    EXPECT_EQ(back[i].filled, onCopper[i].filled);
+    EXPECT_EQ(back[i].width, onCopper[i].width);
+    EXPECT_EQ(back[i].hasArcs(), onCopper[i].hasArcs());
+  }
+  ASSERT_EQ(a.zones.size(), b.zones.size());
+  EXPECT_TRUE(a.zones.back().open());
+  EXPECT_EQ(a.zones.back().lineWidth, s.lineWidth);
+  // The pour with its holes.
+  auto copper = [](const Zone& z) {
+    double area = 0;
+    size_t holes = 0;
+    for (const Island& i : zoneIslands(z)) {
+      area += std::abs(polygonArea(i.outer)), holes += i.holes.size();
+      for (auto& h : i.holes) area -= std::abs(polygonArea(h));
+    }
+    return std::pair(area / 1e12, holes);
+  };
+  const auto [area, holes] = copper(b.zones[0]);
+  EXPECT_GT(holes, 10u);
+  EXPECT_NEAR(copper(a.zones[0]).first, area, 0.05);
+  EXPECT_EQ(copper(a.zones[0]).second, holes);
+  // The bend of the component's contour, the way it was drawn.
+  const auto arcs = r::count_if(a.components[0].graphics, [](const Graphic& g) { return g.kind == GraphicKind::Arc && std::abs(g.m.x - 155.46e6) < 0.02e6; });
+  EXPECT_EQ(arcs, 1);
 }

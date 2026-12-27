@@ -342,7 +342,7 @@ struct Writer {
   void writeStack(const Padstack& ps) {
     std::vector<std::pair<std::string, std::string>> at{{"name", ps.name}};
     if (ps.type == PadstackType::SMD) at.push_back({"type", "SMD"});
-    else if (ps.type == PadstackType::MountHole) at.push_back({"type", "MountHole"});
+    else if (ps.type == PadstackType::MountHole) at.push_back({"type", "MountingHole"});
     if (ps.type != PadstackType::SMD) at.push_back({"holeDiameter", mm(double(ps.drill))});
     at.push_back({"metallized", onOff(ps.plated)});
     if (ps.connect != PadConnect::Unset)
@@ -706,6 +706,36 @@ struct Writer {
     writeFigure(g);
     x.close();
   }
+  // A footprint's drawing. TopoR's importer takes no contours here («Синтаксическая ошибка»): one that is not filled
+  // is a Line back to its start, its arcs apart from it, a filled one a Polygon with its arcs in chords.
+  void writeFootprintDetail(const std::string& layer, const Graphic& g) {
+    if (g.kind != GraphicKind::Poly || (g.pts.size() < 3 && !g.hasArcs()) || (g.filled && !g.hasArcs())) return writeDetail(layer, g);
+    Graphic one = g, down = g;
+    one.arcs.clear();
+    down.mirrorArcs();  // (the angles are Y up, the board's frame is Y down)
+    if (g.filled) {
+      one.pts = down.path(0.002);  // (mm)
+      return writeDetail(layer, one);
+    }
+    if (!g.hasArcs()) {
+      x.open("Detail", {{"lineWidth", mm(double(g.width))}});
+      x.empty("LayerRef", {{"name", layer}});
+      x.open("Line");
+      for (size_t i = 0; i <= g.pts.size(); ++i) xy("Dot", g.pts[i % g.pts.size()]);
+      x.close();
+      x.close();
+      return;
+    }
+    for (size_t i = 0; i < g.pts.size(); ++i) {
+      one.pts.clear();
+      one.a = g.pts[i];
+      one.b = g.pts[(i + 1) % g.pts.size()];
+      const double deg = down.arcOf(i);
+      one.kind = deg != 0 ? GraphicKind::Arc : GraphicKind::Line;
+      if (deg != 0) one.m = arcMiddle(one.a, one.b, deg);
+      writeDetail(layer, one);
+    }
+  }
 
   void writeFootprints() {
     // One representative component per footprint.
@@ -745,7 +775,7 @@ struct Writer {
       }
       if (!d.graphics.empty()) {
         x.open("Details");
-        for (auto& [layer, g] : d.graphics) writeDetail(layer, g);
+        for (auto& [layer, g] : d.graphics) writeFootprintDetail(layer, g);
         x.close();
       }
       x.close();
@@ -1081,14 +1111,15 @@ struct Writer {
         if (p.component < 0 || free_[size_t(p.component)] || p.mounting) continue;  // (those name their net themselves)
         const Component& c = b.components[p.component];
         const std::string& ref = compName[size_t(p.component)];
-        // Pads are referenced by name unless the footprint has duplicate pad names.
+        // A PinRef names the pad (TopoR finds no pin by the name of the component's). By its place when the name is of
+        // several, or of another pad's pin: the files of XrTopoR to 0.3.1 named the pin.
         int dup = 0, idx = 0;
         for (size_t k = 0; k < c.pads.size(); ++k)
           if (c.pads[k] == pi) idx = int(k);
-        const std::string name = pinName(c, size_t(idx));
+        const std::string& name = p.number;
         for (size_t k = 0; k < c.pads.size(); ++k)
           if (pinName(c, k) == name || b.pads[size_t(c.pads[k])].number == name) ++dup;
-        if (dup == 1) x.empty("PinRef", {{"compName", ref}, {"pinName", name}});
+        if (dup <= 1 && !name.empty()) x.empty("PinRef", {{"compName", ref}, {"pinName", name}});
         else x.empty("PadRef", {{"compName", ref}, {"padNum", std::to_string(idx + 1)}});
       }
       x.close();
@@ -1517,10 +1548,15 @@ struct Writer {
     x.open("Wires");
     writeWires();
     x.close();
-    if (!r::all_of(b.zones, [&](const Zone& z) { return ownPlane(z); })) {
+    // The drawings on copper: areas of copper as drawn, of no net. (TopoR takes a Detail there for the board's outline.)
+    std::vector<const Graphic*> drawn;
+    for (const Graphic& g : b.graphics)
+      if (g.layer >= 0 && g.layer < int(b.layers.size()) && b.layers[size_t(g.layer)].kind == LayerKind::Copper && !layerName[g.layer].empty()) drawn.push_back(&g);
+    if (!drawn.empty() || !r::all_of(b.zones, [&](const Zone& z) { return ownPlane(z); })) {
       x.open("Coppers");
       for (auto& z : b.zones)
         if (!ownPlane(z)) writeCopper(z);
+      for (const Graphic* g : drawn) writeDrawnCopper(*g);
       x.close();
     }
     x.close();
@@ -1659,12 +1695,82 @@ struct Writer {
     return out;
   }
 
+  // What some of the areas written are here (kCoppersMark).
+  struct OwnCopper {
+    int at;                   // its place among them
+    const Zone* stripe;       // a stripe, or
+    const Graphic* drawing;   // a drawing
+  };
+  std::vector<OwnCopper> own_;
+  int coppers_ = 0;  // written so far
+  std::string ownCoppers() {
+    if (own_.empty()) return {};
+    xml::Writer main = std::exchange(x, xml::Writer{"\t", "\r\n"});
+    x.open("Coppers");
+    for (const OwnCopper& o : own_) {
+      x.open(o.stripe ? "Stripe" : "Drawing", {{"copper", std::to_string(o.at)}, {"lineWidth", mm(double(o.stripe ? o.stripe->lineWidth : o.drawing->width))}});
+      if (o.stripe) writeStripe(*o.stripe);
+      else writeFigure(fstGraphic(*o.drawing));
+      x.close();
+    }
+    x.close();
+    std::string out = std::move(x).str();
+    x = std::move(main);
+    return out;
+  }
+
+  // Lines and arcs end to start: one Polyline.
+  void writeStripe(const Zone& z) {
+    x.open("Polyline");
+    xy("Start", toFst(z.shape.front().a));
+    for (const Graphic& g : z.shape) {
+      const Graphic l = fstGraphic(g);
+      auto arc = l.kind == GraphicKind::Arc ? ArcGeom::fromThreePoints(l.a, l.m, l.b) : ArcGeom{};
+      if (arc.valid) {
+        x.open(arc.sweep >= 0 ? "SegmentArcCCW" : "SegmentArcCW");
+        xy("Center", arc.center);
+      } else {
+        x.open("SegmentLine");
+      }
+      xy("End", l.b);
+      x.close();
+    }
+    x.close();
+  }
+
+  void writeDrawnCopper(const Graphic& g) {
+    Zone z;
+    z.layer = g.layer;
+    z.lineWidth = g.width;
+    z.solid = true;
+    if (g.closed() && !g.filled) {  // its line alone
+      const Polyline pts = g.path();
+      std::vector<Graphic> sides;
+      for (size_t i = 0; i < pts.size(); ++i) {
+        Graphic side;
+        side.kind = GraphicKind::Line;
+        side.a = pts[i];
+        side.b = pts[(i + 1) % pts.size()];
+        sides.push_back(side);
+      }
+      z.setShape(std::move(sides));
+    } else {
+      z.setShape(g);
+    }
+    refreshSolidZone(z);
+    if (z.filled.empty() || !written(z)) return;
+    own_.push_back({coppers_, nullptr, &g});
+    writeCopper(z);
+  }
+
   void writeCopper(const Zone& z) {
     if (!written(z)) return;
+    if (z.open() && (own_.empty() || own_.back().at != coppers_)) own_.push_back({coppers_, &z, nullptr});
+    ++coppers_;
     auto how = [](const ZoneThermal& t) { return t.connection == PadConnection::Thermal ? "Thermal" : t.connection == PadConnection::None ? "None" : "Direct"; };
     x.open("Copper", {{"priority", std::to_string(z.priority)}, {"useBackoff", onOff(z.useClearance)},
                       {"backoff", mm(z.clearance > 0 ? z.clearance : b.netClasses[0].clearance)},
-                      {"connectPad", how(z.pads)}, {"connectVia", how(z.vias)}, {"lineWidth", mm(double(z.lineWidth))},
+                      {"connectPad", how(z.pads)}, {"connectVia", how(z.vias)}, {"lineWidth", mm(z.open() ? 0.0 : double(z.lineWidth))},
                       {"minSquare", num(z.minIslandArea / 1e12, 6)}, {"deleteUnconnected", onOff(z.removeIslands)},
                       {"state", z.alwaysCopper() ? "Locked" : z.filled.empty() ? "Unpoured" : "Poured"}});
     x.empty("LayerRef", {{"name", layerName[z.layer]}});
@@ -1684,22 +1790,7 @@ struct Writer {
     thermal("ThermalVia", z.vias);
     x.open("Shape");
     if (z.open()) {
-      // Lines and arcs end to start: one Polyline.
-      x.open("Polyline");
-      xy("Start", toFst(z.shape.front().a));
-      for (const Graphic& g : z.shape) {
-        const Graphic l = fstGraphic(g);
-        auto arc = l.kind == GraphicKind::Arc ? ArcGeom::fromThreePoints(l.a, l.m, l.b) : ArcGeom{};
-        if (arc.valid) {
-          x.open(arc.sweep >= 0 ? "SegmentArcCCW" : "SegmentArcCW");
-          xy("Center", arc.center);
-        } else {
-          x.open("SegmentLine");
-        }
-        xy("End", l.b);
-        x.close();
-      }
-      x.close();
+      writeFilledContour(zoneContour(z));  // (TopoR has closed areas only: the stripe itself is after the document)
     } else if (!z.shape.empty() && (z.shape.front().kind != GraphicKind::Poly || z.shape.front().hasArcs())) {
       Graphic l = fstGraphic(z.shape.front());
       l.filled = true;
@@ -1708,24 +1799,26 @@ struct Writer {
       writeFilledContour(z.outline);
     }
     x.close();
-    // The keepouts of the pours on its layer that reach it: its cutouts.
-    bool voids = false;
+    // The keepouts of the pours on its layer that reach it: its cutouts. (With none too, and in every
+    // island: TopoR's importer stops at an area without the element.)
+    x.open("Voids");
     for (const Keepout& k : b.keepouts)
       for (const Graphic& g : k.shape) {
         if (!cutoutOf(k, g, z)) continue;
-        if (!voids) x.open("Voids");
-        voids = true;
         Graphic l = fstGraphic(g);
         l.filled = true;
         writeFigure(l);
       }
-    if (voids) x.close();
+    x.close();
     if (!z.filled.empty()) {
       x.open("Islands");
-      for (auto& f : z.filled) {
-        if (f.size() < 3) continue;
+      // (Its holes apart: TopoR does not fill a contour with cuts to them.)
+      for (const Island& island : zoneIslands(z)) {
         x.open("Island");
-        writeFilledContour(f);
+        writeFilledContour(island.outer);
+        x.open("Voids");
+        for (const Polyline& hole : island.holes) writeFilledContour(hole);
+        x.close();
         x.close();
       }
       x.close();
@@ -1841,6 +1934,7 @@ struct Writer {
     }
     x.close();
     if (const std::string kept = meta ? std::string() : cutouts(); !kept.empty()) x.instruction(kCutoutsMark, kept);
+    if (const std::string kept = ownCoppers(); !kept.empty()) x.instruction(kCoppersMark, kept);
     std::string out = "\xEF\xBB\xBF" + std::move(x).str();
     return out;
   }
