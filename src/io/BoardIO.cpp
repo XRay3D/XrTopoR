@@ -103,9 +103,34 @@ static Result<void> saveDesign(const Board& b, const std::string& path) {
   }
 }
 
+Result<std::string> setAside(const std::string& path) {
+  std::error_code ec;
+  if (!std::filesystem::exists(fsPath(path), ec)) return std::string();
+  std::string to = path + ".bak";
+  for (int i = 2; std::filesystem::exists(fsPath(to), ec); ++i) to = path + ".bak" + std::to_string(i);
+  std::filesystem::rename(fsPath(path), fsPath(to), ec);
+  if (ec) return std::unexpected(path + ": " + ec.message());
+  return to;
+}
+
+static bool readsAsDesign(const std::string& path) {
+  try {
+    auto text = readFile(path);
+    return text && readFst(*text, path);
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 Result<void> saveBoard(const Board& b, const std::string& path) {
   if (auto r = saveDesign(b, path); !r) return r;
   if (!keepsDesignMeta(detectFormat(path))) return {};
+  // One that did not read as the design was opened, and does not still (half synchronised, damaged): the design's rules
+  // and signals may be got back from it, and this board is without them.
+  if (const std::string meta = designMetaPath(path); !b.designMeta.error.empty())
+    if (!readsAsDesign(meta))
+      if (auto r = setAside(meta); !r)
+        return std::unexpected("the design is saved, the file of its rules and signals beside it is not: " + r.error());
   if (auto r = writeFile(designMetaPath(path), writeDesignMeta(b)); !r)
     return std::unexpected("the design is saved, the file of its rules and signals beside it is not: " + r.error());
   return {};

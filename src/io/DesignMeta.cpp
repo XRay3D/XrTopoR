@@ -8,6 +8,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <optional>
 #include <unordered_map>
 
 #include "core/Rules.h"
@@ -137,19 +138,94 @@ class ByPlace {
   std::unordered_multimap<uint64_t, int> cells_;
 };
 
-void applyObjects(Board& b, const xml::Element& o, bool fileKeepsLocks) {
-  auto netName = [&](int i) { return i >= 0 && i < int(b.nets.size()) ? b.nets[size_t(i)].name : std::string(); };
+LayerOf layersByName(const Board& b, const xml::Element* o) {
   std::map<std::string, LayerId, std::less<>> layers;
-  if (auto* ls = o.find("Layers"))
+  if (auto* ls = o ? o->find("Layers") : nullptr)
     for (auto* e : ls->findAll("Layer")) {
       LayerId l = b.findLayer(std::string(e->attr("name")));
       if (l < 0 && e->num("copper", -1) >= 0) l = b.copperByIndex(int(e->num("copper")));
       layers[std::string(e->attr("name"))] = l;
     }
-  const LayerOf layerOf = [&](std::string_view name) {
+  return [layers = std::move(layers), &b](std::string_view name) {
     auto it = layers.find(name);
     return it != layers.end() ? it->second : b.findLayer(std::string(name));
   };
+}
+
+// What names layers in the document read, by the design's own names of them (a layer it has not keeps its name).
+void nameLayers(const Board& b, const LayerOf& layerOf, Board& m) {
+  auto one = [&](std::string& name) {
+    if (LayerId l = name.empty() ? -1 : layerOf(name); l >= 0) name = b.layers[size_t(l)].name;
+  };
+  auto all = [&](std::vector<std::string>& names) { r::for_each(names, one); };
+  if (m.rules) {
+    DesignRules& d = *m.rules;
+    for (LayerGroup& g : d.layerGroups) all(g.layers);
+    for (ViaType& v : d.viaTypes) {
+      one(v.from);
+      one(v.to);
+      for (ViaPadSize& p : v.pads) one(p.layer);
+    }
+    for (WidthRule& w : d.widths) all(w.layers);
+    for (ClearanceRule& c : d.clearances) all(c.layers);
+    for (CompClearanceRule& c : d.compClearances) all(c.layers);
+    for (PlaneRule& p : d.planes) one(p.layer);
+    for (LayerNetsRule& n : d.layerNets) one(n.layer);
+  }
+  for (Impedance& z : m.hispeed.impedances)
+    for (ImpedanceLayerRule& i : z.rules) one(i.layer);
+  if (m.display) {
+    one(m.display->activeLayer);
+    for (LayerDisplay& l : m.display->layers) one(l.layer);
+  }
+}
+
+// A design that has no arcs (Specctra) has the chords one was written as: those of the arcs named are made the arcs
+// again, when all of them are there.
+void restoreArcs(Board& b, const std::vector<TrackRec>& recs) {
+  auto netName = [&](int i) { return i >= 0 && i < int(b.nets.size()) ? b.nets[size_t(i)].name : std::string(); };
+  if (r::none_of(recs, [](const TrackRec& r) { return r.mid.has_value(); })) return;
+  ByPlace starts, ends;
+  for (int i = 0; i < int(b.tracks.size()); ++i) {
+    starts.add(b.tracks[size_t(i)].a, i);
+    ends.add(b.tracks[size_t(i)].b, i);
+  }
+  std::vector<char> gone(b.tracks.size(), 0);
+  for (const TrackRec& rec : recs) {
+    if (!rec.mid || rec.layer < 0) continue;
+    Track arc;
+    arc.a = rec.a, arc.b = rec.b, arc.mid = rec.mid;
+    const Polyline pts = arc.path(kArcChordTol);
+    std::vector<int> chords;
+    for (size_t k = 0; k + 1 < pts.size(); ++k) {
+      const Point p(pts[k]), q(pts[k + 1]);
+      auto fits = [&](int i) {
+        const Track& t = b.tracks[size_t(i)];
+        return !gone[size_t(i)] && !t.isArc() && t.layer == rec.layer && netName(t.net) == rec.net && !r::contains(chords, i) &&
+               ((near(t.a, p) && near(t.b, q)) || (near(t.a, q) && near(t.b, p)));
+      };
+      int i = starts.find(p, fits);
+      if (i < 0) i = ends.find(p, fits);
+      if (i < 0) break;
+      chords.push_back(i);
+    }
+    if (chords.empty() || chords.size() + 1 != pts.size()) continue;
+    Track& t = b.tracks[size_t(chords.front())];
+    t.a = rec.a, t.b = rec.b, t.mid = rec.mid;
+    for (size_t k = 1; k < chords.size(); ++k) gone[size_t(chords[k])] = 1;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < b.tracks.size(); ++i)
+    if (!gone[i]) {
+      if (n != i) b.tracks[n] = std::move(b.tracks[i]);
+      ++n;
+    }
+  b.tracks.resize(n);
+}
+
+void applyObjects(Board& b, const xml::Element& o, const LayerOf& layerOf, Format design) {
+  const bool fileKeepsLocks = design == Format::Kicad;
+  auto netName = [&](int i) { return i >= 0 && i < int(b.nets.size()) ? b.nets[size_t(i)].name : std::string(); };
   if (auto* ls = o.find("Layers"))
     for (auto* e : ls->findAll("Layer"))
       if (LayerId l = layerOf(e->attr("name")); l >= 0) {
@@ -164,7 +240,7 @@ void applyObjects(Board& b, const xml::Element& o, bool fileKeepsLocks) {
         b.nets[size_t(n)].route = e->flag("route", true);
       }
   if (!fileKeepsLocks) {
-    for (Component& c : b.components) c.locked = false;
+    // (added to those the file has: a Specctra one may lock components of its own)
     if (auto* cs = o.find("Components"))
       for (auto* e : cs->findAll("Component"))
         if (int c = b.findComponent(std::string(e->attr("ref"))); c >= 0) b.components[size_t(c)].locked = true;
@@ -183,6 +259,7 @@ void applyObjects(Board& b, const xml::Element& o, bool fileKeepsLocks) {
   std::vector<TrackRec> recs;
   if (auto* ts = o.find("Tracks"))
     for (auto* e : ts->findAll("Track")) recs.push_back(trackRec(layerOf, *e));
+  if (design == Format::Dsn) restoreArcs(b, recs);
   ByPlace ends;
   for (int i = 0; i < int(b.tracks.size()); ++i) ends.add(b.tracks[size_t(i)].a, i);
   std::vector<char> taken(b.tracks.size(), 0);
@@ -285,11 +362,14 @@ Result<void> applyDesignMeta(Board& b, const std::string& text, const std::strin
   Board& m = **doc;
   // The rules: those of the design's own (else the design's net classes, as its format has them now, stand).
   const xml::Element* mark = root->path({"Header", kHeaderMark});
+  const xml::Element* objects = root->find(kObjects);
+  const LayerOf layerOf = layersByName(b, objects);
+  nameLayers(b, layerOf, m);
   if (mark && mark->attr("rules") == "on" && m.rules) b.rules = std::move(m.rules);
   b.hispeed = std::move(m.hispeed);
   b.settings = std::move(m.settings);
   if (m.display) b.display = std::move(m.display);
-  if (auto* o = root->find(kObjects)) applyObjects(b, *o, design == Format::Kicad);
+  if (objects) applyObjects(b, *objects, layerOf, design);
   if (b.rules) compileRules(b);
   return {};
 }

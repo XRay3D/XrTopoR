@@ -32,6 +32,9 @@ bool keepsDesignMeta(Format f);  // the formats that need it
 std::string writeDesignMeta(const Board& b);
 // `design`: the format of the design's file (the locks KiCad keeps are its own).
 Result<void> applyDesignMeta(Board& b, const std::string& text, const std::string& path, Format design);
+// A file put out of the way under its name with .bak (.bak2, .bak3… when there is one): where it is now. No file:
+// nothing to do, an empty name.
+Result<std::string> setAside(const std::string& path);
 
 // Format-specific entry points
 Result<BoardPtr> readKicad(const std::string& text, const std::string& path);
@@ -40,6 +43,8 @@ std::string writeKicad(const Board& b);
 std::string writeKicadProject(const Board& b);
 Result<BoardPtr> readDsn(const std::string& text, const std::string& path);
 std::string writeDsn(const Board& b);
+// A Specctra file has no arcs: they are written as chords this far off them at most (nm), and found again by them.
+inline constexpr double kArcChordTol = 1000;
 std::string writeSes(const Board& b);
 // Applies routing (wires, vias) from a session file to the board. Replaces existing routing.
 Result<void> applySes(Board& b, const std::string& text);

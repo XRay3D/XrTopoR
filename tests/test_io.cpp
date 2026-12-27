@@ -525,6 +525,17 @@ TEST(DesignMeta, KeptBesideAKicadAndAPcadDesign) {
     ASSERT_TRUE(back) << back.error();
     EXPECT_NE((*back)->designMeta.error, "");
     EXPECT_FALSE((*back)->rules);
+    // ... and saved, that file is put aside, not written over; once (the one written since reads).
+    const std::string bak = io::designMetaPath(out) + ".bak";
+    ASSERT_TRUE(io::saveBoard(**back, out));
+    auto kept = io::readFile(bak);
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(*kept, "not xml");
+    ASSERT_TRUE(io::saveBoard(**back, out));
+    EXPECT_FALSE(std::filesystem::exists(bak + "2"));
+    back = io::loadBoard(out);
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_EQ((*back)->designMeta.error, "");
   }
   std::filesystem::remove_all(dir);
 }
@@ -598,5 +609,92 @@ TEST(DesignMeta, SerpentsZipsFlagsAndLocks) {
     EXPECT_EQ(count(c, [](const Track& t) { return t.locked; }), count(b, [](const Track& t) { return t.locked; }));
     EXPECT_EQ(count(c, [](const Track& t) { return t.edited; }), 1);
   }
+  std::filesystem::remove_all(dir);
+}
+
+// A design saved as KiCad has its copper layers under KiCad's names: the rules, the impedances and the display that
+// name layers follow them.
+TEST(DesignMeta, RulesFollowTheLayersRenamedForKicad) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xr_meta_layers_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  auto lb = io::loadBoard(data("topor/Example_06/Signals.fst"));
+  ASSERT_TRUE(lb) << lb.error();
+  Board& b = **lb;
+  ASSERT_TRUE(b.rules);
+  const auto cu = b.copperLayers();
+  WidthRule w;
+  w.layers = {b.layers[size_t(cu.back())].name};
+  w.min = w.nom = mmToNm(0.77);
+  b.rules->widths.push_back(w);
+  compileRules(b);
+  int plain = 0;
+  while (b.pairOfNet(plain) >= 0) ++plain;
+  ASSERT_NE(b.trackWidth(plain, cu.front()), mmToNm(0.77));
+  const std::string out = utf8Path(dir / "layers.kicad_pcb");
+  ASSERT_TRUE(io::saveBoard(b, out));
+  auto back = io::loadBoard(out);
+  ASSERT_TRUE(back) << back.error();
+  const Board& c = **back;
+  const auto cc = c.copperLayers();
+  ASSERT_EQ(cc.size(), cu.size());
+  const int net = c.findNet(b.nets[size_t(plain)].name);
+  int ruled = 0;
+  for (size_t i = 0; i < cu.size(); ++i) {
+    EXPECT_EQ(c.trackWidth(net, cc[i]), b.trackWidth(plain, cu[i])) << i;
+    Coord wb = 0, gb = 0, wc = 0, gc = 0;
+    const bool has = b.pairRule(0, cu[i], wb, gb);
+    ruled += has;
+    EXPECT_EQ(c.pairRule(0, cc[i], wc, gc), has) << i;
+    EXPECT_EQ(wc, wb);
+    EXPECT_EQ(gc, gb);
+  }
+  EXPECT_GT(ruled, 0);
+  std::filesystem::remove_all(dir);
+}
+
+// A Specctra file has chords for an arc: a zipped section with one comes back whole, the arc an arc.
+TEST(DesignMeta, ArcsOfASectionThroughSpecctra) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xr_meta_arcs_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  auto lb = io::loadBoard(data("topor/Example_06/Signals.fst"));
+  ASSERT_TRUE(lb) << lb.error();
+  Board& b = **lb;
+  int k = -1;
+  for (int i = 0; i < int(b.tracks.size()); ++i)
+    if (b.tracks[size_t(i)].zip == 0 && (k < 0 || b.tracks[size_t(i)].length() > b.tracks[size_t(k)].length())) k = i;
+  ASSERT_GE(k, 0);
+  Track& t = b.tracks[size_t(k)];
+  const Vec2 d = t.b.v() - t.a.v();
+  t.mid = Point((t.a.v() + t.b.v()) * 0.5 + d.perp() * 0.05);
+  const std::string out = utf8Path(dir / "arcs.dsn");
+  ASSERT_TRUE(io::saveBoard(b, out));
+  auto back = io::loadBoard(out);
+  ASSERT_TRUE(back) << back.error();
+  const Board& c = **back;
+  EXPECT_EQ(c.zips.size(), b.zips.size());
+  EXPECT_EQ(c.serpents.size(), b.serpents.size());
+  EXPECT_EQ(c.tracks.size(), b.tracks.size());
+  EXPECT_EQ(r::count_if(c.tracks, [&](const Track& x) { return x.zip == 0 && x.isArc(); }), 1);
+  std::filesystem::remove_all(dir);
+}
+
+// The components a Specctra file locks itself stay so with the program's file beside it.
+TEST(DesignMeta, SpecctraLocksOfItsOwnStay) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xr_meta_locks_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  auto lb = io::loadBoard(data("adg508f_single.dsn"));
+  ASSERT_TRUE(lb) << lb.error();
+  const std::string out = utf8Path(dir / "locks.dsn");
+  ASSERT_TRUE(io::saveBoard(**lb, out));
+  auto text = io::readFile(out);
+  ASSERT_TRUE(text);
+  const size_t at = text->find(')', text->find("(place "));
+  ASSERT_NE(at, std::string::npos);
+  text->insert(at, " (lock_type position)");
+  ASSERT_TRUE(io::writeFile(out, *text));
+  auto back = io::loadBoard(out);
+  ASSERT_TRUE(back) << back.error();
+  EXPECT_FALSE((*back)->designMeta.path.empty());
+  EXPECT_EQ(r::count_if((*back)->components, &Component::locked), 1);
   std::filesystem::remove_all(dir);
 }
