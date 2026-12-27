@@ -167,7 +167,7 @@ class Router {
   TopoMesh m_;
   LayerList layers_;
   int NL_ = 0;
-  std::vector<Shape> padShape_, vshape_;
+  std::vector<Shape> padShape_, holeShape_, vshape_;
   // Narrow-ended SMD pads (the end narrower than width + 2 clearances): wires leave them straight
   // through the end on a stub (see the realiser), so the stub's room in front of each end is part of
   // the pad for everyone else. Outward end normals and the stub's reach beyond the copper.
@@ -508,9 +508,11 @@ void Router::setup() {
   m_.build(b_, mo);
 
   padShape_.resize(b_.pads.size());
+  holeShape_.resize(b_.pads.size());
   cornerOk_.resize(b_.pads.size());
   for (auto [i, p] : v::enumerate(b_.pads)) {
-    padShape_[i] = (!p.copper && p.drill > 0) ? Shape::circle(p.pos.v(), p.drill / 2.0) : p.shapeGeom();
+    padShape_[i] = (!p.copper && p.drill > 0) ? p.holeShape() : p.shapeGeom();
+    holeShape_[i] = p.holeShape();
     // TopoR rule: tracks attach to the pad anchor; corners only when they are rounded enough for the
     // narrowest wire the net may use (fine-pitch pads are left from their ends, narrowed).
     Coord narrowest = b_.classOf(p.net).trackWidth;
@@ -666,8 +668,11 @@ std::optional<ObstInfo> Router::obst(int v, int li, int net) const {
     case VKind::PadCenter:
     case VKind::PadCorner: {
       const Pad& p = b_.pads[mv.pad];
-      bool on = p.onLayer(layers_[li]) || (p.drill > 0 && !p.copper);
-      if (!on || (net != kNoNet && p.net == net)) return std::nullopt;
+      if (net != kNoNet && p.net == net) return std::nullopt;
+      if (!p.onLayer(layers_[li]) && p.copper) {  // the pad left out on this layer: its hole is there
+        if (p.drill <= 0 || mv.kind != VKind::PadCenter) return std::nullopt;
+        return ObstInfo{&holeShape_[mv.pad], clr(p.net), mv.pad};
+      }
       return ObstInfo{&padShape_[mv.pad], clr(p.net), mv.pad};
     }
     case VKind::ViaSite: {

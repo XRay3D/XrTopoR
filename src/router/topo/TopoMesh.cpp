@@ -88,7 +88,7 @@ void TopoMesh::build(const Board& b, const MeshOptions& opt) {
   for (int i = 0; i < int(b.pads.size()); ++i) {
     const Pad& p = b.pads[i];
     if (!(p.copper & cuMask) && p.drill == 0) continue;
-    Shape s = p.shapeGeom();
+    Shape s = p.copper ? p.shapeGeom() : p.holeShape();
     padVerts[i].push_back(addVert(p.pos.v(), VKind::PadCenter, i));
     if (s.kind == Shape::Kind::Segment) {
       padVerts[i].push_back(addVert(s.a, VKind::PadCorner, i));
@@ -263,10 +263,10 @@ void TopoMesh::build(const Board& b, const MeshOptions& opt) {
         for (auto& s : itemShapes(b, r))
           if (s.distance(p) < need + exitRoom) ok = false;
       });
-      // Non-plated holes have no copper but still block vias.
+      // Holes without copper block vias still.
       if (ok)
         for (auto& pad : b.pads)
-          if (pad.drill > 0 && !pad.copper && (pad.pos.v() - p).len() < pad.drill / 2.0 + need) ok = false;
+          if (b.holeLayers(pad) && pad.holeShape().distance(p) < need) ok = false;
       return ok;
     };
     int row = 0;

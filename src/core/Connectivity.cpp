@@ -127,16 +127,19 @@ template <class Shapes, class Near>
 Connectivity computeWith(const Board& b, Shapes&& shapesOf, Near&& near, const std::vector<char>* only) {
   auto asked = [&](int net) { return net != kNoNet && (!only || (net < int(only->size()) && (*only)[size_t(net)])); };
   const int P = int(b.pads.size()), T = int(b.tracks.size()), V = int(b.vias.size()), Z = int(b.zones.size());
+  // (An area is as many things as its pour has pieces: two of them, a wire of another net between, join nothing.)
+  std::vector<int> firstPiece(size_t(Z) + 1, P + T + V);
+  for (int i = 0; i < Z; ++i) firstPiece[size_t(i) + 1] = firstPiece[size_t(i)] + (asked(b.zones[size_t(i)].net) ? int(b.zones[size_t(i)].filled.size()) : 0);
   auto id = [&](ItemRef r) {
     switch (r.type) {
       case ItemType::Pad: return r.index;
       case ItemType::Track: return P + r.index;
       case ItemType::Via: return P + T + r.index;
-      case ItemType::Zone: return P + T + V + r.index;
+      case ItemType::Zone: return firstPiece[size_t(r.index)];
     }
     return 0;
   };
-  Dsu dsu(P + T + V + Z);
+  Dsu dsu(firstPiece.back());
   const double eps = 1000;  // 1 um contact tolerance
   // Two shapes whose boxes are further apart than the tolerance do not touch: no need to measure.
   auto apart = [&](const BBox& p, const BBox& q) {
@@ -151,14 +154,36 @@ Connectivity computeWith(const Board& b, Shapes&& shapesOf, Near&& near, const s
     for (const BBox& sb : mine.boxes) bb.add(sb);
     near(r, bb.inflated(eps), lm, [&](ItemRef o) {
       if (o == r || itemNet(b, o) != net) return;
-      if (dsu.find(id(o)) == dsu.find(id(r))) return;
+      // (Each piece of a pour is a thing of its own, any other item is one of all its shapes.)
+      const bool pieces = r.type == ItemType::Zone, theirPieces = o.type == ItemType::Zone;
+      const int me = id(r), it = id(o);
+      if (!pieces && !theirPieces && dsu.find(it) == dsu.find(me)) return;
       const auto& theirs = shapesOf(o);
       for (size_t i = 0; i < mine.shapes.size(); ++i)
         for (size_t k = 0; k < theirs.shapes.size(); ++k) {
           if (apart(mine.boxes[i], theirs.boxes[k])) continue;
-          if (mine.shapes[i].distance(theirs.shapes[k], eps) <= eps) { dsu.unite(id(r), id(o)); return; }
+          const int x = me + (pieces ? int(i) : 0), y = it + (theirPieces ? int(k) : 0);
+          if (dsu.find(x) == dsu.find(y) || mine.shapes[i].distance(theirs.shapes[k], eps) > eps) continue;
+          dsu.unite(x, y);
+          if (!pieces && !theirPieces) return;
         }
     });
+  };
+  // The pieces of one pour that touch (a thermal's bridges are pieces of their own).
+  auto connectPieces = [&](int zi) {
+    if (!asked(b.zones[size_t(zi)].net) || b.zones[size_t(zi)].filled.size() < 2) return;
+    const auto& mine = shapesOf({ItemType::Zone, zi});
+    const int first = firstPiece[size_t(zi)];
+    std::vector<int> byLeft(mine.shapes.size());
+    r::iota(byLeft, 0);
+    r::sort(byLeft, {}, [&](int i) { return mine.boxes[size_t(i)].minX; });
+    for (size_t i = 0; i < byLeft.size(); ++i)
+      for (size_t k = i + 1; k < byLeft.size(); ++k) {
+        const size_t x = size_t(byLeft[i]), y = size_t(byLeft[k]);
+        if (mine.boxes[y].minX - mine.boxes[x].maxX > eps) break;
+        if (apart(mine.boxes[x], mine.boxes[y]) || dsu.find(first + int(x)) == dsu.find(first + int(y))) continue;
+        if (mine.shapes[x].distance(mine.shapes[y], eps) <= eps) dsu.unite(first + int(x), first + int(y));
+      }
   };
   {
     ProfScope ps("conn.tracks");
@@ -170,6 +195,7 @@ Connectivity computeWith(const Board& b, Shapes&& shapesOf, Near&& near, const s
   }
   {
     ProfScope ps("conn.zones");
+    for (int i = 0; i < Z; ++i) connectPieces(i);
     for (int i = 0; i < Z; ++i) connect({ItemType::Zone, i});
   }
   ProfScope psMst("conn.clusters");

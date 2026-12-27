@@ -99,6 +99,13 @@ Shape Pad::shapeGeom(double expand) const {
   return s;
 }
 
+Shape Pad::holeShape(double expand) const {
+  if (drillH <= 0 || drillH == drill) return Shape::circle(pos.v(), drill / 2.0 + expand);
+  Shape s = Shape::rect(pos.v(), double(drill), double(drillH), -degToRad(angle), std::min(drill, drillH) / 2.0);
+  s.r += expand;
+  return s;
+}
+
 Polyline Track::path(double tol) const {
   if (!mid) return {a.v(), b.v()};
   auto g = ArcGeom::fromThreePoints(a.v(), mid->v(), b.v());
@@ -739,9 +746,10 @@ std::optional<Board::ComponentGap> Board::componentEdgeGap(const ComponentExtent
         }
       }
   // Off the board altogether: the distance to the edge says nothing, the component is beyond it.
+  // (Across it with its middle beyond, the distance is below nought as it is: turned round it was a gap.)
   if (out && e.box.valid() && !onBoard(out->at)) {
-    out->margin = -out->distance - double(edgeCompClearance);
-    out->distance = -out->distance;
+    out->distance = -std::abs(out->distance);
+    out->margin = out->distance - double(edgeCompClearance);
   }
   return out;
 }

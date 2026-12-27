@@ -985,3 +985,262 @@ TEST(Regress, GerberPasteOfKicad) {
   syncPadsFromStacks(**read);
   check(**read);
 }
+
+// ---------------------------------------------------------------- rules, pours, checks
+
+namespace {
+bool covered(const Zone& z, Vec2 p) {
+  return r::any_of(z.filled, [&](const Polyline& f) { return pointInPolygon(p, f); });
+}
+int area(Small& x, const char* net, LayerId l, double x1, double y1, double x2, double y2) {
+  Zone z;
+  z.layer = l;
+  z.net = x.b.addNet(net);
+  z.outline = {mm(x1, y1), mm(x2, y1), mm(x2, y2), mm(x1, y2)};
+  x.b.zones.push_back(z);
+  return int(x.b.zones.size()) - 1;
+}
+WidthRule wide(double w, std::vector<std::string> layers = {}, RuleNets nets = {}) {
+  WidthRule r;
+  r.min = r.nom = mmToNm(w);
+  r.layers = std::move(layers);
+  r.nets = std::move(nets);
+  return r;
+}
+}  // namespace
+
+// The later rule is the one that holds, whatever layers the two are of; a rule of a group with no nets, or of layers
+// the design has not, is no rule for everything.
+TEST(Regress, RulesNameWhatTheyName) {
+  Small x;
+  const int a = x.b.addNet("A"), vcc = x.b.addNet("VCC");
+  x.b.rules.emplace();
+  DesignRules& r = *x.b.rules;
+  r.netGroups.push_back({"EMPTY", {}});
+  r.widths = {wide(0.2), wide(1, {"Top"}, {RuleNets::Kind::Group, "EMPTY"}), wide(2, {"F.Cu"}), wide(3, {}, {RuleNets::Kind::Net, "GONE"})};
+  compileRules(x.b);
+  for (LayerId l : {0, 1}) {
+    EXPECT_EQ(x.b.trackWidth(a, l), mmToNm(0.2));
+    EXPECT_EQ(x.b.minTrackWidth(a, l), mmToNm(0.2));
+  }
+  r.widths = {wide(0.2, {"Top"}), wide(0.5, {}, {RuleNets::Kind::Net, "VCC"})};
+  ClearanceRule top, all;
+  top.layers = {"Top"};
+  top.min = top.nom = mmToNm(0.1);
+  all.a = {RuleNets::Kind::Net, "VCC"};
+  all.min = all.nom = mmToNm(0.4);
+  ClearanceRule none = all;
+  none.a = {};
+  none.layerGroups = {"no such group"};
+  none.min = none.nom = mmToNm(5);
+  r.clearances = {top, all, none};
+  compileRules(x.b);
+  EXPECT_EQ(x.b.trackWidth(vcc, 0), mmToNm(0.5));
+  EXPECT_EQ(x.b.minTrackWidth(vcc, 0), mmToNm(0.5));
+  EXPECT_EQ(x.b.trackWidth(a, 0), mmToNm(0.2));
+  EXPECT_EQ(x.b.clearance(vcc, a, 0), mmToNm(0.4));
+  EXPECT_EQ(x.b.clearance(a, 0), mmToNm(0.1));
+}
+
+// The gap of a pair is under the clearance by the rules as they are, not as they were compiled before.
+TEST(Regress, PairGapAtOnce) {
+  Small x;
+  const int p = x.b.addNet("P"), n = x.b.addNet("N");
+  x.b.rules.emplace();
+  ClearanceRule c, t;
+  c.min = c.nom = mmToNm(0.15);
+  t.layers = {"Top"};
+  t.min = t.nom = mmToNm(0.3);
+  x.b.rules->clearances = {c, t};
+  Impedance z;
+  z.name = "Z";
+  z.diff = true;
+  z.rules = {{"Top", mmToNm(0.2), mmToNm(0.2)}};
+  x.b.hispeed.impedances = {z};
+  SignalCluster ca, cb;
+  ca.nets = {"P"};
+  ca.signalList = {{"SP", {}, {}}};
+  cb.nets = {"N"};
+  cb.signalList = {{"SN", {}, {}}};
+  x.b.hispeed.clusters = {ca, cb};
+  DiffSignal d;
+  d.name = "D";
+  d.impedance = "Z";
+  d.signalA = "SP";
+  d.signalB = "SN";
+  x.b.hispeed.diffSignals = {d};
+  for (int i = 0; i < 3; ++i) {
+    compileRules(x.b);
+    EXPECT_EQ(x.b.clearance(p, n, 0), mmToNm(0.2)) << i;
+  }
+}
+
+// A pour keeps off a hole whose pad is left out on its layer, a slot along its whole length, and an inner corner.
+TEST(Regress, PourKeepsOff) {
+  Small x(3);
+  x.b.netClasses[0].clearance = mmToNm(0.5);
+  const int p = x.pad("VCC", 10, 10, 1.6, 0b101, 0.8), slot = x.pad(nullptr, 30, 10, 1, 0, 1);
+  x.b.pads[size_t(slot)].drillH = mmToNm(6);
+  const int own = x.pad("GND", 20, 24, 1.6, 0b101, 0.8);
+  const int ell = x.pad("SIG", 10, 20, 1, 0b010);
+  PadShape& s = x.b.pads[size_t(ell)].shape;
+  s.kind = PadShapeKind::Polygon;
+  s.poly = {mm(-4, -4), mm(4, -4), mm(4, 0), mm(0, 0), mm(0, 4), mm(-4, 4)};
+  s.w = s.h = mmToNm(8);
+  x.pad("GND", 36, 26, 1.6, 0b111, 0.8);  // (what the pour is joined to)
+  const int z = area(x, "GND", 1, 1, 1, 39, 29);
+  fillZones(x.b);
+  const Zone& Z = x.b.zones[size_t(z)];
+  ASSERT_FALSE(Z.filled.empty());
+  EXPECT_FALSE(covered(Z, mm(10, 10)));
+  EXPECT_FALSE(covered(Z, mm(10.85, 10)));
+  EXPECT_FALSE(covered(Z, mm(30, 12.9)));
+  EXPECT_TRUE(covered(Z, mm(31.2, 10)));
+  EXPECT_TRUE(covered(Z, x.b.pads[size_t(own)].pos.v()));
+  EXPECT_FALSE(covered(Z, mm(10.4, 20.4)));
+  EXPECT_TRUE(covered(Z, mm(10.6, 20.6)));
+  double least = 1e18;
+  for (const Shape& c : itemShapes(x.b, {ItemType::Zone, z})) {
+    for (int i : {p, slot}) least = std::min(least, c.distance(x.b.pads[size_t(i)].holeShape()));
+    least = std::min(least, c.distance(x.b.pads[size_t(ell)].shapeGeom()));
+  }
+  EXPECT_GE(least, mmToNm(0.5) - 100);
+  EXPECT_EQ(count(x.b, DrcViolation::Type::Clearance), 0u);
+  EXPECT_EQ(count(x.b, DrcViolation::Type::Short), 0u);
+}
+
+// The outline of a grown shape with an inner corner is as far from it as it is grown.
+TEST(Regress, OutlineOfAnInnerCorner) {
+  const Shape s = Shape::polygon({mm(0, 0), mm(10, 0), mm(10, 5), mm(5, 5), mm(5, 10), mm(0, 10)});
+  const Polyline o = s.inflated(5e5).outline(1000);
+  double least = 1e18;
+  for (size_t i = 0; i < o.size(); ++i)
+    for (int k = 0; k < 50; ++k) {
+      const Vec2 q = o[i] + (o[(i + 1) % o.size()] - o[i]) * (k / 50.0);
+      least = std::min(least, s.distance(q));
+    }
+  EXPECT_GE(least, 5e5 - 1100);
+}
+
+// Two pieces of a pour with a wire between them join nothing.
+TEST(Regress, IslandsAreApart) {
+  Small x;
+  x.b.edgeClearance = 0;
+  x.pad("GND", 10, 15, 1.6, 1);
+  x.pad("GND", 30, 15, 1.6, 1);
+  x.pad("GND", 34, 20, 1.6, 1);
+  area(x, "GND", 0, 1, 1, 39, 29);
+  x.track("SIG", 20, 0.3, 20, 29.7, 0, 1);
+  fillZones(x.b);
+  EXPECT_EQ(Connectivity::compute(x.b).ratsnest.size(), 1u);
+  SpatialIndex idx;
+  idx.build(x.b);
+  EXPECT_EQ(Connectivity::compute(x.b, idx).ratsnest.size(), 1u);
+  EXPECT_EQ(count(x.b, DrcViolation::Type::Unconnected), 1u);
+  x.track("GND", 10, 15, 10, 28, 1);  // (joined the other way round the wire)
+  x.track("GND", 10, 28, 30, 28, 1);
+  x.track("GND", 30, 28, 30, 15, 1);
+  for (Vec2 at : {mm(10, 15), mm(30, 15)}) {
+    Via v;
+    v.pos = Point(at);
+    v.diameter = mmToNm(0.6);
+    v.drill = mmToNm(0.3);
+    v.layers = 3;
+    v.net = x.b.findNet("GND");
+    x.b.vias.push_back(v);
+  }
+  EXPECT_EQ(Connectivity::compute(x.b).ratsnest.size(), 0u);
+}
+
+// The check sees what lies on a hole, an area on a keepout and a part across the edge.
+TEST(Regress, DrcSeesHolesAndAreas) {
+  Small x;
+  const int bare = x.pad(nullptr, 20, 15, 3, 0, 3);
+  const int t = x.track("A", 5, 15, 35, 15, 0, 0.25);
+  auto v = runDrc(x.b);
+  std::erase_if(v, [](const DrcViolation& q) { return q.type == DrcViolation::Type::Unconnected; });
+  for (const DrcViolation& q : v) EXPECT_EQ(v.size(), 1u) << q.message;
+  ASSERT_FALSE(v.empty());
+  EXPECT_TRUE((v[0].a == ItemRef{ItemType::Track, t}) && (v[0].b == ItemRef{ItemType::Pad, bare}));
+  // (the same from the check of what changed: the track moved off, and back)
+  Board off = x.b;
+  off.tracks[0].a.y = off.tracks[0].b.y = Coord(mmToNm(5));
+  DrcOptions o;
+  o.unconnected = false;
+  const auto at = runDrc(x.b, o), away = runDrc(off, o);
+  EXPECT_EQ(at.size(), 1u);
+  EXPECT_TRUE(away.empty());
+  EXPECT_EQ(runDrc(off, o, drcEarlier(x.b, at, off)).size(), 0u);
+  EXPECT_EQ(runDrc(x.b, o, drcEarlier(off, away, x.b)).size(), 1u);
+  EXPECT_EQ(runDrc(x.b, o, drcEarlier(x.b, at, x.b)).size(), 1u);
+
+  Small y;
+  const int z = area(y, "GND", 0, 5, 5, 30, 25);
+  y.b.zones[size_t(z)].solid = true;
+  refreshSolidZones(y.b);
+  Keepout k;
+  k.layers = 1;
+  Graphic g;
+  g.kind = GraphicKind::Rect;
+  g.a = mm(10, 10);
+  g.b = mm(20, 20);
+  g.filled = true;
+  k.shape = {g};
+  y.b.keepouts = {k};
+  EXPECT_EQ(count(y.b, DrcViolation::Type::Keepout), 1u);
+  y.b.zones[size_t(z)].solid = false;  // a pour goes round it and only touches
+  fillZones(y.b);
+  EXPECT_EQ(count(y.b, DrcViolation::Type::Keepout), 0u);
+
+  for (double dx : {-2.0, -0.1, 0.1}) {
+    Small e;
+    e.b.edgeCompClearance = mmToNm(0.25);
+    e.pad("A", dx, 15, 1.5);
+    const auto gap = e.b.componentEdgeGap(e.b.componentExtent(0));
+    ASSERT_TRUE(gap);
+    EXPECT_LT(gap->margin, 0) << dx;
+  }
+}
+
+// A wire's lead inside a via is the via's copper; the via moved off it, it is a wire again.
+TEST(Regress, DrcOfALeadLeftByItsVia) {
+  Small x;
+  x.b.netClasses[0].clearance = mmToNm(0.2);
+  Via v;
+  v.pos = Point(mm(10, 10));
+  v.diameter = mmToNm(1.6);
+  v.drill = mmToNm(0.3);
+  v.layers = 3;
+  v.net = x.b.addNet("A");
+  x.b.vias.push_back(v);
+  x.track("A", 10, 10, 10.6, 10, 0, 0.25);
+  x.track("B", 10.95, 5, 10.95, 15, 0, 0.25);
+  Board now = x.b;
+  now.vias[0].pos = Point(mm(5, 10));
+  DrcOptions o;
+  o.unconnected = false;
+  const auto was = runDrc(x.b, o), whole = runDrc(now, o);
+  for (const DrcViolation& q : whole) EXPECT_EQ(whole.size(), 1u) << q.message;
+  EXPECT_EQ(runDrc(now, o, drcEarlier(x.b, was, now)).size(), whole.size());
+  EXPECT_EQ(runDrc(x.b, o, drcEarlier(now, whole, x.b)).size(), was.size());
+}
+
+// Of two types of one size a via is of the one that joins its layers.
+TEST(Regress, ViaTypeByItsLayers) {
+  Small x(4);
+  x.b.rules.emplace();
+  ViaType through{"Through", mmToNm(0.6), mmToNm(0.3)}, blind = through;
+  blind.name = "Blind";
+  blind.from = "Top";
+  blind.to = "In1";
+  x.b.rules->viaTypes = {through, blind};
+  Via v;
+  v.diameter = mmToNm(0.6);
+  v.drill = mmToNm(0.3);
+  v.layers = 0b0011;
+  EXPECT_EQ(viaTypeOf(x.b, v)->name, "Blind");
+  v.layers = 0b1111;
+  EXPECT_EQ(viaTypeOf(x.b, v)->name, "Through");
+  v.layers = 0b0110;
+  EXPECT_EQ(viaTypeOf(x.b, v)->name, "Through");
+}

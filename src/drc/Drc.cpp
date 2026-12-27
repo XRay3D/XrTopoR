@@ -2,6 +2,7 @@
 #include "core/BoxGrid.h"
 #include "drc/Drc.h"
 
+#include "core/BoostGeom.h"
 #include "core/Prof.h"
 
 #include "core/Parallel.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <map>
 #include <optional>
 #include <unordered_set>
 #include <set>
@@ -146,6 +148,18 @@ double shapeMargin(const Board& b, const SpatialIndex& idx, const Shape& s, Laye
       }
     }
   });
+  const BBox reach = s.bbox().inflated(maxClr);
+  for (size_t i = 0; i < b.pads.size(); ++i) {
+    const Pad& p = b.pads[i];
+    const LayerMask holes = layers & b.holeLayers(p);
+    if (!holes || (p.copper && net != kNoNet && p.net == net)) continue;
+    const Shape hole = p.holeShape();
+    if (!hole.bbox().intersects(reach)) continue;
+    if (const double m = s.distance(hole) - requiredClearance(b, net, p.copper ? p.net : kNoNet, holes); m < worst) {
+      worst = m;
+      if (hit) *hit = ItemRef{ItemType::Pad, int(i)};
+    }
+  }
   for (auto& loop : b.outline)
     for (size_t i = 0; i < loop.size(); ++i) {
       double m = s.distanceToSegment(loop[i], loop[(i + 1) % loop.size()]) - double(b.edgeClearance);
@@ -170,6 +184,9 @@ ConflictSum regionConflicts(const Board& b, const SpatialIndex& idx, const BBox&
     if (it == cache.end()) it = cache.emplace(gid(r), itemShapesExact(b, r)).first;
     return it->second;
   };
+  std::vector<int> holed;  // the holes with no copper of their pads round them on some layer
+  for (int i = 0; i < int(b.pads.size()); ++i)
+    if (b.holeLayers(b.pads[size_t(i)])) holed.push_back(i);
   for (ItemRef a : idx.query(region, ~LayerMask(0))) {
     if (a.type == ItemType::Zone) continue;
     bool aChanged = !changed || changed(a);
@@ -195,6 +212,21 @@ ConflictSum regionConflicts(const Board& b, const SpatialIndex& idx, const BBox&
       }
     });
     if (a.type == ItemType::Pad || !aChanged) continue;
+    for (int pi : holed) {
+      const Pad& p = b.pads[size_t(pi)];
+      const LayerMask on = b.holeLayers(p) & lm;
+      const int net = p.copper ? p.net : kNoNet;
+      if (!on || (net != kNoNet && net == itemNet(b, a))) continue;
+      const Shape hole = p.holeShape();
+      if (!hole.bbox().inflated(maxClr).intersects(bb)) continue;
+      const double req = requiredClearance(b, itemNet(b, a), net, on);
+      double d = std::numeric_limits<double>::max();
+      for (const Shape& s : shapes) d = std::min(d, s.distance(hole));
+      if (d >= req - kDrcTolerance - kGridSlack) continue;
+      ++sum.count;
+      if (d <= 0) ++sum.shorts;
+      sum.depth += req - d;
+    }
     double ec = double(b.edgeClearance), edge = std::numeric_limits<double>::max();
     BBox near = bb.inflated(ec);
     for (auto& loop : b.outline)
@@ -305,21 +337,70 @@ std::vector<DrcViolation> check(const Board& b, const DrcOptions& opt, const Drc
     const Keepout& k = b.keepouts[size_t(ki)];
     const bool kept = (r.type == ItemType::Track && k.wires) || (r.type == ItemType::Via && k.vias) || (r.type == ItemType::Zone && (k.wires || k.pour));
     if (!kept) return std::nullopt;
+    // Two areas side by side touch and one over the other does no more: their distance is nought either way. What is
+    // asked of an area is whether it comes into the keepout's inside, past the tolerance.
+    std::vector<Shape> insides;
+    if (r.type == ItemType::Zone) {
+      for (const Shape& s : ks) {
+        if (s.kind != Shape::Kind::Polygon) insides.push_back(s.inflated(-std::min(opt.tolerance, s.r)));
+        else
+          for (const auto& in : bgeo::grow(bgeo::toMulti(s.poly), s.r - opt.tolerance)) insides.push_back(Shape::polygon(bgeo::ringToPolyline(in.outer())));
+      }
+    }
+    const bool area = r.type == ItemType::Zone;
     for (auto& s1 : itemShapes(b, r))
-      for (auto& s2 : ks)
-        if (s1.distance(s2) < -opt.tolerance) {
+      for (auto& s2 : area ? insides : ks)
+        if (area ? s1.distance(s2) <= 0 : s1.distance(s2) < -opt.tolerance) {
           DrcViolation v;
           v.type = DrcViolation::Type::Keepout;
           v.a = r;
           v.b = {ItemType::Keepout, ki};
           v.hasB = true;
-          v.pos = s1.center();
+          v.pos = area ? s2.center() : s1.center();
           if (r.type == ItemType::Track) v.layer = b.tracks[r.index].layer;
           v.message = "Keepout: " + itemName(b, r) + " [" + netName(b, itemNet(b, r)) + "]";
           return v;
         }
     return std::nullopt;
   };
+  // The holes that go through layers with no copper of their pads on them — a bare hole through all of them —: the
+  // copper of others keeps its clearance from the hole itself.
+  std::vector<int> holed;
+  if (opt.clearance)
+    for (int i = 0; i < int(b.pads.size()); ++i)
+      if (b.holeLayers(b.pads[size_t(i)])) holed.push_back(i);
+  auto holeOf = [&](int pi, ItemRef r) -> std::optional<DrcViolation> {
+    const Pad& p = b.pads[size_t(pi)];
+    const LayerMask common = b.holeLayers(p) & itemLayers(b, r);
+    const int net = p.copper ? p.net : kNoNet;
+    if (!common || r == ItemRef{ItemType::Pad, pi} || (net != kNoNet && itemNet(b, r) == net)) return std::nullopt;
+    if (r.type == ItemType::Pad && p.component >= 0 && b.pads[size_t(r.index)].component == p.component) return std::nullopt;
+    const Shape hole = p.holeShape();
+    const BBox near = hole.bbox().inflated(double(b.maxClearance()));
+    for (LayerMask m = common; m; m &= m - 1) {
+      const LayerId l = LayerId(std::countr_zero(m));
+      const double req = double(b.clearance(itemNet(b, r), net, l));
+      double d = std::numeric_limits<double>::max();
+      const bool same = r.type != ItemType::Pad || b.pads[size_t(r.index)].uniform;
+      for (const Shape& s : same ? itemShapesExact(b, r) : itemShapes(b, r, 0, l))
+        if (s.bbox().intersects(near)) d = std::min(d, s.distance(hole));
+      if (d >= req - opt.tolerance - kGridSlack) continue;
+      DrcViolation v;
+      v.type = d <= 0 && p.copper ? DrcViolation::Type::Short : DrcViolation::Type::Clearance;
+      v.a = r;
+      v.b = {ItemType::Pad, pi};
+      v.hasB = true;
+      v.pos = p.pos.v();
+      v.layer = l;
+      v.actual = d;
+      v.required = req;
+      v.message = "Hole clearance " + mm(d) + " < " + mm(req) + " mm: " + itemName(b, r) + " [" + netName(b, itemNet(b, r)) + "] / hole of " + itemName(b, v.b);
+      return v;
+    }
+    return std::nullopt;
+  };
+  // (such a violation among those of pairs: the pad has no copper on its layer)
+  auto ofHole = [&](const DrcViolation& v) { return v.hasB && v.b.type == ItemType::Pad && v.layer >= 0 && !b.pads[size_t(v.b.index)].onLayer(v.layer); };
   // The place of an item in the order of the check: the tracks, the vias, the pads, the zones.
   const size_t nT = b.tracks.size(), nV = b.vias.size(), nP = b.pads.size();
   auto placeOf = [&](ItemRef r) {
@@ -618,13 +699,17 @@ std::vector<DrcViolation> check(const Board& b, const DrcOptions& opt, const Drc
         switch (v.type) {
           case DrcViolation::Type::Clearance:
           case DrcViolation::Type::Short: {
+            if (ofHole(v)) {
+              all.push_back({{1, size_t(v.b.index), placeOf(v.a)}, std::move(v)});
+              break;
+            }
             if (placeOf(v.a) > placeOf(v.b)) std::swap(v.a, v.b);
             all.push_back({{0, placeOf(v.a), placeOf(v.b)}, std::move(v)});
             break;
           }
-          case DrcViolation::Type::Edge: all.push_back({{1, placeOf(v.a), 0}, std::move(v)}); break;
-          case DrcViolation::Type::Width: all.push_back({{2, placeOf(v.a), 0}, std::move(v)}); break;
-          case DrcViolation::Type::Keepout: all.push_back({{3, size_t(v.b.index), placeOf(v.a)}, std::move(v)}); break;
+          case DrcViolation::Type::Edge: all.push_back({{2, placeOf(v.a), 0}, std::move(v)}); break;
+          case DrcViolation::Type::Width: all.push_back({{3, placeOf(v.a), 0}, std::move(v)}); break;
+          case DrcViolation::Type::Keepout: all.push_back({{4, size_t(v.b.index), placeOf(v.a)}, std::move(v)}); break;
           default: break;
         }
       }
@@ -640,15 +725,18 @@ std::vector<DrcViolation> check(const Board& b, const DrcOptions& opt, const Drc
       for (size_t k = 0; k < nT + nV; ++k) {
         const ItemRef a = order[k];
         if (!changed(a)) continue;
+        if (!inOwnCopper(a))
+          for (int pi : holed)
+            if (auto v = holeOf(pi, a)) all.push_back({{1, size_t(pi), k}, std::move(*v)});
         if (opt.edge && !b.outline.empty())
-          if (auto v = edgeOf(a)) all.push_back({{1, k, 0}, std::move(*v)});
+          if (auto v = edgeOf(a)) all.push_back({{2, k, 0}, std::move(*v)});
         if (opt.widths && a.type == ItemType::Track)
-          if (auto v = widthOf(a.index)) all.push_back({{2, k, 0}, std::move(*v)});
+          if (auto v = widthOf(a.index)) all.push_back({{3, k, 0}, std::move(*v)});
         for (size_t ki = 0; ki < keepShapes.size(); ++ki) {
           if (keepShapes[ki].empty() || !keepBox[ki].intersects(itemBox[k])) continue;
           const LayerMask lm = b.keepouts[ki].layers ? b.keepouts[ki].layers : b.allCopperMask();
           if (!(itemMask[k] & lm)) continue;
-          if (auto v = keepoutOf(int(ki), keepShapes[ki], a)) all.push_back({{3, ki, k}, std::move(*v)});
+          if (auto v = keepoutOf(int(ki), keepShapes[ki], a)) all.push_back({{4, ki, k}, std::move(*v)});
         }
       }
       r::stable_sort(all, {}, &Keyed::key);
@@ -667,6 +755,18 @@ std::vector<DrcViolation> check(const Board& b, const DrcOptions& opt, const Drc
       if (me.skip) continue;
       for (const Met& m : me.met)
         if (seen.insert(m.pair).second && m.violation >= 0) out.push_back(std::move(me.found[size_t(m.violation)]));
+    }
+    std::vector<int> near;
+    for (int pi : holed) {
+      grid.query(b.pads[size_t(pi)].holeShape().bbox().inflated(maxClr), near);
+      std::vector<ItemRef> by;
+      for (int j : near)
+        if (const ItemRef r = refOf(size_t(j)); !inOwn(r)) by.push_back(r);
+      r::sort(by, {}, placeOf);
+      for (ItemRef r : by) {
+        if (out.size() >= opt.maxViolations) break;
+        if (auto v = holeOf(pi, r)) out.push_back(std::move(*v));
+      }
     }
   }
 
@@ -797,6 +897,28 @@ DrcEarlier drcEarlier(const Board& was, const std::vector<DrcViolation>& violati
       const Via& x = was.vias[i];
       const Via& y = now.vias[i];
       if (x.pos == y.pos && x.diameter == y.diameter && x.drill == y.drill && x.net == y.net && x.layers == y.layers) e.viaWas[i] = int(i);
+    }
+  // A wire's lead within a via of its net is the via's copper and is not checked by itself: where such a via came or
+  // went, the lead is to be looked at anew though it stands as it stood.
+  std::map<int, std::vector<const Via*>> moved;  // by net
+  for (size_t i = 0; i < now.vias.size(); ++i)
+    if (e.viaWas[i] < 0) moved[now.vias[i].net].push_back(&now.vias[i]);
+  for (size_t i = 0; i < was.vias.size(); ++i)
+    if (was.vias.size() != now.vias.size() || e.viaWas[i] < 0) moved[was.vias[i].net].push_back(&was.vias[i]);
+  if (!moved.empty())
+    for (size_t i = 0; i < now.tracks.size(); ++i) {
+      const Track& t = now.tracks[i];
+      if (e.trackWas[i] < 0 || t.net == kNoNet || t.isArc()) continue;
+      const auto it = moved.find(t.net);
+      if (it == moved.end()) continue;
+      auto within = [&](const Via* v) {
+        const double r = v->diameter / 2.0;
+        return v->onLayer(t.layer) && (t.a.v() - v->pos.v()).len2() <= r * r && (t.b.v() - v->pos.v()).len2() <= r * r;
+      };
+      if (r::any_of(it->second, within)) {
+        e.trackWas[i] = -1;
+        ++n;
+      }
     }
   for (int w : e.viaWas) n += w < 0;
   if (changed) *changed = n;

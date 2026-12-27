@@ -42,8 +42,9 @@ std::optional<std::vector<int>> netsOf(const Board& b, const DesignRules& r, con
   return std::vector<int>{};
 }
 
-// Copper mask of a rule's layers and layer groups; 0 = all layers.
-LayerMask layersOf(const Board& b, const DesignRules& r, const auto& rule) {
+// Copper mask of a rule's layers and layer groups; 0 = all layers. nullopt: the rule names layers and the design has
+// none of them (it was taken for a rule of all layers).
+std::optional<LayerMask> layersOf(const Board& b, const DesignRules& r, const auto& rule) {
   LayerMask m = 0;
   auto add = [&](const std::string& n) {
     if (LayerId l = b.findLayer(n); l >= 0 && b.layers[l].kind == LayerKind::Copper) m |= LayerMask(1) << l;
@@ -51,6 +52,7 @@ LayerMask layersOf(const Board& b, const DesignRules& r, const auto& rule) {
   for (auto& n : rule.layers) add(n);
   for (auto& g : rule.layerGroups)
     for (auto& n : r.layersOf(g)) add(n);
+  if (!m && !(rule.layers.empty() && rule.layerGroups.empty())) return std::nullopt;
   return m == b.allCopperMask() ? 0 : m;
 }
 
@@ -105,7 +107,7 @@ Coord Board::minTrackWidth(int net, LayerId layer) const {
   Coord w = 0;
   for (auto& rule : r.widths) {
     if (!rule.enabled) continue;
-    if (LayerMask lm = layersOf(b, r, rule); lm && !((lm >> layer) & 1)) continue;
+    if (auto lm = layersOf(b, r, rule); !lm || (*lm && !((*lm >> layer) & 1))) continue;
     auto nets = netsOf(b, r, rule.nets);
     if (nets && !r::contains(*nets, net)) continue;
     w = rule.min > 0 ? rule.min : rule.nom;
@@ -189,13 +191,15 @@ void compileRules(Board& b) {
     Coord width = w.nom > 0 ? w.nom : w.min;
     if (!w.enabled || width <= 0) continue;
     auto nets = netsOf(b, r, w.nets);
-    if (LayerMask lm = layersOf(b, r, w)) {
-      layerRules.push_back({nets.value_or(std::vector<int>{}), lm, width, 0});
-      continue;
-    }
+    const auto lm = layersOf(b, r, w);
+    if (!lm || (nets && nets->empty())) continue;  // on no layer of the design, or for no net of it (none in a layer rule means all)
+    // (A rule of all layers after one of a layer overrides it there too: it goes among them.)
+    if (*lm || r::any_of(layerRules, [](const LayerRule& x) { return x.width > 0; })) layerRules.push_back({nets.value_or(std::vector<int>{}), *lm, width, 0});
+    if (*lm) continue;
     apply(nets, [&] { d.trackWidth = width; }, [&](PerNet& p, bool reset) { p.width = reset ? 0 : width; });
   }
   std::vector<ClearancePair> pairRules, nominalRules;
+  bool clearanceOfLayer = false;
   for (auto& c : r.clearances) {
     // TopoR uses the nominal clearance where there is room and the minimum in tight spots; the
     // single value our rules carry is the one every spot must satisfy: the minimum.
@@ -205,20 +209,23 @@ void compileRules(Board& b) {
     // one with a set against all nets is that set's own clearance.
     auto a = netsOf(b, r, c.a), bn = netsOf(b, r, c.b);
     if ((a && a->empty()) || (bn && bn->empty())) continue;  // a group without nets (empty in a pair rule means all)
+    const auto lm = layersOf(b, r, c);
+    if (!lm) continue;
     // The nominal of the rule, for the nets it names (Board::clearanceNom): kept once any rule has one above
     // its minimum, so that a later rule without one takes it back for its nets.
     if (const Coord nom = std::max(c.nom, clr); nom > clr || !nominalRules.empty())
-      nominalRules.push_back({a.value_or(std::vector<int>{}), bn.value_or(std::vector<int>{}), layersOf(b, r, c), nom});
+      nominalRules.push_back({a.value_or(std::vector<int>{}), bn.value_or(std::vector<int>{}), *lm, nom});
     if (a && bn) {
-      pairRules.push_back({*a, *bn, layersOf(b, r, c), clr});
+      pairRules.push_back({*a, *bn, *lm, clr});
       continue;
     }
     // Later rules take priority: one for all nets or a set of them, after a pair rule, overrides it too.
-    if (!pairRules.empty()) pairRules.push_back({a.value_or(std::vector<int>{}), bn.value_or(std::vector<int>{}), layersOf(b, r, c), clr});
+    if (!pairRules.empty()) pairRules.push_back({a.value_or(std::vector<int>{}), bn.value_or(std::vector<int>{}), *lm, clr});
     std::optional<std::vector<int>> nets;
     if (a || bn) nets = a ? *a : *bn;
-    if (LayerMask lm = layersOf(b, r, c)) {
-      layerRules.push_back({nets.value_or(std::vector<int>{}), lm, 0, clr});
+    if (*lm || clearanceOfLayer) layerRules.push_back({nets.value_or(std::vector<int>{}), *lm, 0, clr});
+    if (*lm) {
+      clearanceOfLayer = true;
       continue;
     }
     apply(nets, [&] { d.clearance = clr; }, [&](PerNet& p, bool reset) { p.clearance = reset ? 0 : clr; });
@@ -257,6 +264,7 @@ void compileRules(Board& b) {
   // the two nets on the layer where it is below the rule for them (the last pair rule wins in pairClearance):
   // the DRC, the capacity and the realiser follow without knowing of pairs.
   b.netPair.assign(b.nets.size(), -1);
+  const std::vector<Coord> byNet = b.classClearances();
   for (size_t d = 0; d < b.hispeed.diffSignals.size(); ++d) {
     const DiffSignal& ds = b.hispeed.diffSignals[d];
     std::vector<int> pNets, nNets;
@@ -273,17 +281,11 @@ void compileRules(Board& b) {
         LayerId l = b.findLayer(lr.layer);
         if (l < 0 || b.layers[size_t(l)].kind != LayerKind::Copper || lr.gap <= 0) continue;
         const LayerMask lm = LayerMask(1) << l;
-        // What the two nets keep on the layer so far: the last pair rule naming both (the local list, not yet
-        // the board's), else the larger of their own.
+        // What the two nets keep on the layer so far, by the lists made here (the board still has those of the
+        // rules before).
         Coord have = 0;
         for (int p : pNets)
-          for (int n : nNets) {
-            Coord c = std::max(b.clearance(p, l), b.clearance(n, l));
-            for (const ClearancePair& pr : pairRules)
-              if ((!pr.layers || ((pr.layers >> l) & 1)) && ((r::contains(pr.netsA, p) && r::contains(pr.netsB, n)) || (r::contains(pr.netsA, n) && r::contains(pr.netsB, p))))
-                c = pr.clearance;
-            have = std::max(have, c);
-          }
+          for (int n : nNets) have = std::max(have, clearanceBetween(byNet, layerRules, pairRules, p, n, l));
         if (lr.gap < have) {
           pairRules.push_back({pNets, nNets, lm, lr.gap});
           if (!nominalRules.empty()) nominalRules.push_back({pNets, nNets, lm, lr.gap});
@@ -295,7 +297,9 @@ void compileRules(Board& b) {
   for (auto& rule : r.widths) {
     if (!rule.enabled) continue;
     Board::MinWidthRule mr;
-    mr.layers = layersOf(b, r, rule);
+    const auto lm = layersOf(b, r, rule);
+    if (!lm) continue;
+    mr.layers = *lm;
     auto nets = netsOf(b, r, rule.nets);
     mr.every = !nets;
     if (nets) {

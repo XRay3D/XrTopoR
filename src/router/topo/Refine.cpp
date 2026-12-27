@@ -198,7 +198,7 @@ std::optional<Polyline> findPath(const Board& b, Vec2 from, Vec2 to, LayerId lay
   }
   // Holes without copper still keep wires off.
   for (const Pad& p : b.pads)
-    if (!p.onLayer(layer) && p.drill > 0) g.mark(Shape::circle(p.pos.v(), p.drill / 2.0), double(b.edgeClearance) + half);
+    if (!p.onLayer(layer) && p.drill > 0) g.mark(p.holeShape(), double(b.edgeClearance) + half);
   // The board edge, and everything outside the outline.
   if (!b.outline.empty()) {
     double ec = double(b.edgeClearance) + half;

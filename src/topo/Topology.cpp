@@ -375,11 +375,13 @@ void Topology::buildOwners(const Board& b, BuildScratch& scratch) {
       if (p.drill == 0) continue;
       // A hole without copper: nobody's, in everybody's way on every layer.
       o.net = kNoNet;
-      o.c = p.pos.v();
-      o.halfWidth = p.drill / 2.0;
-      o.shape = Shape::circle(o.c, o.halfWidth);
+      o.shape = p.holeShape();
       o.layers = cuMask;
-      padOwner[pi] = add(std::move(o));
+      std::vector<Vec2> cs;
+      padGeometry(o.shape, o, cs);
+      const int id = add(std::move(o));
+      corners[id] = std::move(cs);
+      padOwner[pi] = id;
       continue;
     }
     o.shape = p.shapeGeom();

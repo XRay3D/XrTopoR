@@ -198,6 +198,17 @@ void refreshSolidZones(Board& b) {
   for (Zone& z : b.zones) refreshSolidZone(z);
 }
 
+// A shape grown on every side, as a polygon. (A polygon with an inner corner goes by the buffer: its sides moved out
+// one by one meet before that corner, not at it.)
+static BMulti grown(const Shape& s, double by, double tol) {
+  if (s.kind == Shape::Kind::Polygon && !polygonConvex(s.poly)) {
+    const double R = s.r + by;
+    const int points = R > tol ? std::clamp(int(std::ceil(kPi / std::acos(1 - tol / R))), 16, 360) : 16;  // of a full circle
+    return grow(toMulti(s.poly), R, points);
+  }
+  return toMulti(s.inflated(by).outline(tol));
+}
+
 // How far a thermal's bridge goes into the pour past the barrier.
 constexpr double kSpokeInto = 50000;
 
@@ -304,14 +315,14 @@ ZoneFillStats fillZones(Board& b, const ZoneFillOptions& opt) {
       double clr = double(b.zoneClearance(z, net)) + opt.arcTolerance;
       // (As the copper is on the area's layer: a pad of a stack is another size on another layer — HARTMASTER's
       // crystal has 1 mm on Top and 1.5 on Bottom, and the pour of Bottom came 0.05 mm from it.)
-      for (auto& s : itemShapes(b, r, 0, z.layer)) holes.push_back(toMulti(s.inflated(clr).outline(opt.arcTolerance)));
+      for (auto& s : itemShapes(b, r, 0, z.layer)) holes.push_back(grown(s, clr, opt.arcTolerance));
     });
     // «Капельки» of the other nets' wires are their copper.
     for (const Teardrop& d : drops) {
       if (d.layer != z.layer || d.net == z.net) continue;
       const Shape s = d.shape();
       if (!s.bbox().intersects(zb.inflated(maxClr))) continue;
-      holes.push_back(toMulti(s.inflated(double(b.zoneClearance(z, d.net)) + opt.arcTolerance).outline(opt.arcTolerance)));
+      holes.push_back(grown(s, double(b.zoneClearance(z, d.net)) + opt.arcTolerance, opt.arcTolerance));
     }
     // Already poured zones (higher priority) of other nets on this layer, and the copper of the areas that are
     // always copper.
@@ -329,10 +340,13 @@ ZoneFillStats fillZones(Board& b, const ZoneFillOptions& opt) {
       // difference cut nothing where it counted: 59 tracks and pads of other nets under the pours of RMT19M_A68U.)
       if (BMulti other = copperOf(o); !other.empty()) holes.push_back(grow(other, clr));
     }
-    // Non-plated holes without copper are keep-outs on every layer.
-    for (auto& p : b.pads)
-      if (p.drill > 0 && !p.copper && zb.inflated(maxClr).contains(p.pos.v()))
-        holes.push_back(toMulti(Shape::circle(p.pos.v(), p.drill / 2.0 + zoneClr + opt.arcTolerance).outline(opt.arcTolerance)));
+    // A hole where its pad has no copper: one with none at all is a keep-out on every layer, and the plated barrel of
+    // a pad left out on this layer is still its net's.
+    for (const Pad& p : b.pads) {
+      if (p.drill <= 0 || p.onLayer(z.layer) || (p.copper && p.net != kNoNet && p.net == z.net)) continue;
+      const Shape hole = p.holeShape(double(b.zoneClearance(z, p.copper ? p.net : kNoNet)) + opt.arcTolerance);
+      if (hole.bbox().intersects(zb)) holes.push_back(toMulti(hole.outline(opt.arcTolerance)));
+    }
     // The keepouts of its layer of wires or of pours stay unpoured (a keepout line cuts the pour in two).
     for (auto& k : b.keepouts) {
       if (!k.onLayer(z.layer) || !(k.wires || k.pour)) continue;
@@ -347,7 +361,7 @@ ZoneFillStats fillZones(Board& b, const ZoneFillOptions& opt) {
     const size_t plain = holes.size();  // (the holes before these: what a bridge must not run into)
     for (auto& [c, s, angle, th] : reliefs) {
       const double gap = double(th->gap > 0 ? th->gap : opt.thermalGap);
-      holes.push_back(toMulti(s.inflated(gap).outline(opt.arcTolerance)));
+      holes.push_back(grown(s, gap, opt.arcTolerance));
     }
     BMulti foreign = unionAll(std::vector<BMulti>(holes.begin(), holes.begin() + long(plain)));
     if (std::getenv("XR_DEBUG_FILL")) {

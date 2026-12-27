@@ -179,6 +179,19 @@ double Shape::distance(const Shape& o, double cutoff) const {
   return d - r - o.r;
 }
 
+bool polygonConvex(const Polyline& poly) {
+  const size_t n = poly.size();
+  if (n < 3) return false;
+  int sign = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double o = orient(poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
+    if (o == 0) continue;
+    if (sign == 0) sign = o > 0 ? 1 : -1;
+    else if ((o > 0) != (sign > 0)) return false;
+  }
+  return sign != 0;
+}
+
 Polyline Shape::outline(double tol) const {
   Polyline out;
   auto addArc = [&](Vec2 c, double a0, double sweep) {
@@ -227,7 +240,15 @@ Polyline Shape::outline(double tol) const {
         double a0 = std::atan2(d0.y, d0.x) - kPi / 2;
         double a1 = std::atan2(d1.y, d1.x) - kPi / 2;
         double sweep = normalizeAngle(a1 - a0);
-        if (sweep > kPi) sweep = 0;  // concave corner
+        if (sweep > kPi) {
+          // An inner corner: the two sides moved out meet before it, at the bisector. (Sides too short for that: by
+          // way of the corner itself — the contour crosses itself, and what it encloses is right.)
+          const Vec2 n0(std::cos(a0), std::sin(a0)), n1(std::cos(a1), std::sin(a1));
+          const double back = r * std::tan((2 * kPi - sweep) / 2);
+          if (back >= 0 && back <= std::min((cur - prev).len(), (next - cur).len()) / 2) out.push_back(cur + n0 * r - d0 * back);
+          else out.insert(out.end(), {cur + n0 * r, cur, cur + n1 * r});
+          continue;
+        }
         addArc(cur, a0, sweep);
       }
       break;
@@ -265,19 +286,6 @@ double exitBar(Vec2 a, Vec2 b, double R, Vec2 p, Vec2 d) {
 
 double exitCapsule(Vec2 a, Vec2 b, double R, Vec2 p, Vec2 d) { return std::max({exitDisc(a, R, p, d), exitDisc(b, R, p, d), exitBar(a, b, R, p, d)}); }
 
-bool convex(const Polyline& poly) {
-  const size_t n = poly.size();
-  if (n < 3) return false;
-  int sign = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const double o = orient(poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
-    if (o == 0) continue;
-    if (sign == 0) sign = o > 0 ? 1 : -1;
-    else if ((o > 0) != (sign > 0)) return false;
-  }
-  return sign != 0;
-}
-
 }  // namespace
 
 // Where the ray leaves the shape. A disc, a capsule and a convex polygon with its rounding are convex: the ray
@@ -292,7 +300,7 @@ double Shape::rayExit(Vec2 p, Vec2 d) const {
     case Kind::Point: return std::max(0.0, exitDisc(a, r, p, d));
     case Kind::Segment: return std::max(0.0, exitCapsule(a, b, r, p, d));
     case Kind::Polygon:
-      if (!convex(poly)) break;
+      if (!polygonConvex(poly)) break;
       {
         double t = -1.0;
         const size_t n = poly.size();

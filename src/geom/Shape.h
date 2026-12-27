@@ -13,6 +13,8 @@
 
 namespace xr {
 
+bool polygonConvex(const Polyline& poly);
+
 struct Shape {
   enum class Kind { Point, Segment, Polygon, Arc };
   Kind kind = Kind::Point;

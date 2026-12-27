@@ -201,6 +201,7 @@ struct Pad {
   bool isThrough() const { return drill > 0; }
   bool onLayer(LayerId l) const { return (copper >> l) & 1; }
   Shape shapeGeom(double expand = 0) const;
+  Shape holeShape(double expand = 0) const;  // the drilled hole, a slot as a capsule
 };
 
 enum class GraphicKind { Line, Arc, Circle, Rect, Poly };
@@ -543,6 +544,8 @@ struct Board {
   LayerId topCopper() const { return copperByIndex(0); }
   LayerId bottomCopper() const { return copperByIndex(copperCount() - 1); }
   LayerMask allCopperMask() const;
+  // The copper layers a pad's hole goes through with no copper of the pad round it: all of them for a bare hole.
+  LayerMask holeLayers(const Pad& p) const { return p.drill > 0 ? allCopperMask() & ~p.copper : 0; }
   // The board outline's layer: its drawings are contours, drawn and picked by their lines, never filled.
   bool isEdge(LayerId l) const { return l >= 0 && l < LayerId(layers.size()) && layers[l].kind == LayerKind::Edge; }
   bool drawnFilled(const Graphic& g) const { return g.filled && !isEdge(g.layer); }

@@ -49,13 +49,13 @@ inline BMulti unionAll(std::vector<BMulti> parts) {
   return std::move(parts.front());
 }
 
-inline BMulti grow(const BMulti& m, double d) {
+inline BMulti grow(const BMulti& m, double d, int points = 16) {
   if (m.empty() || d == 0) return m;
   BMulti out;
   bg::strategy::buffer::distance_symmetric<double> dist(d);
-  bg::strategy::buffer::join_round join(16);
-  bg::strategy::buffer::end_round end(16);
-  bg::strategy::buffer::point_circle circle(16);
+  bg::strategy::buffer::join_round join(points);
+  bg::strategy::buffer::end_round end(points);
+  bg::strategy::buffer::point_circle circle(points);
   bg::strategy::buffer::side_straight side;
   bg::buffer(m, out, dist, side, join, end, circle);
   return out;

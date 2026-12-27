@@ -272,9 +272,14 @@ std::optional<Shape> padShapeOn(const Board& b, const Pad& p, LayerId l, double 
 
 const ViaType* viaTypeOf(const Board& b, const Via& v) {
   if (!b.rules) return nullptr;
-  for (auto& t : b.rules->viaTypes)
-    if (t.diameter == v.diameter && t.drill == v.drill) return &t;
-  return nullptr;
+  // (Two types of one size differ by the layers they join: a blind one is not the through one before it.)
+  const ViaType* found = nullptr;
+  for (auto& t : b.rules->viaTypes) {
+    if (t.diameter != v.diameter || t.drill != v.drill) continue;
+    if (viaTypeLayers(b, t) == v.layers) return &t;
+    if (!found) found = &t;
+  }
+  return found;
 }
 
 LayerMask viaTypeLayers(const Board& b, const ViaType& t) {

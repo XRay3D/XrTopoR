@@ -179,7 +179,8 @@ int DrcDialog::run(Document* doc, std::optional<bool> components) {
   o.widths = s.value("drc/widths", true).toBool();
   o.clearance = s.value("drc/clearances", true).toBool();
   o.components = components.value_or(s.value("drc/components", true).toBool());
-  o.edge = o.clearance && s.value(pairKey(6, 2), true).toBool();
+  // (The kinds switched off are dropped below: the check is made while any of them is on.)
+  o.edge = o.clearance && (s.value(pairKey(6, 1), true).toBool() || s.value(pairKey(6, 2), true).toBool());
   o.tolerance = s.value("drc/tolerance", 2000.0).toDouble();
   o.maxViolations = s.value("drc/limit", true).toBool() ? size_t(s.value("drc/limitCount", 5000).toInt()) : size_t(-1);
   o.teardrops = true;

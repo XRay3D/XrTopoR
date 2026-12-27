@@ -251,22 +251,22 @@ LayerObstacles collect(const Board& b, LayerId layer, const std::vector<RealVia>
   for (int pi : padIds) {
     const Pad& pad = b.pads[pi];
     double clr = double(b.clearance(pad.net, layer));
-    if (opt.region && !inRegion(pad.shapeGeom().bbox())) continue;
-    if (!pad.onLayer(layer)) {
-      if (pad.drill > 0 && !pad.copper) ob.add(pad.pos.v(), pad.drill / 2.0, clr, kNoNet);
-      continue;
-    }
-    Shape s = pad.shapeGeom();
+    // (Where the pad has no copper its hole is in the way: a bare one in everybody's, a plated one in the others'.)
+    const bool on = pad.onLayer(layer);
+    if (!on && pad.drill <= 0) continue;
+    const Shape s = on ? pad.shapeGeom() : pad.holeShape();
+    if (opt.region && !inRegion(s.bbox())) continue;
+    const int net = pad.copper ? pad.net : kNoNet;
     switch (s.kind) {
-      case Shape::Kind::Point: ob.pts[ob.add(s.a, s.r, clr, pad.net)].round = true; break;
+      case Shape::Kind::Point: ob.pts[ob.add(s.a, s.r, clr, net)].round = on; break;
       case Shape::Kind::Segment: {
-        int i = ob.add(s.a, s.r, clr, pad.net), j = ob.add(s.b, s.r, clr, pad.net);
+        int i = ob.add(s.a, s.r, clr, net), j = ob.add(s.b, s.r, clr, net);
         ob.link(i, j, s.r);
         break;
       }
       case Shape::Kind::Polygon: {
         int first = int(ob.pts.size());
-        for (auto& c : s.poly) ob.add(c, s.r, clr, pad.net);
+        for (auto& c : s.poly) ob.add(c, s.r, clr, net);
         int n = int(s.poly.size());
         for (int k = 0; k < n; ++k) ob.link(first + k, first + (k + 1) % n, s.r);
         break;
@@ -350,15 +350,16 @@ LayerObstacles collectFromMesh(const Board& b, LayerId layer, const TopoMesh& m,
       case VKind::PadCorner: {
         const Pad& pad = b.pads[v.pad];
         double clr = double(b.clearance(pad.net, layer));
-        if (pad.onLayer(layer)) {
+        const bool slot = pad.drill > 0 && !pad.copper && pad.drillH > 0 && pad.drillH != pad.drill;  // (its ends are the corners)
+        if (pad.onLayer(layer) || slot) {
           if (padShape[v.pad] < 0) {
             padShape[v.pad] = int(ob.shapes.size());
-            ob.shapes.push_back(pad.shapeGeom());
+            ob.shapes.push_back(slot ? pad.holeShape() : pad.shapeGeom());
           }
           const Shape& s = ob.shapes[size_t(padShape[v.pad])];
-          ob.add(v.p, v.kind == VKind::PadCorner ? s.r : 0.0, clr, pad.net, padShape[v.pad]);
-        } else if (pad.drill > 0 && !pad.copper) {
-          ob.add(v.p, pad.drill / 2.0, clr, kNoNet);
+          ob.add(v.p, v.kind == VKind::PadCorner ? s.r : 0.0, clr, slot ? kNoNet : pad.net, padShape[v.pad]);
+        } else if (pad.drill > 0 && v.kind == VKind::PadCenter) {
+          ob.add(v.p, std::min(pad.drill, pad.drillH > 0 ? pad.drillH : pad.drill) / 2.0, clr, pad.copper ? pad.net : kNoNet);
         } else {
           ob.add(v.p, 0, 0, kTransparent);
         }
