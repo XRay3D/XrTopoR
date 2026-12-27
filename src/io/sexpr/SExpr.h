@@ -32,6 +32,7 @@ struct Node {
 
 struct ParseOptions {
   bool dsnQuoting = false;  // Specctra: (string_quote X) changes the quote char
+  bool joinedTokens = false;  // Specctra: pieces in quotes and not, with nothing between, are one token: "D-1"-3
 };
 
 // Parses all top-level expressions of the text into the children of a synthetic root list.
@@ -42,7 +43,9 @@ std::string write(const Node& n, int indent = 0);
 // written verbatim between quotes (P-CAD has no escapes).
 std::string writeCompact(const Node& n, int indent = 0);
 // Specctra: tabs as KiCad's; strings are verbatim between quotes, there are no escapes — a design with the quote in
-// its names is written with another quote character, said in its (string_quote …).
+// its names is written with another quote character, said in its (string_quote …). Names that need no quotes have none;
+// a contact is its component and its pin with kPinOf between, each of them quoted by itself.
+inline constexpr char kPinOf = '\x1f';
 std::string writeSpecctra(const Node& n);
 std::string quote(const std::string& s);
 std::string fmtNum(double v, int maxDecimals = 6);

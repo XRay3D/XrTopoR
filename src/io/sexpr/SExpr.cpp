@@ -56,7 +56,7 @@ struct Parser {
   std::string_view s;
   size_t i = 0;
   char quoteChar = '"';
-  bool dsn = false;
+  bool dsn = false, joined = false;
 
   void skipWs() {
     while (i < s.size()) {
@@ -90,15 +90,23 @@ struct Parser {
       out += s[i++];
     }
     if (i < s.size()) ++i;  // closing quote
+    if (joined && i < s.size() && !endsToken(s[i])) out += readAtom(true).text;
     return Node::atom(std::move(out), true);
   }
 
-  Node readAtom() {
+  static bool endsToken(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')'; }
+
+  Node readAtom(bool on = false) {
     size_t b = i;
     while (i < s.size()) {
       char c = s[i];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')') break;
-      if (c == quoteChar && i == b) break;
+      if (endsToken(c)) break;
+      if (c == quoteChar && i == b && !on) break;
+      // («D1-"A 1"»: the rest of the token in quotes; a quote with no other after it is a character of the name)
+      if (joined && c == quoteChar && s.find(quoteChar, i + 1) < s.find('\n', i)) {
+        std::string head(s.substr(b, i - b));
+        return Node::atom(head + readQuoted(c).text, true);
+      }
       ++i;
     }
     return Node::atom(std::string(s.substr(b, i - b)));
@@ -135,6 +143,7 @@ Node parse(std::string_view text, ParseOptions opt) {
   Parser p;
   p.s = text;
   p.dsn = opt.dsnQuoting;
+  p.joined = opt.joinedTokens;
   Node root;
   root.isList = true;
   while (true) {
@@ -187,9 +196,17 @@ static void writeImpl(const Node& n, int indent, std::string& out, char verbatim
       out += n.quoted ? quote(n.text) : n.text;
       return;
     }
-    out += verbatim;
-    for (const char c : n.text) out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c == verbatim ? '_' : c;
-    out += verbatim;
+    // A name goes in quotes when it has to; of a contact's two, the component's and the pin's, each by itself (TopoR
+    // knows no contact in "D1-3").
+    for (auto&& part : v::split(std::string_view(n.text), kPinOf)) {
+      const std::string_view name(part.begin(), part.end());
+      if (name.data() != n.text.data()) out += '-';
+      const bool bare = !name.empty() && r::all_of(name, [](unsigned char c) { return c < 128 && (std::isalnum(c) || std::string_view("_./+~").contains(char(c))); });
+      if (!bare) out += verbatim;
+      for (const char c : name) out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c == verbatim ? '_' : c;
+      if (!bare) out += verbatim;
+    }
+    if (n.text.empty()) out += verbatim, out += verbatim;
     return;
   }
   out += '(';

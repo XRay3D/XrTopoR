@@ -360,6 +360,7 @@ void writeNetlist(const Board& b, Node& tree, const Node& library) {
   for (const Pad& p : b.pads) {
     if (p.net < 0 || p.component < 0) continue;
     const std::string& ref = b.components[size_t(p.component)].ref;
+    if (ref.empty()) continue;  // a pad of no component: it names its net itself
     std::string pin = p.number;
     if (auto d = defOf.find(ref); d != defOf.end())
       if (auto m = padToPin.find(d->second); m != padToPin.end())
@@ -445,7 +446,8 @@ Result<std::string> writePcad(const Board& b) {
     if (idx < 0 || idx >= int(ml->kids.size())) continue;
     Node& inst = ml->kids[idx];
     const Component& c = b.components[ci];
-    bool flipped = c.side == Side::Bottom;
+    const bool freePad = inst.is("pad");
+    bool flipped = !freePad && c.side == Side::Bottom;
     // P-CAD turns a flipped part before mirroring it (see the reader).
     double rot = flipped ? std::fmod(720.0 - c.angle, 360.0) : c.angle;
     if (Node* p = findChild(inst, "pt")) *p = pt(c.pos.v());
@@ -465,6 +467,14 @@ Result<std::string> writePcad(const Board& b) {
     // P-CAD expects rotation right after pt.
     if (Node* r = findChild(inst, "rotation")) *r = numNode("rotation", rot);
     else if (std::abs(rot) > 1e-9) afterPt(numNode("rotation", rot));
+    if (freePad) {
+      const int net = c.pads.empty() ? -1 : b.pads[size_t(c.pads[0])].net;
+      Node* was = findChild(inst, "netNameRef");
+      if (net >= 0 && was) *was = strNode("netNameRef", netName(net));
+      else if (net >= 0) inst.add(strNode("netNameRef", netName(net)));
+      else if (was) std::erase_if(inst.kids, [](const Node& k) { return k.is("netNameRef"); });
+      continue;
+    }
     writeAttributes(b, int(ci), inst);
   }
 

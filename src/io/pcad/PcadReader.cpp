@@ -297,6 +297,50 @@ struct Reader {
   std::vector<int> compNode;  // multiLayer child index of each component's pattern instance
   int currentNode = -1;
 
+  // The shape, the hole and the copper of a pad of the style.
+  void setStyle(Pad& p, const PadStyle& s, bool flipped) const {
+    const auto cu = b.copperLayers();
+    const bool onTop = flipped ? s.hasBottom : s.hasTop, onBot = flipped ? s.hasTop : s.hasBottom;
+    p.shape = s.hasTop ? s.top : s.hasBottom ? s.bottom : s.inner;
+    if (p.shape.kind == PadShapeKind::Polygon && flipped)
+      for (auto& v : p.shape.poly) v.x = -v.x;
+    p.drill = s.hole;
+    p.plated = s.plated;
+    p.copper = 0;
+    for (LayerId l : cu) {
+      const int idx = b.layers[size_t(l)].copperIndex;
+      const bool isTop = idx == 0, isBot = idx == int(cu.size()) - 1;
+      if ((isTop && onTop) || (isBot && onBot) || (!isTop && !isBot && s.hasInner && s.hole > 0)) p.copper |= LayerMask(1) << l;
+    }
+  }
+
+  std::vector<std::pair<int, std::string>> freePadNets;  // the free pads and the nets they name
+
+  // A pad of the design in no pattern: a component of the pad alone, as TopoR's free pads are.
+  void placeFreePad(const Node& n) {
+    const std::string name = str(n.find("padStyleRef"));
+    auto st = padStyles.find(name);
+    if (st == padStyles.end() || !n.find("pt")) return;
+    Component c;
+    c.footprint = name;
+    c.pos = Point(toBoard(ptOf(n.find("pt"))));
+    c.angle = std::fmod((n.find("rotation") ? n.find("rotation")->num(0) : 0) + 720.0, 360.0);
+    Pad p;
+    p.component = int(b.components.size());
+    p.number = str(n.find("padNum"));
+    p.pos = c.pos;
+    p.angle = c.angle;
+    setStyle(p, st->second, false);
+    if (!p.copper && p.drill == 0) return;
+    c.pads.push_back(int(b.pads.size()));
+    if (const Node* net = n.find("netNameRef")) freePadNets.push_back({c.pads[0], str(net)});
+    b.components.push_back(std::move(c));
+    compNode.push_back(currentNode);
+    b.pads.push_back(std::move(p));
+    padStackNames.resize(b.pads.size());
+    padStackNames.back() = name;
+  }
+
   void placePattern(const Node& inst) {
     std::string patName = str(inst.find("patternRef"));
     auto it = patterns.find(patName);
@@ -356,7 +400,6 @@ struct Reader {
       t.attr = name;
       b.texts.push_back(std::move(t));
     }
-    auto cu = b.copperLayers();
     for (auto& pp : pat.pads) {
       auto st = padStyles.find(pp.style);
       if (st == padStyles.end()) continue;
@@ -367,22 +410,8 @@ struct Reader {
       Vec2 abs = tr(pp.pos);
       p.pos = Point(abs);
       p.angle = std::fmod((flipped ? -(rot + pp.rot) : rot + pp.rot) + 720.0, 360.0);
-      bool onTop = flipped ? s.hasBottom : s.hasTop;
-      bool onBot = flipped ? s.hasTop : s.hasBottom;
-      const PadShape& base = s.hasTop ? s.top : s.hasBottom ? s.bottom : s.inner;
-      p.shape = base;
-      if (p.shape.kind == PadShapeKind::Polygon && flipped)
-        for (auto& v : p.shape.poly) v.x = -v.x;
-      p.drill = s.hole;
-      p.plated = s.plated;
-      LayerMask m = 0;
-      for (LayerId l : cu) {
-        int idx = b.layers[l].copperIndex;
-        bool isTop = idx == 0, isBot = idx == int(cu.size()) - 1;
-        if ((isTop && onTop) || (isBot && onBot) || (!isTop && !isBot && s.hasInner && s.hole > 0)) m |= LayerMask(1) << l;
-      }
-      p.copper = m;
-      if (!m && s.hole == 0) continue;
+      setStyle(p, s, flipped);
+      if (!p.copper && s.hole == 0) continue;
       p.localPos = Point(rotateBoard(abs - c.pos.v(), -c.angle));
       p.localAngle = p.angle - c.angle;
       b.pads.push_back(p);
@@ -705,8 +734,12 @@ Result<BoardPtr> readPcad(const std::string& text, const std::string& path) {
         if (ml->kids[k].is("pattern")) {
           r.currentNode = int(k);
           r.placePattern(ml->kids[k]);
+        } else if (ml->kids[k].is("pad")) {
+          r.currentNode = int(k);
+          r.placeFreePad(ml->kids[k]);
         }
   if (const Node* nl = tree->find("netlist")) r.readNetlist(*nl);
+  for (const auto& [pad, net] : r.freePadNets) b->pads[size_t(pad)].net = b->addNet(net);
   buildPadstacksFromPads(*b, r.padStackNames);
   if (design) r.readDesign(*design);
   LayerId edge = r.mapLayer(r.boardNum, false);

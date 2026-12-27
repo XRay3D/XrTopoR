@@ -1662,3 +1662,141 @@ TEST(Regress, StoppedF6) {
   EXPECT_EQ(res.junctionMoves, 0);
   EXPECT_LE(res.drawings, 2);
 }
+
+TEST(Regress, PcadPadsOfNoPattern) {
+  auto loaded = io::loadBoard(data("el4134_pcad_ascii.pcb"));
+  ASSERT_TRUE(loaded);
+  Board& b = **loaded;
+  std::vector<int> free;
+  for (int i = 0; i < int(b.components.size()); ++i)
+    if (b.components[size_t(i)].ref.empty() && b.components[size_t(i)].pads.size() == 1) free.push_back(i);
+  ASSERT_EQ(free.size(), 4u);
+  const int gnda = b.findNet("GNDA");
+  ASSERT_GE(gnda, 0);
+  EXPECT_EQ(r::count_if(free, [&](int i) { return b.pads[size_t(b.components[size_t(i)].pads[0])].net == gnda; }), 2);
+  // Not touched, they stay as the file has them; moved, off the net and on another, they are read back so.
+  const std::string src = *io::readFile(data("el4134_pcad_ascii.pcb"));
+  auto pads = [](const std::string& s) {
+    size_t n = 0;
+    for (size_t at = 0; (at = s.find("(pad (padNum", at)) != std::string::npos; ++at) ++n;
+    return n;
+  };
+  auto same = io::writePcad(b);
+  ASSERT_TRUE(same);
+  EXPECT_EQ(pads(*same), pads(src));
+  b.moveComponent(free[0], b.components[size_t(free[0])].pos + Point(mm(1, 0)));
+  const Vec2 at = b.components[size_t(free[0])].pos.v();
+  b.pads[size_t(b.components[size_t(free[0])].pads[0])].net = -1;
+  b.pads[size_t(b.components[size_t(free[3])].pads[0])].net = gnda;
+  auto out = io::writePcad(b);
+  ASSERT_TRUE(out);
+  auto read = io::readPcad(*out, "x.pcb");
+  ASSERT_TRUE(read);
+  const Board* back = read->get();
+  EXPECT_LT((back->components[size_t(free[0])].pos.v() - at).len(), 200);
+  EXPECT_EQ(back->pads[size_t(back->components[size_t(free[0])].pads[0])].net, -1);
+  const int net = back->pads[size_t(back->components[size_t(free[3])].pads[0])].net;
+  ASSERT_GE(net, 0);
+  EXPECT_EQ(back->nets[size_t(net)].name, "GNDA");
+}
+
+// Specctra: the side and the turn of the parts, one image for parts alike, the plane layers and the copper areas.
+TEST(Regress, DsnPlacesAndPlanes) {
+  Small x(4);
+  Board& b = x.b;
+  auto part = [&](double px, double py, double angle, Side side, const char* fp) {
+    const int ci = int(b.components.size());
+    Component c;
+    c.ref = "U" + std::to_string(ci + 1);
+    c.footprint = fp;
+    c.value = "10k \"x\"";
+    c.pos = Point(mm(px, py));
+    c.angle = angle;
+    c.side = side;
+    c.locked = ci == 1;
+    for (int i = 0; i < 3; ++i) {
+      Pad p;
+      p.component = ci;
+      p.number = std::to_string(i + 1);
+      p.shape.kind = PadShapeKind::Rect;
+      p.shape.w = mmToNm(1.2), p.shape.h = mmToNm(0.6);
+      p.localPos = Point(mm(i == 2 ? 2 : 0, i == 1 ? 1.5 : 0));
+      p.localAngle = i == 1 ? 30 : 0;
+      p.copper = LayerMask(1) << (side == Side::Bottom ? 3 : 0);
+      p.net = b.addNet(i == 0 ? "GND" : "S" + std::to_string(3 * ci + i));
+      c.pads.push_back(int(b.pads.size()));
+      b.pads.push_back(p);
+    }
+    b.components.push_back(c);
+    b.updatePadPositions(ci);
+  };
+  part(8, 8, 0, Side::Top, "SOT");
+  part(16, 8, 90, Side::Top, "SOT");
+  part(24, 8, 37, Side::Top, "OTHER");
+  part(8, 20, 0, Side::Bottom, "BACK");
+  part(16, 20, 270, Side::Bottom, "BACK");
+  const int gnd = b.findNet("GND");
+  b.layers[1].plane = true;
+  b.layers[1].planeNet = gnd;
+  Zone z;
+  z.layer = 0, z.net = gnd;
+  z.outline = {mm(1, 1), mm(30, 1), mm(30, 12), mm(1, 12)};
+  b.zones.push_back(z);
+  z.net = kNoNet, z.solid = true;
+  z.outline = {mm(32, 20), mm(36, 20), mm(36, 26), mm(32, 26)};
+  b.zones.push_back(z);
+  Keepout k;
+  k.wires = k.vias = false, k.pour = true, k.layers = 1;
+  Graphic hole;
+  hole.kind = GraphicKind::Poly;
+  hole.filled = true;
+  hole.pts = {mm(12, 3), mm(14, 3), mm(14, 5), mm(12, 5)};
+  k.shape = {hole};
+  b.keepouts.push_back(k);
+  b.components[1].ref = "U-2 \"a\"";
+  const std::string text = io::writeDsn(b);
+  // A contact's component and pin are quoted each by itself, and only when they have to be.
+  EXPECT_NE(text.find(" U1-1 'U-2 \"a\"'-1 "), std::string::npos) << text;
+  size_t images = 0;
+  for (size_t at = 0; (at = text.find("(image ", at)) != std::string::npos; ++at) ++images;
+  EXPECT_EQ(images, 3u) << text;
+  auto read = io::readDsn(text, "x.dsn");
+  ASSERT_TRUE(read) << read.error();
+  const Board& same = **read;
+  ASSERT_EQ(same.components.size(), b.components.size());
+  for (const Component& was : b.components) {
+    const Component& c = same.components[size_t(same.findComponent(was.ref))];
+    EXPECT_EQ(c.side, was.side);
+    EXPECT_NEAR(c.angle, was.angle, 1e-6);
+    EXPECT_EQ(c.value, was.value);
+    EXPECT_EQ(c.locked, was.locked);
+    EXPECT_LT((c.pos.v() - was.pos.v()).len(), 2);
+    ASSERT_EQ(c.pads.size(), was.pads.size());
+    for (size_t i = 0; i < c.pads.size(); ++i) {
+      const Pad &p = same.pads[size_t(c.pads[i])], &q = b.pads[size_t(was.pads[i])];
+      EXPECT_LT((p.pos.v() - q.pos.v()).len(), 5) << was.ref << " " << i;
+      EXPECT_EQ(p.copper, q.copper);
+      EXPECT_EQ(same.netName(p.net), b.netName(q.net));
+      // The same figure, turned the same.
+      const BBox a = p.shapeGeom().bbox(), e = q.shapeGeom().bbox();
+      EXPECT_NEAR(a.minX, e.minX, 100) << was.ref << " " << i;
+      EXPECT_NEAR(a.maxX, e.maxX, 100) << was.ref << " " << i;
+      EXPECT_NEAR(a.minY, e.minY, 100) << was.ref << " " << i;
+      EXPECT_NEAR(a.maxY, e.maxY, 100) << was.ref << " " << i;
+    }
+  }
+  EXPECT_TRUE(same.layers[1].plane && !same.layers[0].plane && !same.layers[2].plane);
+  EXPECT_EQ(same.netName(same.layers[1].planeNet), "GND");
+  auto on = [&](LayerId l) { return r::count_if(same.zones, [&](const Zone& a) { return a.layer == l; }); };
+  EXPECT_EQ(on(0), 2);
+  EXPECT_EQ(on(1), 1);  // the plane layer's own
+  const auto pour = r::find_if(same.zones, [](const Zone& a) { return a.layer == 0 && !a.solid; });
+  const auto solid = r::find_if(same.zones, [](const Zone& a) { return a.solid; });
+  ASSERT_TRUE(pour != same.zones.end() && solid != same.zones.end());
+  EXPECT_EQ(same.netName(pour->net), "GND");
+  EXPECT_NEAR(std::abs(polygonArea(pour->outline)) / 1e12, 29 * 11, 0.01);
+  EXPECT_EQ(solid->net, kNoNet);
+  EXPECT_NEAR(std::abs(polygonArea(solid->outline)) / 1e12, 24, 0.01);
+  ASSERT_EQ(same.keepouts.size(), 1u);
+  EXPECT_TRUE(same.keepouts[0].pour && same.keepouts[0].layers == 1);
+}

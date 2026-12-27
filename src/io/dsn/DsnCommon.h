@@ -48,6 +48,10 @@ inline std::vector<std::string> componentNames(const Board& b) {
   return out;
 }
 
+// The image of each component in the file (DsnWriter.cpp), and its (place ...) at the coordinates given.
+std::vector<std::string> imageNames(const Board& b);
+sexpr::Node placeNode(const Component& c, const std::string& name, const std::string& x, const std::string& y);
+
 // The name of a via's padstack: «Via_600:300_um», one between two inner layers as KiCad has them, «Via[0-1]_600:300_um».
 inline std::string viaName(const Board& b, Coord dia, Coord drill, LayerMask layers) {
   std::string span;

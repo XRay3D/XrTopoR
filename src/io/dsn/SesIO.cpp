@@ -33,7 +33,7 @@ ViaDef parseViaPadstack(const Node* ps, double s) {
 
 Result<void> applySes(Board& b, const std::string& text) {
   sexpr::ParseOptions opt;
-  opt.dsnQuoting = true;
+  opt.dsnQuoting = opt.joinedTokens = true;
   Node tree = sexpr::parse(text, opt);
   if (tree.kids.empty() || !tree.kids[0].is("session")) {
     return std::unexpected(std::string("not a Specctra session file"));
@@ -103,18 +103,12 @@ std::string writeSes(const Board& b) {
   res.addAtom("um");
   res.addAtom("10");
   placement.add(res);
-  const std::vector<std::string> names = dsn::componentNames(b);
+  const std::vector<std::string> names = dsn::componentNames(b), images = dsn::imageNames(b);
   for (size_t i = 0; i < b.components.size(); ++i) {
     const Component& c = b.components[i];
     Node comp = Node::list("component");
-    comp.add(q("IMG_" + names[i]));
-    Node place = Node::list("place");
-    place.add(q(names[i]));
-    place.addAtom(u(c.pos.v().x));
-    place.addAtom(uy(c.pos.v().y));
-    place.addAtom("front");
-    place.addAtom("0");
-    comp.add(std::move(place));
+    comp.add(q(images[i]));
+    comp.add(dsn::placeNode(c, names[i], u(c.pos.v().x), uy(c.pos.v().y)));
     placement.add(std::move(comp));
   }
   root.add(std::move(placement));

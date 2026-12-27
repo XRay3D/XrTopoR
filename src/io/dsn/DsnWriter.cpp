@@ -1,8 +1,9 @@
-// Specctra DSN writer. Each component gets its own image with pins at their absolute offsets,
-// placed unrotated on the front, so no rotation/mirroring conventions are involved.
+// Specctra DSN writer. A component's image is the part as it lies unturned on the front: on the back it is mirrored
+// about its vertical axis and then turned (the format's «mirror_first»), as in the model. Parts alike share an image.
 #include <map>
 #include <set>
 
+#include "core/ZoneFill.h"
 #include "io/BoardIO.h"
 #include "io/dsn/DsnCommon.h"
 
@@ -22,21 +23,41 @@ std::string dsnName(const std::string& s) {
 
 Node qatom(const std::string& s) { return Node::atom(dsnName(s), true); }
 
-std::string padstackName(const Board& b, const Pad& p, std::map<std::string, Node>& stacks) {
-  // Shape relative to the pad centre, in the DSN frame, rotation already applied.
+// From the board into the image of a component, in the DSN frame.
+struct ImageFrame {
+  const Board& b;
+  const Component& c;
+  bool back = c.side == Side::Bottom;
+  Vec2 dir(Vec2 v) const {
+    Vec2 q = Vec2{v.x, -v.y};
+    if (c.angle != 0) q = q.rotated(-degToRad(c.angle));
+    if (back) q.x = -q.x;
+    return q;
+  }
+  Vec2 at(Vec2 p) const { return dir(p - c.pos.v()); }
+  // The layer the image has for one of the board's: those of a part on the back are the other way round.
+  LayerId layer(LayerId l) const { return back ? b.copperByIndex(b.copperCount() - 1 - b.layers[size_t(l)].copperIndex) : l; }
+};
+std::string ux(Vec2 v) { return sexpr::fmtNum(v.x / 1000.0, 3); }
+std::string uv(Vec2 v) { return sexpr::fmtNum(v.y / 1000.0, 3); }
+
+std::string padstackName(const ImageFrame& f, const Pad& p, std::map<std::string, Node>& stacks) {
+  const Board& b = f.b;
+  // Shape relative to the pad centre, in the frame of the image, the pad's turn in it already applied.
   Shape sh = p.shapeGeom();
   std::string key;
-  Node shapeGeom;
   std::vector<LayerId> layers;
   for (LayerId l : b.copperLayers())
-    if (p.onLayer(l)) layers.push_back(l);
-  Vec2 c = p.pos.v();
+    if (p.onLayer(l)) layers.push_back(f.layer(l));
+  r::sort(layers, {}, [&](LayerId l) { return b.layers[size_t(l)].copperIndex; });
+  const Vec2 c = p.pos.v();
+  Polyline out;
   if (sh.kind == Shape::Kind::Point) {
     key = "c" + u(sh.r * 2);
   } else {
-    Polyline out = sh.outline(sh.r > 0 ? 20000 : 1);
+    for (Vec2 v : sh.outline(sh.r > 0 ? 20000 : 1)) out.push_back(f.dir(v - c));
     key = "p";
-    for (auto& v : out) key += ":" + u(v.x - c.x) + "," + uy(v.y - c.y);
+    for (Vec2 v : out) key += ":" + ux(v) + "," + uv(v);
   }
   std::string lkey;
   for (LayerId l : layers) lkey += std::to_string(l) + ".";
@@ -57,9 +78,9 @@ std::string padstackName(const Board& b, const Pad& p, std::map<std::string, Nod
       Node g = Node::list("polygon");
       g.add(qatom(b.layers[l].name));
       g.addAtom("0");
-      for (auto& v : sh.outline(sh.r > 0 ? 20000 : 1)) {
-        g.addAtom(u(v.x - c.x));
-        g.addAtom(uy(v.y - c.y));
+      for (Vec2 v : out) {
+        g.addAtom(ux(v));
+        g.addAtom(uv(v));
       }
       shape.add(std::move(g));
     }
@@ -121,7 +142,99 @@ Node keepoutNode(const char* kind, const std::string& name, const std::string& l
   return n;
 }
 
+// The images of the components, those alike as one, and the name of each component's.
+struct Images {
+  std::vector<Node> nodes;
+  std::vector<std::string> of;
+};
+Images imagesOf(const Board& b, std::map<std::string, Node>& stacks) {
+  Images out;
+  std::map<std::string, std::string> same;  // the footprint and what the image has in it -> its name
+  std::set<std::string> names;
+  for (const Component& c : b.components) {
+    const ImageFrame f{b, c};
+    std::vector<Node> items;
+    std::set<std::string> used;
+    for (int pi : c.pads) {
+      const Pad& p = b.pads[size_t(pi)];
+      const Vec2 at = f.at(p.pos.v());
+      if (!p.copper) {
+        // A hole and nothing more: kept free on every layer.
+        if (p.drill <= 0) continue;
+        Node hole = Node::list("keepout");
+        hole.add(qatom(std::string(dsn::kHole) + p.number));
+        Node circle = Node::list("circle");
+        circle.add(qatom("signal"));
+        for (const std::string& a : {u(double(p.drill)), ux(at), uv(at)}) circle.addAtom(a);
+        hole.add(std::move(circle));
+        items.push_back(std::move(hole));
+        continue;
+      }
+      const std::string pin = p.number.empty() ? "~" : p.number;
+      std::string uniq = pin;
+      for (int k = 1; used.count(uniq); ++k) uniq = pin + "@" + std::to_string(k);
+      used.insert(uniq);
+      Node pn = Node::list("pin");
+      pn.add(qatom(padstackName(f, p, stacks)));
+      pn.add(qatom(uniq));
+      pn.addAtom(ux(at));
+      pn.addAtom(uv(at));
+      items.push_back(std::move(pn));
+    }
+    Node image = Node::list("image");
+    for (Node& n : items) image.add(std::move(n));
+    std::string& name = same[c.footprint + "\n" + sexpr::writeSpecctra(image)];
+    if (name.empty()) {
+      const std::string base = c.footprint.empty() ? "IMG" : c.footprint;
+      name = base;
+      for (int k = 2; names.contains(name); ++k) name = base + "_" + std::to_string(k);
+      names.insert(name);
+      image.kids.insert(image.kids.begin() + 1, qatom(name));
+      out.nodes.push_back(std::move(image));
+    }
+    out.of.push_back(name);
+  }
+  return out;
+}
+
+// A closed figure on a layer: (polygon layer 0 x y ...).
+Node polygonNode(const std::string& layer, const Polyline& pts) {
+  Node f = Node::list("polygon");
+  f.add(qatom(layer));
+  f.addAtom("0");
+  for (size_t i = 0; i <= pts.size() && !pts.empty(); ++i) {
+    f.addAtom(u(pts[i % pts.size()].x));
+    f.addAtom(uy(pts[i % pts.size()].y));
+  }
+  return f;
+}
+
 }  // namespace
+
+std::vector<std::string> dsn::imageNames(const Board& b) {
+  std::map<std::string, Node> stacks;
+  return imagesOf(b, stacks).of;
+}
+
+sexpr::Node dsn::placeNode(const Component& c, const std::string& name, const std::string& x, const std::string& y) {
+  Node place = Node::list("place");
+  place.add(qatom(name));
+  place.addAtom(x);
+  place.addAtom(y);
+  place.addAtom(c.side == Side::Bottom ? "back" : "front");
+  place.addAtom(sexpr::fmtNum(c.angle, 6));
+  if (c.locked) {
+    Node lock = Node::list("lock_type");
+    lock.addAtom("position");
+    place.add(std::move(lock));
+  }
+  if (!c.value.empty()) {
+    Node pn = Node::list("PN");
+    pn.add(qatom(c.value));
+    place.add(std::move(pn));
+  }
+  return place;
+}
 
 std::string writeDsn(const Board& b) {
   Node root = Node::list("pcb");
@@ -155,8 +268,14 @@ std::string writeDsn(const Board& b) {
     Node layer = Node::list("layer");
     layer.add(qatom(b.layers[l].name));
     Node type = Node::list("type");
-    type.addAtom("signal");
+    const Layer& L = b.layers[size_t(l)];
+    type.addAtom(L.plane ? "power" : "signal");
     layer.add(std::move(type));
+    if (L.plane && L.planeNet >= 0) {
+      Node use = Node::list("use_net");
+      use.add(qatom(b.nets[size_t(L.planeNet)].name));
+      layer.add(std::move(use));
+    }
     st.add(std::move(layer));
   }
   for (size_t i = 0; i < b.outline.size() && i < 1; ++i) {
@@ -179,7 +298,33 @@ std::string writeDsn(const Board& b) {
       g.pts = b.outline[i];
       st.add(keepoutNode("keepout", std::string(dsn::kCutout) + std::to_string(i), "signal", g));
     }
-  // The keepouts. (Those of the pours alone the format has not, as it has not the pours.)
+  // The copper areas to pour, what is cut out of them as their windows. (A plane layer's own is told by its net.)
+  for (const Zone& z : b.zones) {
+    if (z.net < 0 || z.alwaysCopper() || isPlaneZone(b, z)) continue;
+    const Polyline outer = zoneContour(z);
+    if (outer.size() < 3) continue;
+    const std::string& layer = b.layers[size_t(z.layer)].name;
+    Node plane = Node::list("plane");
+    plane.add(qatom(b.nets[size_t(z.net)].name));
+    plane.add(polygonNode(layer, outer));
+    BBox box;
+    for (Vec2 p : outer) box.add(p);
+    for (const Keepout& k : b.keepouts) {
+      if (!k.pour || !k.onLayer(z.layer)) continue;
+      for (const Graphic& g : k.shape) {
+        if (!Keepout::isArea(g)) continue;
+        const Polyline cut = g.path();
+        BBox at;
+        for (Vec2 p : cut) at.add(p);
+        if (cut.size() < 3 || at.minX > box.maxX || at.maxX < box.minX || at.minY > box.maxY || at.maxY < box.minY) continue;
+        Node window = Node::list("window");
+        window.add(polygonNode(layer, cut));
+        plane.add(std::move(window));
+      }
+    }
+    st.add(std::move(plane));
+  }
+  // The keepouts.
   for (size_t i = 0; i < b.keepouts.size(); ++i) {
     const Keepout& k = b.keepouts[i];
     if (k.pour) continue;
@@ -213,53 +358,21 @@ std::string writeDsn(const Board& b) {
   Node placement = Node::list("placement");
   Node library = Node::list("library");
   const std::vector<std::string> names = dsn::componentNames(b);
+  Images images = imagesOf(b, stacks);
+  std::map<std::string, std::vector<size_t>> placed;
+  for (size_t ci = 0; ci < b.components.size(); ++ci) placed[images.of[ci]].push_back(ci);
   for (size_t ci = 0; ci < b.components.size(); ++ci) {
-    const Component& c = b.components[ci];
-    std::string img = "IMG_" + names[ci];
+    const std::vector<size_t>& alike = placed[images.of[ci]];
+    if (alike.front() != ci) continue;
     Node comp = Node::list("component");
-    comp.add(qatom(img));
-    Node place = Node::list("place");
-    place.add(qatom(names[ci]));
-    place.addAtom(u(c.pos.v().x));
-    place.addAtom(uy(c.pos.v().y));
-    place.addAtom("front");
-    place.addAtom("0");
-    comp.add(std::move(place));
-    placement.add(std::move(comp));
-
-    Node image = Node::list("image");
-    image.add(qatom(img));
-    std::set<std::string> used;
-    for (int pi : c.pads) {
-      const Pad& p = b.pads[pi];
-      if (!p.copper) {
-        // A hole and nothing more: kept free on every layer.
-        if (p.drill <= 0) continue;
-        Node hole = Node::list("keepout");
-        hole.add(qatom(std::string(dsn::kHole) + p.number));
-        Node circle = Node::list("circle");
-        circle.add(qatom("signal"));
-        const Vec2 d = p.pos.v() - c.pos.v();
-        for (const std::string& a : {u(double(p.drill)), u(d.x), uy(d.y)}) circle.addAtom(a);
-        hole.add(std::move(circle));
-        image.add(std::move(hole));
-        continue;
-      }
-      std::string ps = padstackName(b, p, stacks);
-      std::string pin = p.number.empty() ? "~" : p.number;
-      std::string uniq = pin;
-      for (int k = 1; used.count(uniq); ++k) uniq = pin + "@" + std::to_string(k);
-      used.insert(uniq);
-      Node pn = Node::list("pin");
-      pn.add(qatom(ps));
-      pn.add(qatom(uniq));
-      Vec2 d = p.pos.v() - c.pos.v();
-      pn.addAtom(u(d.x));
-      pn.addAtom(uy(d.y));
-      image.add(std::move(pn));
+    comp.add(qatom(images.of[ci]));
+    for (size_t k : alike) {
+      const Component& c = b.components[k];
+      comp.add(dsn::placeNode(c, names[k], u(c.pos.v().x), uy(c.pos.v().y)));
     }
-    library.add(std::move(image));
+    placement.add(std::move(comp));
   }
+  for (Node& image : images.nodes) library.add(std::move(image));
   root.add(std::move(placement));
 
   // Net class vias.
@@ -281,7 +394,7 @@ std::string writeDsn(const Board& b) {
       std::string uniq = pin;
       for (int k = 1; used.count(uniq); ++k) uniq = pin + "@" + std::to_string(k);
       used.insert(uniq);
-      if (p.net >= 0) netPins[p.net].push_back(names[ci] + "-" + uniq);
+      if (p.net >= 0) netPins[p.net].push_back(names[ci] + sexpr::kPinOf + uniq);
     }
   }
   for (auto& [net, pins] : netPins) {
@@ -340,6 +453,23 @@ std::string writeDsn(const Board& b) {
     net.add(qatom(b.nets[v.net].name));
     n.add(std::move(net));
     wiring.add(std::move(n));
+  }
+  // Copper as it is drawn: a figure among the wires, of its net or of none.
+  for (const Zone& z : b.zones) {
+    if (!z.alwaysCopper()) continue;
+    const Polyline outer = zoneContour(z);
+    if (outer.size() < 3) continue;
+    Node w = Node::list("wire");
+    w.add(polygonNode(b.layers[size_t(z.layer)].name, outer));
+    if (z.net >= 0) {
+      Node net = Node::list("net");
+      net.add(qatom(b.nets[size_t(z.net)].name));
+      w.add(std::move(net));
+    }
+    Node type = Node::list("type");
+    type.addAtom("protect");
+    w.add(std::move(type));
+    wiring.add(std::move(w));
   }
   root.add(std::move(wiring));
   return sexpr::writeSpecctra(root) + "\n";

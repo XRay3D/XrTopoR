@@ -111,7 +111,7 @@ TEST(DsnIO, ReadDsnAndApplySes) {
 TEST(PcadIO, ReadAscii) {
   auto b = io::loadBoard(data("el4134_pcad_ascii.pcb"));
   ASSERT_TRUE(b) << b.error();
-  EXPECT_EQ((*b)->components.size(), 52u);
+  EXPECT_EQ((*b)->components.size(), 56u);
   EXPECT_EQ((*b)->nets.size(), 43u);
   EXPECT_EQ((*b)->vias.size(), 19u);
   EXPECT_GE((*b)->zones.size(), 2u);
@@ -688,9 +688,9 @@ TEST(DesignMeta, SpecctraLocksOfItsOwnStay) {
   ASSERT_TRUE(io::saveBoard(**lb, out));
   auto text = io::readFile(out);
   ASSERT_TRUE(text);
-  const size_t at = text->find(')', text->find("(place "));
+  const size_t place = text->find("(place "), at = std::min(text->find(')', place), text->find("(PN ", place));
   ASSERT_NE(at, std::string::npos);
-  text->insert(at, " (lock_type position)");
+  text->insert(at, " (lock_type position) ");
   ASSERT_TRUE(io::writeFile(out, *text));
   auto back = io::loadBoard(out);
   ASSERT_TRUE(back) << back.error();

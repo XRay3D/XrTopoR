@@ -4,6 +4,7 @@
 #include <map>
 
 #include "core/Padstack.h"
+#include "core/ZoneFill.h"
 #include "io/BoardIO.h"
 #include "io/dsn/DsnCommon.h"
 
@@ -128,11 +129,51 @@ struct Reader {
     b.keepouts.push_back(std::move(k));
   }
 
+  // The nets of the copper areas and of the plane layers, told before the nets themselves are read.
+  std::vector<std::pair<LayerId, std::string>> planeNets;
+  std::vector<std::string> zoneNets;  // of b.zones
+
+  // The polygon of a figure («rect» too) on a copper layer; empty: it is none.
+  Polyline areaOf(const Node& n, LayerId& l) const {
+    std::string layer;
+    const std::vector<Graphic> figures = keepoutFigures(n, [&](Vec2 p) { return pt(p.x, p.y); }, layer);
+    l = b.findLayer(layer);
+    if (figures.size() != 1 || !figures[0].closed() || l < 0 || b.layers[size_t(l)].kind != LayerKind::Copper) return {};
+    return figures[0].path();
+  }
+
+  // (plane net (polygon ...) (window (polygon ...)) ...): an area to pour, its windows cut out of the pours there.
+  void readPlane(const Node& n) {
+    Zone z;
+    z.outline = areaOf(n, z.layer);
+    if (z.outline.size() < 3) return;
+    for (const Node* w : n.findAll("window")) {
+      LayerId l = -1;
+      Graphic g;
+      g.kind = GraphicKind::Poly;
+      g.filled = true;
+      g.pts = areaOf(*w, l);
+      if (g.pts.size() < 3) continue;
+      Keepout k;
+      k.pour = true;
+      k.wires = k.vias = false;
+      k.layers = LayerMask(1) << z.layer;
+      k.shape = {std::move(g)};
+      if (!r::contains(b.keepouts, k)) b.keepouts.push_back(std::move(k));
+    }
+    b.zones.push_back(std::move(z));
+    zoneNets.push_back(n.arg(0));
+  }
+
   void readStructure(const Node& st) {
     auto layers = st.findAll("layer");
     for (size_t i = 0; i < layers.size(); ++i) {
       Side side = i == 0 ? Side::Top : (i + 1 == layers.size() ? Side::Bottom : Side::None);
-      b.addLayer(layers[i]->arg(0), LayerKind::Copper, side);
+      const LayerId l = b.addLayer(layers[i]->arg(0), LayerKind::Copper, side);
+      const Node* type = layers[i]->find("type");
+      if (!type || type->arg(0) != "power") continue;
+      b.layers[size_t(l)].plane = true;
+      if (const Node* use = layers[i]->find("use_net")) planeNets.push_back({l, use->arg(0)});
     }
     LayerId edge = b.addLayer("Edge", LayerKind::Edge, Side::None);
     for (auto* bd : st.findAll("boundary")) {
@@ -156,6 +197,7 @@ struct Reader {
     }
     for (auto& k : st.kids)
       if (keepoutKind(k)) readKeepout(k, [&](Vec2 p) { return pt(p.x, p.y); });
+      else if (k.is("plane")) readPlane(k);
     // Specctra boundaries come as both the pcb outline and the signal keepout; keep the largest.
     if (const Node* rule = st.find("rule")) {
       NetClass& d = b.netClasses[0];
@@ -399,6 +441,14 @@ struct Reader {
     }
   }
 
+  void netsOfPlanes() {
+    for (size_t i = 0; i < zoneNets.size(); ++i) b.zones[i].net = b.addNet(zoneNets[i]);
+    for (const auto& [l, net] : planeNets) b.layers[size_t(l)].planeNet = b.addNet(net);
+    // A plane layer that names no net has that of the area on it.
+    for (const Zone& z : b.zones)
+      if (Layer& L = b.layers[size_t(z.layer)]; L.plane && L.planeNet < 0) L.planeNet = z.net;
+  }
+
   void applyVia(NetClass& nc, const std::string& name) {
     auto it = padstacks.find(name);
     if (it != padstacks.end()) nc.viaDiameter = it->second.shape.w;
@@ -415,7 +465,17 @@ struct Reader {
   void readWiring(const Node& w) {
     for (auto* wire : w.findAll("wire")) {
       const Node* path = wire->find("path");
-      if (!path) continue;
+      if (!path) {
+        // A figure of copper as it is drawn.
+        Zone z;
+        z.outline = areaOf(*wire, z.layer);
+        if (z.outline.size() < 3) continue;
+        if (const Node* net = wire->find("net")) z.net = b.findNet(net->arg(0));
+        z.solid = true;
+        refreshSolidZone(z);
+        b.zones.push_back(std::move(z));
+        continue;
+      }
       LayerId l = layerByName(path->arg(0));
       if (l < 0) continue;
       Coord width = Coord(path->num(1) * s);
@@ -451,7 +511,7 @@ struct Reader {
 
 Result<BoardPtr> readDsn(const std::string& text, const std::string& path) {
   sexpr::ParseOptions opt;
-  opt.dsnQuoting = true;
+  opt.dsnQuoting = opt.joinedTokens = true;
   auto tree = std::make_shared<Node>(sexpr::parse(text, opt));
   if (tree->kids.empty() || !(tree->kids[0].is("pcb") || tree->kids[0].is("PCB"))) {
     return std::unexpected(std::string("not a Specctra DSN file"));
@@ -470,6 +530,7 @@ Result<BoardPtr> readDsn(const std::string& text, const std::string& path) {
   if (const Node* lib = root.find("library")) r.readLibrary(*lib);
   if (const Node* pl = root.find("placement")) r.readPlacement(*pl);
   if (const Node* nw = root.find("network")) r.readNetwork(*nw);
+  r.netsOfPlanes();
   if (!r.viaNames.empty()) {
     for (auto& nc : b->netClasses)
       if (nc.name == "Default") r.applyVia(nc, r.viaNames.front());
@@ -485,6 +546,7 @@ Result<BoardPtr> readDsn(const std::string& text, const std::string& path) {
     g.filled = false;
     b->graphics.push_back(std::move(g));
   }
+  addPlaneZones(*b);
   auto src = std::make_shared<SourceDoc>();
   src->format = SourceDoc::Format::Dsn;
   src->path = path;
