@@ -67,6 +67,17 @@ std::string utf8ToCp1251(const std::string& s) {
   return out;
 }
 
+std::string withoutSmallYa(std::string utf8) {
+  for (size_t at = 0; (at = utf8.find("я", at)) != std::string::npos; at += 2) utf8.replace(at, 2, "Я");
+  return utf8;
+}
+
+std::string withoutSmallYaByte(std::string cp1251) {
+  for (char& c : cp1251)
+    if (c == '\xFF') c = '\xDF';
+  return cp1251;
+}
+
 std::string toUtf8(const std::string& s) { return isValidUtf8(s) ? s : cp1251ToUtf8(s); }
 
 }  // namespace xr::io

@@ -430,6 +430,11 @@ void writeNetlist(const Board& b, Node& tree, const Node& library) {
 Result<std::string> writePcad(const Board& b) {
   if (!b.source || b.source->format != SourceDoc::Format::Pcad || !b.source->tree)
     return std::unexpected(std::string("P-CAD ASCII export needs a board loaded from P-CAD ASCII"));
+  // (Two nets that would be one by the name written — see withoutSmallYa — are not made one silently.)
+  std::map<std::string, const std::string*> written;
+  for (const Net& n : b.nets)
+    if (const auto [it, fresh] = written.try_emplace(withoutSmallYa(n.name), &n.name); !fresh && *it->second != n.name)
+      return std::unexpected("the nets «" + *it->second + "» and «" + n.name + "» would be one in P-CAD, which has no small «я»: rename one of them");
   const SourceDoc& src = *b.source;
   Node tree = *src.tree;
   double unit = src.unitNm > 0 ? src.unitNm : double(kNmPerMil);
@@ -627,7 +632,7 @@ Result<std::string> writePcad(const Board& b) {
     out += sexpr::writeCompact(n);
     out += "\r\n\r\n";
   }
-  return out;
+  return withoutSmallYaByte(std::move(out));
 }
 
 }  // namespace xr::io

@@ -3,6 +3,7 @@
 
 #include "core/Files.h"
 #include "core/Padstack.h"
+#include "io/Encoding.h"
 #include "io/topor/Fst.h"
 
 #include <algorithm>
@@ -131,7 +132,8 @@ Result<void> saveBoard(const Board& b, const std::string& path) {
     if (!readsAsDesign(meta))
       if (auto r = setAside(meta); !r)
         return std::unexpected("the design is saved, the file of its rules and signals beside it is not: " + r.error());
-  if (auto r = writeFile(designMetaPath(path), writeDesignMeta(b)); !r)
+  // (By the names P-CAD's file has.)
+  if (auto r = writeFile(designMetaPath(path), detectFormat(path) == Format::Pcad ? withoutSmallYa(writeDesignMeta(b)) : writeDesignMeta(b)); !r)
     return std::unexpected("the design is saved, the file of its rules and signals beside it is not: " + r.error());
   return {};
 }

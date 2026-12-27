@@ -20,6 +20,7 @@
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
+#include "io/eco/PcadEco.h"
 #include "io/gerber/GerberWriter.h"
 #include "io/topor/Fst.h"
 #include "router/topo/ModelBranch.h"
@@ -1968,4 +1969,36 @@ TEST(Regress, KicadBottomDesignatorsAreMirrored) {
   size_t n = 0;
   for (size_t at = 0; (at = out.find("(justify mirror)", at)) != std::string::npos; ++at) ++n;
   EXPECT_EQ(n, 2 * bottom);  // (the designator and the value)
+}
+
+// P-CAD ends a file at the small «я» of CP1251 (0xFF): the capital is written, in the design, in the file beside it
+// — which finds its objects by those names — and in an ECO file.
+TEST(Regress, NoSmallYaForPcad) {
+  auto lb = io::readPcad(*io::readFile(data("el4134_pcad_ascii.pcb")), "x.pcb");
+  ASSERT_TRUE(lb);
+  Board& b = **lb;
+  const int net = r::find_if(b.tracks, [](const Track& t) { return t.net >= 0; })->net;
+  ASSERT_EQ(edit::renameNet(b, net, "Земля"), "");
+  b.nets[size_t(net)].flexFixed = true;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "xr_no_small_ya";
+  std::filesystem::create_directories(dir);
+  const std::string path = (dir / "ya.pcb").string();
+  auto saved = io::saveBoard(b, path);
+  ASSERT_TRUE(saved) << saved.error();
+  EXPECT_EQ(io::readFile(path)->find('\xFF'), std::string::npos);
+  auto back = io::loadBoard(path);
+  ASSERT_TRUE(back) << back.error();
+  const int now = (*back)->findNet("ЗемлЯ");
+  ASSERT_GE(now, 0);
+  EXPECT_TRUE((*back)->nets[size_t(now)].flexFixed);
+  // The design still open is the one saved.
+  EXPECT_TRUE(io::netlistDiff(**back, b).empty());
+  ASSERT_EQ(edit::renameNet(b, net, "Новая"), "");
+  const auto changes = io::netlistDiff(**back, b);
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(io::pcadEcoText(changes, "x", "Схемая", 0).find('\xFF'), std::string::npos);
+  // Two nets are not made one.
+  b.addNet("НоваЯ");
+  EXPECT_FALSE(io::writePcad(b));
+  std::filesystem::remove_all(dir);
 }

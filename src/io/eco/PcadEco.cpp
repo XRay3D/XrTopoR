@@ -20,9 +20,22 @@ std::string line(const char* cmd, const std::string& a, const std::string& b) { 
 // «D3-1»: as P-CAD names a node in an ECO file.
 std::string pinName(const Board& b, const Pad& p) { return b.components[size_t(p.component)].ref + "-" + p.designator(); }
 
-}  // namespace
+// The names and values as P-CAD's files have them (withoutSmallYa); whether any was otherwise.
+bool nameForPcad(Board& b) {
+  bool any = false;
+  auto one = [&](std::string& s) {
+    if (s.find("я") != std::string::npos) s = withoutSmallYa(std::move(s)), any = true;
+  };
+  for (Net& n : b.nets) one(n.name);
+  for (Component& c : b.components) {
+    one(c.ref), one(c.value);
+    for (Attribute& a : c.attrs) one(a.name), one(a.value);
+  }
+  for (Pad& p : b.pads) one(p.number), one(p.pin);
+  return any;
+}
 
-std::vector<EcoChange> netlistDiff(const Board& base, const Board& now) {
+std::vector<EcoChange> diffOf(const Board& base, const Board& now) {
   using Kind = EcoChange::Kind;
   auto netOf = [](const Board& b, const Pad& p) { return p.net >= 0 ? b.nets[size_t(p.net)].name : std::string(); };
   // The pins of the base by name, and its nets' pins.
@@ -181,13 +194,24 @@ std::vector<EcoChange> netlistDiff(const Board& base, const Board& now) {
   return out;
 }
 
+}  // namespace
+
+std::vector<EcoChange> netlistDiff(const Board& base, const Board& now) {
+  // A design saved for P-CAD against the same still open: «я» and «Я» are no change.
+  Board b, n;
+  b.nets = base.nets, b.components = base.components, b.pads = base.pads;
+  n.nets = now.nets, n.components = now.components, n.pads = now.pads;
+  const bool was = nameForPcad(b), is = nameForPcad(n);
+  return was || is ? diffOf(b, n) : diffOf(base, now);
+}
+
 std::string pcadEcoText(const std::vector<EcoChange>& changes, const std::string& program, const std::string& file, std::time_t when) {
   char date[64] = "";
   if (const std::tm* tm = std::localtime(&when)) std::strftime(date, sizeof date, "%a %b %d %H:%M:%S %Y", tm);
   std::string out = "; " + program + " [" + file + "]--" + date + "\r\n";
   for (const EcoChange& c : changes)
     for (const std::string& l : c.lines) out += l + "\r\n";
-  return utf8ToCp1251(out);
+  return withoutSmallYaByte(utf8ToCp1251(out));
 }
 
 Result<void> writePcadEco(const std::string& path, const std::vector<EcoChange>& changes, const std::string& program, const std::string& file) {
