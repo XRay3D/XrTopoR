@@ -335,7 +335,13 @@ void syncPadsFromStacks(Board& b, const std::vector<Padstack>& before) {
     LayerMask m = 0;
     for (LayerId l : b.copperLayers())
       if (detailOn(b, ps, l, p.bottomSide)) m |= LayerMask(1) << l;
-    if (!m && b.copperCount() > 0 && ps.type != PadstackType::MountHole)  // (a hole with no pad has no copper)
+    // (A hole with no pad has no copper, nor has an opening of the mask or the paste alone.)
+    const bool bare = ps.type == PadstackType::MountHole || (!ps.details.empty() && r::all_of(ps.details, [&](const PadDetail& d) {
+      if (d.layer.empty()) return d.layerClass != "Signal" && d.layerClass != "Plane" && !d.layerClass.empty();
+      const LayerId l = detailLayer(b, d.layer, false);
+      return l >= 0 && b.layers[size_t(l)].kind != LayerKind::Copper;
+    }));
+    if (!m && b.copperCount() > 0 && !bare)
       m = p.drill > 0 ? b.allCopperMask() : LayerMask(1) << (p.bottomSide ? b.bottomCopper() : b.topCopper());
     p.copper = m;
     if (p.component >= 0) {
@@ -357,7 +363,7 @@ std::string uniquePadstackName(const std::vector<Padstack>& stacks, const std::s
   }
 }
 
-void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names) {
+void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names, const std::vector<PadOpenings>& openings) {
   auto cu = b.copperLayers();
   bool planes = r::any_of(cu, &Layer::plane, of(b.layers));
   // Stacks made here, by what they are (and the source's name for them).
@@ -379,6 +385,8 @@ void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names) {
     bool through = p.drill > 0;
     // Layers by name are seen from the component side: a pad on the bottom copper only is a top pad mirrored.
     bool bottomSide = through ? mirror : (!cu.empty() && p.copper == (LayerMask(1) << b.bottomCopper()) && cu.size() > 1);
+    const PadOpenings open = i < openings.size() ? openings[i] : PadOpenings{};
+    if (open.known && !through && !p.copper) bottomSide = open.bottom;
     Padstack ps;
     ps.type = through ? (p.plated || p.copper ? PadstackType::Through : PadstackType::MountHole) : PadstackType::SMD;
     ps.drill = p.drill;
@@ -403,6 +411,18 @@ void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names) {
           n.layer = b.layers[bottomSide ? mirrorCopper(b, l) : l].name;
           ps.details.push_back(n);
         }
+    }
+    if (open.known && !through && !(p.copper && open.mask && open.paste)) {
+      constexpr Coord kMaskGap = 50'000;
+      auto add = [&](const char* cls, std::optional<PadDetail> n) {
+        if (!n) return;
+        n->layerClass = cls;
+        n->layer.clear();
+        ps.details.push_back(*n);
+      };
+      if (open.mask) add("Mask", offsetDetail(d, kMaskGap));
+      if (open.paste) add("Paste", d);
+      if (!open.mask && !open.paste) add("Mask", PadDetail{});  // under the mask: said by a detail of no size
     }
     std::string hint = i < names.size() ? names[i] : std::string();
     auto k = std::make_tuple(hint, key(ps));

@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <stdexcept>
 
+#include "geom/Geometry.h"
+
 namespace xr::sexpr {
 
 static const std::string kEmpty;
@@ -178,9 +180,16 @@ static bool isSimple(const Node& n) {
   return true;
 }
 
-static void writeImpl(const Node& n, int indent, std::string& out) {
+// `verbatim`: the quote character of a format without escapes, 0: KiCad's quoting.
+static void writeImpl(const Node& n, int indent, std::string& out, char verbatim = 0) {
   if (!n.isList) {
-    out += n.quoted ? quote(n.text) : n.text;
+    if (!n.quoted || !verbatim) {
+      out += n.quoted ? quote(n.text) : n.text;
+      return;
+    }
+    out += verbatim;
+    for (const char c : n.text) out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c == verbatim ? '_' : c;
+    out += verbatim;
     return;
   }
   out += '(';
@@ -192,10 +201,10 @@ static void writeImpl(const Node& n, int indent, std::string& out) {
     if (c.isList && !simple && !inlineKids) {
       out += '\n';
       out.append(indent + 1, '\t');
-      writeImpl(c, indent + 1, out);
+      writeImpl(c, indent + 1, out, verbatim);
     } else {
       if (k > 0) out += ' ';
-      writeImpl(c, indent + 1, out);
+      writeImpl(c, indent + 1, out, verbatim);
     }
   }
   if (!simple && !inlineKids) {
@@ -252,6 +261,23 @@ static void writeCompactImpl(const Node& n, int indent, std::string& out) {
 std::string writeCompact(const Node& n, int indent) {
   std::string out;
   writeCompactImpl(n, indent, out);
+  return out;
+}
+
+std::string writeSpecctra(const Node& n) {
+  auto has = [](this auto& self, const Node& k, char q) -> bool {
+    return k.isList ? r::any_of(k.kids, [&](const Node& c) { return self(c, q); }) : k.quoted && k.text.contains(q);
+  };
+  char q = '"';
+  Node tree = n;
+  if (Node* parser = tree.find("parser"); parser && has(n, '"'))
+    for (const char c : {'\'', '`', '$'})
+      if (Node* sq = parser->find("string_quote"); sq && q == '"' && !has(n, c)) {
+        q = c;
+        sq->kids[1].text = std::string(1, c);
+      }
+  std::string out;
+  writeImpl(tree, 0, out, q);
   return out;
 }
 

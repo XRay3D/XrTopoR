@@ -13,6 +13,7 @@
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
+#include "io/gerber/GerberWriter.h"
 #include "io/topor/Fst.h"
 #include "router/topo/ModelTools.h"
 #include "router/topo/TopoRouter.h"
@@ -847,4 +848,140 @@ TEST(Regress, FstAgain) {
     EXPECT_TRUE(twice->keepouts == same->keepouts);
     EXPECT_TRUE(twice->rules == same->rules);
   }
+}
+
+// ---------------------------------------------------------------- Specctra, P-CAD, Gerber
+
+// A backslash in a name, a name of its own for every component, cutouts, keepouts, bare holes, blind vias.
+TEST(Regress, DsnKeepsTheBoard) {
+  Small x(4);
+  Board& b = x.b;
+  x.pad("+5V\\A", 6, 6, 1, 15, 0.5);
+  x.pad("Say \"B\"", 12, 6, 1, 15, 0.5);
+  x.pad("C", 18, 6, 1, 15, 0.5);
+  b.components[2].ref = b.components[1].ref;
+  const int hole = x.pad(nullptr, 30, 6, 1, 0, 3);
+  b.pads[size_t(hole)].plated = false;
+  b.outline.push_back({mm(20, 15), mm(24, 15), mm(24, 19), mm(20, 19)});
+  Keepout k;
+  k.layers = 5;
+  k.vias = false;
+  Graphic g;
+  g.kind = GraphicKind::Circle;
+  g.filled = true;
+  g.a = mm(30, 20), g.b = mm(32, 20);
+  k.shape = {g};
+  Graphic l;
+  l.a = mm(30, 25), l.b = mm(35, 25);
+  k.shape.push_back(l);
+  b.keepouts.push_back(k);
+  Via v;
+  v.pos = Point(mm(10, 20));
+  v.diameter = 600000, v.drill = 300000, v.layers = 3, v.net = 0;
+  b.vias.push_back(v);
+  x.track("+5V\\A", 6, 6, 10, 20);
+  auto read = io::readDsn(io::writeDsn(b), "x.dsn");
+  ASSERT_TRUE(read) << read.error();
+  const Board& same = **read;
+  ASSERT_EQ(same.pads.size(), b.pads.size());
+  for (size_t i = 0; i < b.pads.size(); ++i) {
+    const auto it = r::find_if(same.pads, [&](const Pad& p) { return (p.pos.v() - b.pads[i].pos.v()).len() < 10; });
+    ASSERT_NE(it, same.pads.end());
+    EXPECT_EQ(same.netName(it->net), b.netName(b.pads[i].net));
+    EXPECT_EQ(it->copper, b.pads[i].copper);
+    EXPECT_EQ(it->plated, b.pads[i].plated);
+  }
+  ASSERT_EQ(same.outline.size(), 2u);
+  EXPECT_NEAR(std::abs(polygonArea(same.outline[1])) / 1e12, 16, 0.01);
+  ASSERT_EQ(same.keepouts.size(), 1u);
+  EXPECT_EQ(same.keepouts[0].layers, 5u);
+  EXPECT_TRUE(same.keepouts[0].wires && !same.keepouts[0].vias);
+  EXPECT_EQ(same.keepouts[0].shape.size(), 2u);
+  ASSERT_EQ(same.vias.size(), 1u);
+  EXPECT_EQ(same.vias[0].layers, 3u);
+  // The session on the same design.
+  Board routed = b;
+  ASSERT_TRUE(io::applySes(routed, io::writeSes(b)));
+  ASSERT_EQ(routed.vias.size(), 1u);
+  EXPECT_EQ(routed.vias[0].layers, 3u);
+  EXPECT_EQ(routed.vias[0].net, 0);
+  ASSERT_EQ(routed.tracks.size(), 1u);
+  EXPECT_EQ(routed.tracks[0].net, 0);
+}
+
+// Styles named in Cyrillic (the file is of code page 1251).
+TEST(Regress, PcadStylesInCyrillic) {
+  auto text = io::readFile(data("el4134_pcad_ascii.pcb"));
+  ASSERT_TRUE(text);
+  auto was = io::readPcad(*text, "x.pcb");
+  ASSERT_TRUE(was);
+  const size_t at = text->find("(padStyleRef \"") + 14;
+  const std::string style = text->substr(at, text->find('"', at) - at), now = "\xCF\xEB\xEE\xF9" + style;
+  for (const char* head : {"(padStyleRef \"", "(padStyleDef \""}) {
+    const std::string from = head + style + "\"";
+    for (size_t p = 0; (p = text->find(from, p)) != std::string::npos; p += now.size()) text->replace(p, from.size(), head + now + "\"");
+  }
+  auto read = io::readPcad(*text, "x.pcb");
+  ASSERT_TRUE(read);
+  EXPECT_EQ((*read)->pads.size(), (*was)->pads.size());
+}
+
+TEST(Regress, GerberHolesAndDrawings) {
+  Small x(4);
+  Board& b = x.b;
+  x.pad("A", 6, 6, 1, 15, 0.5);
+  auto via = [&](double at, LayerMask layers) {
+    Via v;
+    v.pos = Point(mm(at, 20));
+    v.diameter = 600000, v.drill = 300000, v.net = 0, v.layers = layers;
+    b.vias.push_back(v);
+  };
+  via(10, 15), via(15, 3), via(20, 6);
+  const LayerId mask = b.addLayer("TopMask", LayerKind::Mask, Side::Top);
+  Graphic g;
+  g.kind = GraphicKind::Rect;
+  g.filled = true;
+  g.a = mm(30, 20), g.b = mm(33, 22);
+  for (LayerId l : {LayerId(0), mask}) g.layer = l, b.graphics.push_back(g);
+  std::map<std::string, std::string> files;
+  for (auto& f : io::makeGerbers(b)) files[f.name] = f.content;
+  EXPECT_TRUE(files["board-PTH.drl"].contains("X10.0000Y-20.0000"));
+  EXPECT_FALSE(files["board-PTH.drl"].contains("X15.0000Y-20.0000"));
+  EXPECT_TRUE(files["board-L1-L2.drl"].contains("X15.0000Y-20.0000"));
+  EXPECT_TRUE(files["board-L1-L2.drl"].contains("Plated,1,2,Blind"));
+  EXPECT_TRUE(files["board-L2-L3.drl"].contains("Plated,2,3,Buried"));
+  EXPECT_TRUE(files["board-Top.gbr"].contains("X33000000Y-20000000"));
+  EXPECT_TRUE(files["board-F_Mask.gbr"].contains("X33000000Y-20000000"));
+  EXPECT_FALSE(files["board-Bottom.gbr"].contains("X33000000Y-20000000"));
+}
+
+// KiCad says of each pad whether it is pasted: one that is not, and an opening of the paste alone.
+TEST(Regress, GerberPasteOfKicad) {
+  const char* text = R"((kicad_pcb (version 20221018)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (34 "B.Paste" user) (35 "F.Paste" user) (38 "B.Mask" user) (39 "F.Mask" user) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "A")
+  (footprint "P" (layer "F.Cu") (at 10 10)
+    (pad "1" smd rect (at 0 0) (size 3 3) (layers "F.Cu" "F.Mask") (net 1 "A"))
+    (pad "" smd rect (at 5 0) (size 1 1) (layers "F.Paste"))
+    (pad "2" smd rect (at 10 0) (size 2 2) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A")))
+))";
+  auto read = io::readKicad(text, "x.kicad_pcb");
+  ASSERT_TRUE(read) << read.error();
+  auto look = [](const Board& b, const std::string& end) {
+    for (auto& f : io::makeGerbers(b))
+      if (f.name.ends_with(end)) return f.content;
+    return std::string();
+  };
+  auto check = [&](const Board& b) {
+    const std::string paste = look(b, "F_Paste.gbr"), mask = look(b, "F_Mask.gbr");
+    EXPECT_FALSE(paste.contains("X10000000Y-10000000D03"));
+    EXPECT_TRUE(paste.contains("X15000000Y-10000000D03") || paste.contains("X15500000Y-10500000"));
+    EXPECT_TRUE(paste.contains("X20000000Y-10000000D03"));
+    EXPECT_FALSE(mask.contains("X15000000Y-10000000D03") || mask.contains("X15500000Y-10500000"));
+    EXPECT_TRUE(mask.contains("X20000000Y-10000000D03"));
+    EXPECT_EQ(b.pads[1].copper, 0u);
+  };
+  check(**read);
+  syncPadsFromStacks(**read);
+  check(**read);
 }

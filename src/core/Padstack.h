@@ -45,7 +45,13 @@ void syncPadsFromStacks(Board& b, const std::vector<Padstack>& before = {});
 void updatePadUniform(Board& b);
 // Gives every pad without a stack one: pads alike share it. `names[i]` (if given) names the stack of pad i —
 // the source's pad style — else the name is made from the shape («C1.5_D0.9», «R1.2x0.6_SMD»).
-void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names = {});
+// `openings[i]` (if given) says whether pad i is open in the mask and pasted, for the pads whose file says so: a stack
+// of a planar pad that is not both has it in its details.
+struct PadOpenings {
+  bool known = false, mask = true, paste = true;
+  bool bottom = false;  // of a pad with no copper: its side
+};
+void buildPadstacksFromPads(Board& b, const std::vector<std::string>& names = {}, const std::vector<PadOpenings>& openings = {});
 // Replaces the board's stacks; `origin[i]` is the index stack i had on the board (-1: new). Pads are renumbered
 // and follow the stacks (syncPadsFromStacks). Stacks still in use must not be left out.
 void setPadstacks(Board& b, std::vector<Padstack> stacks, const std::vector<int>& origin);

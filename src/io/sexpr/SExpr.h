@@ -41,6 +41,9 @@ std::string write(const Node& n, int indent = 0);
 // P-CAD style: two-space indentation, lists nested at most two deep stay on one line, strings are
 // written verbatim between quotes (P-CAD has no escapes).
 std::string writeCompact(const Node& n, int indent = 0);
+// Specctra: tabs as KiCad's; strings are verbatim between quotes, there are no escapes — a design with the quote in
+// its names is written with another quote character, said in its (string_quote …).
+std::string writeSpecctra(const Node& n);
 std::string quote(const std::string& s);
 std::string fmtNum(double v, int maxDecimals = 6);
 

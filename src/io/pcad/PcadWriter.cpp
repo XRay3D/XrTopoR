@@ -348,7 +348,7 @@ void writeNetlist(const Board& b, Node& tree, const Node& library) {
         const Node* lastPad = nullptr;
         for (const Node& k : ppm->kids) {
           if (k.is("padNum")) lastPad = &k;
-          else if (k.is("compPinRef") && lastPad) m.emplace(lastPad->arg(0), toUtf8(k.arg(0)));
+          else if (k.is("compPinRef") && lastPad) m.emplace(toUtf8(lastPad->arg(0)), toUtf8(k.arg(0)));
         }
       }
   }

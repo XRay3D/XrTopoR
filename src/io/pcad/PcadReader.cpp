@@ -144,8 +144,8 @@ struct Reader {
   }
 
   void readLibrary(const Node& lib) {
-    for (auto* n : lib.findAll("padStyleDef")) padStyles[n->arg(0)] = readStyle(*n, "padShape");
-    for (auto* n : lib.findAll("viaStyleDef")) viaStyles[n->arg(0)] = readStyle(*n, "viaShape");
+    for (auto* n : lib.findAll("padStyleDef")) padStyles[toUtf8(n->arg(0))] = readStyle(*n, "padShape");
+    for (auto* n : lib.findAll("viaStyleDef")) viaStyles[toUtf8(n->arg(0))] = readStyle(*n, "viaShape");
     for (auto* n : lib.findAll("textStyleDef")) readTextStyle(*n);
     for (auto* n : lib.findAll("patternDefExtended")) {
       PatternDef def;
@@ -157,7 +157,7 @@ struct Reader {
         if (const Node* ml = gd->find("multiLayer"))
           for (auto* pad : ml->findAll("pad")) {
             PatPad pp;
-            if (const Node* pn = pad->find("padNum")) pp.num = pn->arg(0);
+            if (const Node* pn = pad->find("padNum")) pp.num = toUtf8(pn->arg(0));
             pp.style = str(pad->find("padStyleRef"));
             pp.pos = ptOf(pad->find("pt"));
             if (const Node* r = pad->find("rotation")) pp.rot = r->num(0);
@@ -191,7 +191,7 @@ struct Reader {
           const Node* lastPad = nullptr;
           for (auto& k : ppm->kids) {
             if (k.is("padNum")) lastPad = &k;
-            else if (k.is("compPinRef") && lastPad) m[toUtf8(k.arg(0))] = lastPad->arg(0);
+            else if (k.is("compPinRef") && lastPad) m[toUtf8(k.arg(0))] = toUtf8(lastPad->arg(0));
           }
         }
     }

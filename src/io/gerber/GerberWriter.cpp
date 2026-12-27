@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <set>
 
 #include "io/BoardIO.h"
 
@@ -162,17 +163,20 @@ void addGraphic(Gerber& g, const Graphic& gr) {
     case GraphicKind::Line: g.stroke({gr.a, gr.b}, w); break;
     case GraphicKind::Arc: g.arc(gr.a, gr.m, gr.b, w); break;
     case GraphicKind::Circle: {
+      if (gr.filled) { g.shape(Shape::circle(gr.a, (gr.b - gr.a).len() + w / 2)); break; }
       auto pts = Shape::circle(gr.a, (gr.b - gr.a).len()).outline(2000);
       pts.push_back(pts.front());
       g.stroke(pts, w);
       break;
     }
     case GraphicKind::Rect:
-      g.stroke({gr.a, {gr.b.x, gr.a.y}, gr.b, {gr.a.x, gr.b.y}, gr.a}, w);
+      if (gr.filled) g.region({gr.a, {gr.b.x, gr.a.y}, gr.b, {gr.a.x, gr.b.y}});
+      if (!gr.filled || w > 0) g.stroke({gr.a, {gr.b.x, gr.a.y}, gr.b, {gr.a.x, gr.b.y}, gr.a}, w);
       break;
     case GraphicKind::Poly: {
       auto pts = gr.path(2000);  // arcs of the sides in chords
-      if (gr.filled) { g.region(pts); break; }
+      if (gr.filled) g.region(pts);
+      if (gr.filled && w <= 0) break;
       if (!pts.empty()) pts.push_back(pts.front());
       g.stroke(pts, w);
       break;
@@ -180,10 +184,30 @@ void addGraphic(Gerber& g, const Graphic& gr) {
   }
 }
 
-std::string excellon(const Board& b, bool plated) {
+// The copper layers a blind or buried via goes through; 0: through the whole board.
+LayerMask drillSpan(const Board& b, const Via& v) {
+  const LayerMask all = b.allCopperMask(), m = v.layers & all;
+  return m == all ? 0 : m;
+}
+// ... its first and last layer, counted from the top.
+std::pair<int, int> spanEnds(const Board& b, LayerMask span) {
+  int from = b.copperCount(), to = 1;
+  if (!span) return {1, b.copperCount()};
+  for (LayerId l : b.copperLayers())
+    if ((span >> l) & 1) {
+      const int k = b.layers[size_t(l)].copperIndex + 1;
+      from = std::min(from, k);
+      to = std::max(to, k);
+    }
+  return {from, to};
+}
+
+// The holes through the whole board — of the pads, plated or not, and the vias — or, with `span`, those of the blind and
+// buried vias between two copper layers.
+std::string excellon(const Board& b, bool plated, LayerMask span = 0) {
   std::map<Coord, std::vector<std::pair<Vec2, Vec2>>> tools;  // drill -> (start, end) (end == start for round)
   for (auto& p : b.pads) {
-    if (p.drill <= 0 || p.plated != plated) continue;
+    if (span || p.drill <= 0 || p.plated != plated) continue;
     Coord d = std::min(p.drill, p.drillH > 0 ? p.drillH : p.drill);
     Vec2 c = p.pos.v(), s = c, e = c;
     if (p.drillH > 0 && p.drillH != p.drill) {
@@ -195,10 +219,12 @@ std::string excellon(const Board& b, bool plated) {
     tools[d].push_back({s, e});
   }
   if (plated)
-    for (auto& v : b.vias) tools[v.drill].push_back({v.pos.v(), v.pos.v()});
+    for (auto& v : b.vias)
+      if (drillSpan(b, v) == span) tools[v.drill].push_back({v.pos.v(), v.pos.v()});
+  const auto [from, to] = spanEnds(b, span);
   std::string out = "M48\n; DRILL file XrTopoR\n";
-  out += std::string("; #@! TF.FileFunction,") + (plated ? "Plated" : "NonPlated") + ",1," +
-         std::to_string(b.copperCount()) + "," + (plated ? "PTH" : "NPTH") + "\n";
+  out += std::string("; #@! TF.FileFunction,") + (plated ? "Plated" : "NonPlated") + "," + std::to_string(from) + "," +
+         std::to_string(to) + "," + (span ? from > 1 && to < b.copperCount() ? "Buried" : "Blind" : plated ? "PTH" : "NPTH") + "\n";
   out += "FMAT,2\nMETRIC\n";
   int t = 1;
   std::map<Coord, int> tnum;
@@ -233,8 +259,17 @@ std::vector<GerberFile> makeGerbers(const Board& b, const GerberOptions& opt) {
   auto cu = b.copperLayers();
   const std::vector<Teardrop> drops = teardrops(b);
 
+  // The drawings on a layer: the board's and its components'.
+  auto drawings = [&](Gerber& g, auto&& on) {
+    for (auto& c : b.components)
+      for (auto& gr : c.graphics)
+        if (on(gr.layer)) addGraphic(g, gr);
+    for (auto& gr : b.graphics)
+      if (on(gr.layer)) addGraphic(g, gr);
+  };
   for (LayerId l : cu) {
     Gerber g(layerFn(b, l));
+    drawings(g, [&](LayerId of) { return of == l; });
     for (auto& z : b.zones)
       if (z.layer == l)
         for (auto& f : z.filled) g.region(f);
@@ -272,15 +307,19 @@ std::vector<GerberFile> makeGerbers(const Board& b, const GerberOptions& opt) {
     LayerId cuL = side == Side::Top ? b.topCopper() : b.bottomCopper();
     std::string sfx = side == Side::Top ? "Top" : "Bot";
     // A pad's opening in the mask (its paste): its stack's detail on that layer; a stack with no detail on any
-    // mask (paste) layer opens the mask around every pad by maskExpansion (pastes the planar pads), as the
-    // designs from other CADs need.
+    // mask or paste layer opens the mask around every pad by maskExpansion (pastes the planar pads), as the
+    // designs from other CADs need. The drawings on the layer are openings too.
     auto technical = [&](Gerber& g, LayerKind kind, auto&& fallback) {
       auto ls = sideLayers(kind, side);
       LayerId tl = ls.empty() ? -1 : ls.front();
+      drawings(g, [&](LayerId l) { return r::contains(ls, l); });
+      auto told = [&](const Padstack& ps) {
+        return padstackHasDetails(b, ps, LayerKind::Mask) || padstackHasDetails(b, ps, LayerKind::Paste);
+      };
       for (auto& p : b.pads) {
         bool stacked = tl >= 0 && p.padstack >= 0 && size_t(p.padstack) < b.padstacks.size();
-        if (stacked && padstackHasDetails(b, b.padstacks[size_t(p.padstack)], kind)) {
-          if (auto s = padShapeOn(b, p, tl)) g.shape(*s);
+        if (stacked && told(b.padstacks[size_t(p.padstack)])) {
+          if (auto s = padShapeOn(b, p, tl); s && s->bbox().width() > 1) g.shape(*s);
         } else if (p.onLayer(cuL)) {
           fallback(p);
         }
@@ -308,12 +347,7 @@ std::vector<GerberFile> makeGerbers(const Board& b, const GerberOptions& opt) {
     if (opt.silk) {
       Gerber g("Legend," + sfx);
       auto ls = sideLayers(LayerKind::Silk, side);
-      auto onSilk = [&](LayerId l) { return r::contains(ls, l); };
-      for (auto& c : b.components)
-        for (auto& gr : c.graphics)
-          if (onSilk(gr.layer)) addGraphic(g, gr);
-      for (auto& gr : b.graphics)
-        if (onSilk(gr.layer)) addGraphic(g, gr);
+      drawings(g, [&](LayerId l) { return r::contains(ls, l); });
       files.push_back({base + "-" + (side == Side::Top ? "F_Silkscreen" : "B_Silkscreen") + ".gbr", g.str()});
     }
   }
@@ -328,6 +362,13 @@ std::vector<GerberFile> makeGerbers(const Board& b, const GerberOptions& opt) {
   }
   files.push_back({base + "-PTH.drl", excellon(b, true)});
   files.push_back({base + "-NPTH.drl", excellon(b, false)});
+  std::set<LayerMask> spans;
+  for (const Via& v : b.vias)
+    if (const LayerMask m = drillSpan(b, v)) spans.insert(m);
+  for (const LayerMask m : spans) {
+    const auto [from, to] = spanEnds(b, m);
+    files.push_back({base + "-L" + std::to_string(from) + "-L" + std::to_string(to) + ".drl", excellon(b, true, m)});
+  }
   return files;
 }
 

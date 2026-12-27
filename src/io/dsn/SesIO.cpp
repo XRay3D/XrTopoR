@@ -12,6 +12,7 @@ namespace {
 
 struct ViaDef {
   Coord dia = 0, drill = 0;
+  LayerMask layers = 0;
 };
 
 ViaDef parseViaPadstack(const Node* ps, double s) {
@@ -45,7 +46,10 @@ Result<void> applySes(Board& b, const std::string& text) {
   double s = dsn::coordScale(*routes, 100, true);
   std::map<std::string, ViaDef> vias;
   if (const Node* lib = routes->find("library_out"))
-    for (auto* ps : lib->findAll("padstack")) vias[ps->arg(0)] = parseViaPadstack(ps, s);
+    for (auto* ps : lib->findAll("padstack")) {
+      ViaDef& v = vias[ps->arg(0)] = parseViaPadstack(ps, s);
+      v.layers = dsn::viaLayers(b, ps);
+    }
 
   b.clearRouting(true);
   auto pt = [&](double x, double y) { return Point(Vec2{x * s, -y * s}); };
@@ -75,7 +79,7 @@ Result<void> applySes(Board& b, const std::string& text) {
         auto it = vias.find(via->arg(0));
         v.diameter = it != vias.end() && it->second.dia ? it->second.dia : nc.viaDiameter;
         v.drill = it != vias.end() && it->second.drill ? it->second.drill : nc.viaDrill;
-        v.layers = b.allCopperMask();
+        v.layers = it != vias.end() ? it->second.layers : b.allCopperMask();
         v.net = ni;
         b.vias.push_back(v);
       }
@@ -99,11 +103,13 @@ std::string writeSes(const Board& b) {
   res.addAtom("um");
   res.addAtom("10");
   placement.add(res);
-  for (auto& c : b.components) {
+  const std::vector<std::string> names = dsn::componentNames(b);
+  for (size_t i = 0; i < b.components.size(); ++i) {
+    const Component& c = b.components[i];
     Node comp = Node::list("component");
-    comp.add(q("IMG_" + c.ref));
+    comp.add(q("IMG_" + names[i]));
     Node place = Node::list("place");
-    place.add(q(c.ref));
+    place.add(q(names[i]));
     place.addAtom(u(c.pos.v().x));
     place.addAtom(uy(c.pos.v().y));
     place.addAtom("front");
@@ -118,12 +124,13 @@ std::string writeSes(const Board& b) {
   Node lib = Node::list("library_out");
   std::map<std::string, bool> seen;
   auto viaName = [&](const Via& v) {
-    std::string name = "Via_" + sexpr::fmtNum(v.diameter / 1000.0, 3) + ":" + sexpr::fmtNum(v.drill / 1000.0, 3) + "_um";
+    std::string name = dsn::viaName(b, v.diameter, v.drill, v.layers);
     if (!seen[name]) {
       seen[name] = true;
       Node ps = Node::list("padstack");
       ps.add(q(name));
       for (LayerId l : b.copperLayers()) {
+        if ((v.layers & b.allCopperMask()) && !v.onLayer(l)) continue;
         Node shape = Node::list("shape");
         Node c = Node::list("circle");
         c.add(q(b.layers[l].name));
@@ -170,7 +177,7 @@ std::string writeSes(const Board& b) {
   for (auto& [k, n] : nets) no.add(std::move(n));
   routes.add(std::move(no));
   root.add(std::move(routes));
-  return sexpr::write(root) + "\n";
+  return sexpr::writeSpecctra(root) + "\n";
 }
 
 }  // namespace xr::io

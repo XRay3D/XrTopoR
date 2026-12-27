@@ -72,13 +72,14 @@ std::string padstackName(const Board& b, const Pad& p, std::map<std::string, Nod
   return name;
 }
 
-std::string viaName(const Board& b, Coord dia, Coord drill, std::map<std::string, Node>& stacks) {
-  std::string name = "Via_" + u(double(dia)) + ":" + u(double(drill)) + "_um";
+std::string viaName(const Board& b, Coord dia, Coord drill, LayerMask layers, std::map<std::string, Node>& stacks) {
+  std::string name = dsn::viaName(b, dia, drill, layers);
   std::string key = "via/" + name;
   if (stacks.count(key)) return name;
   Node ps = Node::list("padstack");
   ps.add(qatom(name));
   for (LayerId l : b.copperLayers()) {
+    if ((layers & b.allCopperMask()) && !((layers >> l) & 1)) continue;
     Node shape = Node::list("shape");
     Node g = Node::list("circle");
     g.add(qatom(b.layers[l].name));
@@ -91,6 +92,33 @@ std::string viaName(const Board& b, Coord dia, Coord drill, std::map<std::string
   ps.add(std::move(attach));
   stacks[key] = ps;
   return name;
+}
+
+// (keepout "name" (polygon|circle|path layer ...)): a figure kept free on a layer («signal»: on all of them).
+Node keepoutNode(const char* kind, const std::string& name, const std::string& layer, const Graphic& g) {
+  Node n = Node::list(kind);
+  n.add(qatom(name));
+  const bool area = Keepout::isArea(g);
+  if (area && g.kind == GraphicKind::Circle) {
+    Node c = Node::list("circle");
+    c.add(qatom(layer));
+    c.addAtom(u(2 * (g.b - g.a).len()));
+    c.addAtom(u(g.a.x));
+    c.addAtom(uy(g.a.y));
+    n.add(std::move(c));
+    return n;
+  }
+  Node f = Node::list(area ? "polygon" : "path");
+  f.add(qatom(layer));
+  f.addAtom("0");
+  Polyline pts = g.path();
+  if (!pts.empty() && (area || g.closed())) pts.push_back(pts.front());
+  for (Vec2 p : pts) {
+    f.addAtom(u(p.x));
+    f.addAtom(uy(p.y));
+  }
+  n.add(std::move(f));
+  return n;
 }
 
 }  // namespace
@@ -141,7 +169,32 @@ std::string writeDsn(const Board& b) {
     bd.add(std::move(path));
     st.add(std::move(bd));
   }
-  std::string defVia = viaName(b, dc.viaDiameter, dc.viaDrill, stacks);
+  // The cutouts of the board: kept free on every layer.
+  if (const std::vector<int> depth = b.outlineDepth(); !depth.empty())
+    for (size_t i = 0; i < b.outline.size(); ++i) {
+      if (depth[i] % 2 == 0 || b.outline[i].size() < 3) continue;
+      Graphic g;
+      g.kind = GraphicKind::Poly;
+      g.filled = true;
+      g.pts = b.outline[i];
+      st.add(keepoutNode("keepout", std::string(dsn::kCutout) + std::to_string(i), "signal", g));
+    }
+  // The keepouts. (Those of the pours alone the format has not, as it has not the pours.)
+  for (size_t i = 0; i < b.keepouts.size(); ++i) {
+    const Keepout& k = b.keepouts[i];
+    if (k.pour) continue;
+    const bool place = k.role == Keepout::Role::Place;
+    const char* kind = place ? "place_keepout" : k.wires && k.vias ? "keepout" : k.wires ? "wire_keepout" : "via_keepout";
+    std::vector<std::string> on;
+    if (place && k.side != Side::None) on.push_back(b.layers[size_t(k.side == Side::Top ? b.topCopper() : b.bottomCopper())].name);
+    else if (place || !k.layers) on.push_back("signal");
+    else
+      for (LayerId l : b.copperLayers())
+        if (k.onLayer(l)) on.push_back(b.layers[size_t(l)].name);
+    for (const std::string& layer : on)
+      for (const Graphic& g : k.shape) st.add(keepoutNode(kind, std::string(dsn::kKeepout) + std::to_string(i), layer, g));
+  }
+  std::string defVia = viaName(b, dc.viaDiameter, dc.viaDrill, 0, stacks);
   Node via = Node::list("via");
   via.add(qatom(defVia));
   st.add(std::move(via));
@@ -159,12 +212,14 @@ std::string writeDsn(const Board& b) {
 
   Node placement = Node::list("placement");
   Node library = Node::list("library");
-  for (const auto& c : b.components) {
-    std::string img = "IMG_" + c.ref;
+  const std::vector<std::string> names = dsn::componentNames(b);
+  for (size_t ci = 0; ci < b.components.size(); ++ci) {
+    const Component& c = b.components[ci];
+    std::string img = "IMG_" + names[ci];
     Node comp = Node::list("component");
     comp.add(qatom(img));
     Node place = Node::list("place");
-    place.add(qatom(c.ref));
+    place.add(qatom(names[ci]));
     place.addAtom(u(c.pos.v().x));
     place.addAtom(uy(c.pos.v().y));
     place.addAtom("front");
@@ -177,7 +232,19 @@ std::string writeDsn(const Board& b) {
     std::set<std::string> used;
     for (int pi : c.pads) {
       const Pad& p = b.pads[pi];
-      if (!p.copper) continue;
+      if (!p.copper) {
+        // A hole and nothing more: kept free on every layer.
+        if (p.drill <= 0) continue;
+        Node hole = Node::list("keepout");
+        hole.add(qatom(std::string(dsn::kHole) + p.number));
+        Node circle = Node::list("circle");
+        circle.add(qatom("signal"));
+        const Vec2 d = p.pos.v() - c.pos.v();
+        for (const std::string& a : {u(double(p.drill)), u(d.x), uy(d.y)}) circle.addAtom(a);
+        hole.add(std::move(circle));
+        image.add(std::move(hole));
+        continue;
+      }
       std::string ps = padstackName(b, p, stacks);
       std::string pin = p.number.empty() ? "~" : p.number;
       std::string uniq = pin;
@@ -197,14 +264,15 @@ std::string writeDsn(const Board& b) {
 
   // Net class vias.
   std::vector<std::string> classVias;
-  for (auto& nc : b.netClasses) classVias.push_back(viaName(b, nc.viaDiameter, nc.viaDrill, stacks));
-  for (auto& v : b.vias) viaName(b, v.diameter, v.drill, stacks);
+  for (auto& nc : b.netClasses) classVias.push_back(viaName(b, nc.viaDiameter, nc.viaDrill, 0, stacks));
+  for (auto& v : b.vias) viaName(b, v.diameter, v.drill, v.layers, stacks);
   for (auto& [k, ps] : stacks) library.add(ps);
   root.add(std::move(library));
 
   Node network = Node::list("network");
   std::map<int, std::vector<std::string>> netPins;
-  for (const auto& c : b.components) {
+  for (size_t ci = 0; ci < b.components.size(); ++ci) {
+    const Component& c = b.components[ci];
     std::set<std::string> used;
     for (int pi : c.pads) {
       const Pad& p = b.pads[pi];
@@ -213,7 +281,7 @@ std::string writeDsn(const Board& b) {
       std::string uniq = pin;
       for (int k = 1; used.count(uniq); ++k) uniq = pin + "@" + std::to_string(k);
       used.insert(uniq);
-      if (p.net >= 0) netPins[p.net].push_back(c.ref + "-" + uniq);
+      if (p.net >= 0) netPins[p.net].push_back(names[ci] + "-" + uniq);
     }
   }
   for (auto& [net, pins] : netPins) {
@@ -265,7 +333,7 @@ std::string writeDsn(const Board& b) {
   for (const auto& v : b.vias) {
     if (v.net < 0) continue;
     Node n = Node::list("via");
-    n.add(qatom(viaName(b, v.diameter, v.drill, stacks)));
+    n.add(qatom(viaName(b, v.diameter, v.drill, v.layers, stacks)));
     n.addAtom(u(v.pos.v().x));
     n.addAtom(uy(v.pos.v().y));
     Node net = Node::list("net");
@@ -274,7 +342,7 @@ std::string writeDsn(const Board& b) {
     wiring.add(std::move(n));
   }
   root.add(std::move(wiring));
-  return sexpr::write(root) + "\n";
+  return sexpr::writeSpecctra(root) + "\n";
 }
 
 }  // namespace xr::io

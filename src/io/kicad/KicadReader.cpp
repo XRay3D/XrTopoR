@@ -5,6 +5,7 @@
 #include <regex>
 
 #include "core/Files.h"
+#include "core/Padstack.h"
 #include "io/BoardIO.h"
 #include "io/sexpr/SExpr.h"
 
@@ -46,6 +47,7 @@ bool isLocked(const Node& n, size_t from = 1) {
 struct Reader {
   Board& b;
   std::map<int, std::string> netCodes;  // old numeric net table
+  std::vector<PadOpenings> openings;    // per pad: whether the mask is open over it and it is pasted
 
   explicit Reader(Board& board) : b(board) {}
 
@@ -222,6 +224,17 @@ struct Reader {
     p.copper = layerMask(n.find("layers"));
     if (type == "np_thru_hole" && p.shape.w <= p.drill) p.copper = 0;
     p.net = netOf(n.find("net"));
+    if (const Node* ls = n.find("layers"); ls && p.drill == 0) {
+      PadOpenings o{true, false, false, false};
+      for (size_t i = 0; i < ls->argc(); ++i) {
+        const std::string& l = ls->arg(i);
+        o.mask |= l.ends_with(".Mask");
+        o.paste |= l.ends_with(".Paste");
+        o.bottom |= l.starts_with("B.");
+      }
+      openings.resize(b.pads.size() + 1);
+      openings.back() = o;
+    }
     b.pads.push_back(std::move(p));
     b.components[compIdx].pads.push_back(int(b.pads.size() - 1));
   }
@@ -520,6 +533,7 @@ Result<BoardPtr> readKicad(const std::string& text, const std::string& path) {
       }
     }
   }
+  buildPadstacksFromPads(*b, {}, r.openings);
   r.readProject(path);
   LayerId edge = b->findLayer("Edge.Cuts");
   if (edge >= 0) buildOutline(*b, edge);

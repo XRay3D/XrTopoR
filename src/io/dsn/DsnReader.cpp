@@ -30,6 +30,7 @@ struct ImagePin {
 
 struct Image {
   std::vector<ImagePin> pins;
+  std::vector<const Node*> keepouts;
   std::vector<Polyline> outlines;  // DSN frame
 };
 
@@ -50,6 +51,81 @@ struct Reader {
     LayerId id = b.findLayer(n);
     if (id >= 0 && b.layers[id].kind == LayerKind::Copper) return id;
     return -1;
+  }
+
+  static bool keepoutKind(const Node& n) {
+    return n.is("keepout") || n.is("wire_keepout") || n.is("via_keepout") || n.is("place_keepout");
+  }
+  // The figures of a keepout, their points put on the board by `at`; and its layer («signal», «pcb»: all).
+  template <class At>
+  std::vector<Graphic> keepoutFigures(const Node& n, At&& at, std::string& layer) const {
+    auto f = r::find_if(n.kids, [](const Node& k) { return k.is("polygon") || k.is("circle") || k.is("rect") || k.is("path"); });
+    if (f == n.kids.end()) return {};
+    layer = f->arg(0);
+    Graphic g;
+    if (f->is("circle")) {
+      g.kind = GraphicKind::Circle;
+      g.filled = true;
+      g.a = at(Vec2{f->num(2), f->num(3)});
+      g.b = g.a + Vec2{f->num(1) * s / 2, 0};
+      return {g};
+    }
+    if (f->is("rect")) {
+      for (auto [x, y] : {std::pair{1, 2}, {3, 2}, {3, 4}, {1, 4}}) g.pts.push_back(at(Vec2{f->num(size_t(x)), f->num(size_t(y))}));
+    } else {
+      for (size_t i = 3; i < f->argc(); i += 2) g.pts.push_back(at(Vec2{f->num(i - 1), f->num(i)}));
+      const bool closed = g.pts.size() > 2 && (g.pts.front() - g.pts.back()).len() < 1;
+      if (closed) g.pts.pop_back();
+      if (f->is("path") && !closed) {
+        std::vector<Graphic> lines;
+        for (size_t i = 1; i < g.pts.size(); ++i) {
+          Graphic l;
+          l.a = g.pts[i - 1], l.b = g.pts[i];
+          lines.push_back(std::move(l));
+        }
+        return lines;
+      }
+    }
+    if (g.pts.size() < 3) return {};
+    g.kind = GraphicKind::Poly;
+    g.filled = !f->is("path");
+    return {g};
+  }
+  std::map<std::string, size_t> keepoutOf;  // the program's own names -> into b.keepouts
+  std::vector<Graphic> cutouts;
+  template <class At>
+  void readKeepout(const Node& n, At&& at, bool back = false) {
+    std::string layer;
+    const std::vector<Graphic> figures = keepoutFigures(n, at, layer);
+    if (figures.empty()) return;
+    const std::string& name = n.arg(0);
+    if (name.starts_with(dsn::kCutout)) {
+      cutouts.push_back(figures.front());
+      return;
+    }
+    Keepout k;
+    k.role = n.is("place_keepout") ? Keepout::Role::Place : Keepout::Role::Route;
+    k.wires = !n.is("via_keepout");
+    k.vias = !n.is("wire_keepout");
+    if (LayerId l = layerByName(layer); l >= 0) {
+      if (back) l = b.copperByIndex(b.copperCount() - 1 - b.layers[size_t(l)].copperIndex);
+      if (k.role == Keepout::Role::Place) k.side = b.layers[size_t(l)].side;
+      else k.layers = LayerMask(1) << l;
+    } else if (layer != "signal" && layer != "pcb" && layer != "power") {
+      return;  // on a layer that is not of the copper
+    }
+    k.shape = figures;
+    if (name.starts_with(dsn::kKeepout)) {
+      auto [it, fresh] = keepoutOf.try_emplace(name, b.keepouts.size());
+      if (!fresh) {
+        Keepout& one = b.keepouts[it->second];
+        if (one.layers) one.layers |= k.layers;
+        for (const Graphic& g : figures)
+          if (!r::contains(one.shape, g)) one.shape.push_back(g);
+        return;
+      }
+    }
+    b.keepouts.push_back(std::move(k));
   }
 
   void readStructure(const Node& st) {
@@ -78,6 +154,8 @@ struct Reader {
         }
       }
     }
+    for (auto& k : st.kids)
+      if (keepoutKind(k)) readKeepout(k, [&](Vec2 p) { return pt(p.x, p.y); });
     // Specctra boundaries come as both the pcb outline and the signal keepout; keep the largest.
     if (const Node* rule = st.find("rule")) {
       NetClass& d = b.netClasses[0];
@@ -165,6 +243,8 @@ struct Reader {
         }
         img.pins.push_back(ip);
       }
+      for (auto& k : im->kids)
+        if (keepoutKind(k)) img.keepouts.push_back(&k);
       for (auto* o : im->findAll("outline")) {
         if (o->kids.size() < 2 || !o->kids[1].isList) continue;
         const Node& g = o->kids[1];
@@ -218,6 +298,27 @@ struct Reader {
           }
         }
         b.components.push_back(c);
+        for (const Node* k : img.keepouts) {
+          if (!k->arg(0).starts_with(dsn::kHole)) {
+            readKeepout(*k, tr, back);
+            continue;
+          }
+          // A hole with no copper, as the program writes it.
+          std::string layer;
+          const std::vector<Graphic> figures = keepoutFigures(*k, tr, layer);
+          if (figures.empty() || figures[0].kind != GraphicKind::Circle) continue;
+          const Graphic* g = &figures[0];
+          Pad p;
+          p.component = ci;
+          p.number = k->arg(0).substr(dsn::kHole.size());
+          p.pos = Point(g->a);
+          p.drill = p.shape.w = p.shape.h = Coord(std::llround(2 * (g->b - g->a).len()));
+          p.plated = false;
+          p.localPos = Point(rotateBoard(g->a - c.pos.v(), -c.angle));
+          p.angle = c.angle;
+          b.components[size_t(ci)].pads.push_back(int(b.pads.size()));
+          b.pads.push_back(std::move(p));
+        }
         for (auto& ip : img.pins) {
           auto psIt = padstacks.find(ip.padstack);
           if (psIt == padstacks.end()) continue;
@@ -338,7 +439,7 @@ struct Reader {
       applyVia(tmp, via->arg(0));
       v.diameter = it != padstacks.end() ? it->second.shape.w : tmp.viaDiameter;
       v.drill = tmp.viaDrill;
-      v.layers = b.allCopperMask();
+      v.layers = it != padstacks.end() && it->second.layers && !it->second.allLayers ? it->second.layers : b.allCopperMask();
       const Node* net = via->find("net");
       v.net = net ? b.findNet(net->arg(0)) : kNoNet;
       b.vias.push_back(v);
@@ -377,6 +478,13 @@ Result<BoardPtr> readDsn(const std::string& text, const std::string& path) {
   buildPadstacksFromPads(*b, r.padStackNames);
   buildOutline(*b, b->findLayer("Edge"));
   if (b->outline.size() > 1) b->outline.resize(1);
+  for (Graphic& g : r.cutouts) {
+    if (g.pts.size() < 3) continue;
+    b->outline.push_back(g.pts);
+    g.layer = b->findLayer("Edge");
+    g.filled = false;
+    b->graphics.push_back(std::move(g));
+  }
   auto src = std::make_shared<SourceDoc>();
   src->format = SourceDoc::Format::Dsn;
   src->path = path;
