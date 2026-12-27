@@ -8,6 +8,7 @@
 #include <numbers>
 #include <numeric>
 
+#include "core/TextDrawing.h"
 #include "core/Connectivity.h"
 #include "core/Delay.h"
 #include "core/DiffPairs.h"
@@ -963,6 +964,44 @@ TEST(Regress, GerberHolesAndDrawings) {
   EXPECT_TRUE(files["board-Top.gbr"].contains("X33000000Y-20000000"));
   EXPECT_TRUE(files["board-F_Mask.gbr"].contains("X33000000Y-20000000"));
   EXPECT_FALSE(files["board-Bottom.gbr"].contains("X33000000Y-20000000"));
+}
+
+// The texts are drawn on their layers: without fonts by the strokes of the core's own, mirrored and turned as they are.
+TEST(Regress, GerberTexts) {
+  Small x(2);
+  Board& b = x.b;
+  const LayerId silk = b.addLayer("TopSilk", LayerKind::Silk, Side::Top);
+  b.textStyles = {TextStyle{}};
+  b.textStyles[0].height = mmToNm(2);
+  Text t;
+  t.text = "L\nЩ";
+  t.align = TextAlign::LT;
+  t.pos = mm(20, 20);
+  t.layer = silk;
+  b.texts.push_back(t);
+  t.text = "L";
+  t.pos = mm(40, 20);
+  t.mirror = true;
+  t.layer = 0;
+  b.texts.push_back(t);
+  std::map<std::string, std::string> files;
+  for (auto& f : io::makeGerbers(b)) files[f.name] = f.content;
+  const std::string &top = files["board-Top.gbr"], &legend = files["board-F_Silkscreen.gbr"];
+  EXPECT_TRUE(legend.contains("C,0.200000*%")) << "the style's pen";
+  EXPECT_FALSE(files["board-B_Silkscreen.gbr"].contains("D01*"));
+  // An «L» goes down and to the right, a mirrored one to the left of its point.
+  const TextDrawing one = drawText(b, b.texts[0]), two = drawText(b, b.texts[1]);
+  ASSERT_EQ(one.strokes.size(), 4u) << "L and the three strokes of Щ";
+  EXPECT_TRUE(one.areas.empty());
+  const Polyline& l = one.strokes[0];
+  ASSERT_EQ(l.size(), 3u);
+  EXPECT_NEAR(l[0].x, l[1].x, 1);
+  EXPECT_LT(l[0].y, l[1].y);
+  EXPECT_GT(l[2].x, l[1].x);
+  EXPECT_GT(l[0].x, 20e6);
+  EXPECT_LT(two.strokes[0][2].x, two.strokes[0][1].x);
+  EXPECT_LT(two.strokes[0][0].x, 40e6);
+  EXPECT_TRUE(top.contains(std::format("X{}Y{}D01*", std::llround(two.strokes[0][2].x), std::llround(-two.strokes[0][2].y))));
 }
 
 // KiCad says of each pad whether it is pasted: one that is not, and an opening of the paste alone.

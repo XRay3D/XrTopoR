@@ -47,6 +47,7 @@
 #include <gtest/gtest.h>
 #include <set>
 
+#include "core/TextDrawing.h"
 #include "core/Connectivity.h"
 #include "core/Rules.h"
 #include "drc/Drc.h"
@@ -57,6 +58,7 @@
 #include "core/Serpents.h"
 #include "core/Signals.h"
 #include "core/ZoneFill.h"
+#include "gui/TextFont.h"
 #include "gui/AboutDialog.h"
 #include "gui/UpdateCheck.h"
 #include "gui/AppSettings.h"
@@ -8636,4 +8638,29 @@ TEST(Gui, AProjectIsCopiedWhole) {
   EXPECT_EQ(QSet<QString>(r.left.begin(), r.left.end()), (QSet<QString>{"c.fst", "gone.fst"}));
   for (const char* f : {"p.fsproj", "a.fst", "a.fst.xrtopo", "var/b.fst"}) EXPECT_TRUE(QFile::exists(to.filePath(f))) << f;
   EXPECT_FALSE(QFile::exists(to.filePath("loose.txt")));
+}
+
+// The Gerber's texts in the fonts of the screen: the glyphs as areas, the hole of an «O» out of it.
+TEST(TextFont, GlyphsForTheOutputs) {
+  app();
+  installTextMeasure();
+  Board b;
+  b.addLayer("Top", LayerKind::Copper, Side::Top);
+  b.textStyles = {TextStyle{}};
+  b.textStyles[0].height = mmToNm(10);
+  Text t;
+  t.text = "O";
+  t.align = TextAlign::LT;
+  t.layer = 0;
+  b.texts = {t};
+  const TextDrawing d = drawText(b, t);
+  EXPECT_TRUE(d.strokes.empty());
+  ASSERT_EQ(d.areas.size(), 1u);
+  BBox box;
+  for (Vec2 p : d.areas[0]) box.add(p);
+  const Vec2 middle{(box.minX + box.maxX) / 2, (box.minY + box.maxY) / 2};
+  EXPECT_GT(box.height(), 5e6);
+  EXPECT_FALSE(pointInPolygon(middle, d.areas[0]));
+  EXPECT_TRUE(pointInPolygon({box.minX + 0.3e6, middle.y}, d.areas[0]));
+  EXPECT_LT(std::abs(polygonArea(d.areas[0])), 0.75 * box.width() * box.height());
 }

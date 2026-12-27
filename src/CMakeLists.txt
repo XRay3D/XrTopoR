@@ -20,6 +20,7 @@ add_library(xrcore STATIC
   core/Runs.cpp
   core/SpatialIndex.cpp
   core/Teardrops.cpp
+  core/TextDrawing.cpp
   core/WiresToCopper.cpp
   core/Swap.cpp
   core/Serpents.cpp

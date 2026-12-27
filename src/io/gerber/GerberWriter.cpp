@@ -3,6 +3,7 @@
 #include "core/Files.h"
 #include "core/Padstack.h"
 #include "core/Teardrops.h"
+#include "core/TextDrawing.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -259,13 +260,19 @@ std::vector<GerberFile> makeGerbers(const Board& b, const GerberOptions& opt) {
   auto cu = b.copperLayers();
   const std::vector<Teardrop> drops = teardrops(b);
 
-  // The drawings on a layer: the board's and its components'.
+  // The drawings on a layer: the board's and its components', and the texts.
   auto drawings = [&](Gerber& g, auto&& on) {
     for (auto& c : b.components)
       for (auto& gr : c.graphics)
         if (on(gr.layer)) addGraphic(g, gr);
     for (auto& gr : b.graphics)
       if (on(gr.layer)) addGraphic(g, gr);
+    for (const Text& t : b.texts) {
+      if (!on(t.layer)) continue;
+      const TextDrawing d = drawText(b, t);
+      for (const Polyline& area : d.areas) g.region(area);
+      for (const Polyline& line : d.strokes) g.stroke(line, d.width);
+    }
   };
   for (LayerId l : cu) {
     Gerber g(layerFn(b, l));

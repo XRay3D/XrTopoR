@@ -788,9 +788,25 @@ std::string writeKicadProject(const Board& b) {
   for (auto& n : b.nets)
     if (n.netClass > 0 && n.netClass < int(b.netClasses.size()))
       patterns.push_back(json::object{{"netclass", b.netClasses[n.netClass].name}, {"pattern", n.name}});
+  // The least of the board: with none told KiCad takes its own (0.2 mm of a track, 0.5 of a via, 0.3 of a hole) and
+  // finds fault with every one that is finer.
+  Coord width = mmToNm(0.2), via = mmToNm(0.5), hole = mmToNm(0.3), ring = mmToNm(0.1), apart = mmToNm(0.25);
+  for (auto& nc : b.netClasses) {
+    width = std::min(width, nc.trackWidth), apart = std::min(apart, nc.clearance);
+    via = std::min(via, nc.viaDiameter), hole = std::min(hole, nc.viaDrill), ring = std::min(ring, (nc.viaDiameter - nc.viaDrill) / 2);
+  }
+  for (auto& t : b.tracks) width = std::min(width, t.width);
+  for (auto& v : b.vias) via = std::min(via, v.diameter), hole = std::min(hole, v.drill), ring = std::min(ring, (v.diameter - v.drill) / 2);
+  for (auto& p : b.pads)
+    if (p.drill > 0) hole = std::min(hole, p.drillH > 0 ? std::min(p.drill, p.drillH) : p.drill);
+  auto least = [](Coord x) { return double(std::max<Coord>(x, 0)) / double(kNmPerMm); };
   json::object rules{{"min_copper_edge_clearance", b.edgeClearance / double(kNmPerMm)},
                      {"min_clearance", 0.0},
-                     {"min_hole_clearance", 0.25}};
+                     {"min_hole_clearance", least(apart)},
+                     {"min_track_width", least(width)},
+                     {"min_via_diameter", least(via)},
+                     {"min_through_hole_diameter", least(hole)},
+                     {"min_via_annular_width", least(ring)}};
   json::object root{{"board", json::object{{"design_settings", json::object{{"rules", rules}}}}},
                     {"meta", json::object{{"filename", b.name + ".kicad_pro"}, {"version", 3}}},
                     {"net_settings", json::object{{"classes", classes}, {"meta", json::object{{"version", 4}}},

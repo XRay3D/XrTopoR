@@ -850,6 +850,10 @@ BBox Board::bbox() const {
   if (!b.valid()) {
     for (auto& p : pads) b.add(p.shapeGeom().bbox());
     for (auto& t : tracks) { b.add(t.a.v()); b.add(t.b.v()); }
+    for (auto& z : zones)
+      for (Vec2 p : z.outline) b.add(p);
+    if (!b.valid())
+      for (auto& g : graphics) b.add(g.bbox());
   }
   return b;
 }
