@@ -195,6 +195,7 @@ struct Pad {
   int pinEqual = 0;
   int gate = 1;
   int gateEqual = 0;
+  bool mounting = false;  // TopoR's mounting hole («Mnthole») and not a contact: written back as such
   const std::string& symbolName() const { return symName.empty() ? number : symName; }
 
   bool isThrough() const { return drill > 0; }
@@ -247,6 +248,25 @@ Graphic roundedPolygon(const std::vector<Vec2>& corners, const std::vector<doubl
 // with their radii; any other arc in chords at most `tol` off (corners of radius 0).
 void polygonCorners(const Graphic& poly, std::vector<Vec2>& corners, std::vector<double>& radii, double tol = 5000);
 
+// The point of a text that `pos` gives: Left/Centre/Right × Top/Middle/Bottom.
+enum class TextAlign { LT, CT, RT, LM, CM, RM, LB, CB, RB };
+
+struct Text {
+  bool operator==(const Text&) const = default;  // (an undo step keeps only the lists its edit changed)
+  std::string text;  // lines parted by "\n" (TopoR writes "\r\n")
+  Vec2 pos;
+  double angle = 0;  // degrees, counter-clockwise on screen
+  bool mirror = false;
+  LayerId layer = -1;
+  int style = 0;     // into Board::textStyles
+  TextAlign align = TextAlign::LB;
+  // A label (TopoR's «ярлык»): the attribute `attr` of the component, shown where the text stands; it goes with
+  // the component when that moves, turns or goes to the other side, and its text is the attribute's value.
+  int component = -1;
+  std::string attr;
+  bool isLabel() const { return component >= 0; }
+};
+
 // A component's attribute: «Type», «Value», «Unique Id» and the like (the designator is Component::ref).
 struct Attribute {
   std::string name, value;
@@ -265,6 +285,10 @@ struct Component {
   bool locked = false;
   std::vector<int> pads;
   std::vector<Graphic> graphics;  // absolute coordinates
+  // Of TopoR's file, kept for writing it: the schematic component's name, the component's unique id, and the labels
+  // of its attributes that are not shown (Text::pos and angle in the footprint's frame, as the file has them).
+  std::string part, uid;
+  std::vector<Text> hiddenLabels;
   // The component's own frame: about its origin, unturned (a bottom-side component's stays mirrored).
   Vec2 toLocal(Vec2 board) const;
   Vec2 toBoard(Vec2 local) const;
@@ -369,25 +393,6 @@ struct TextStyle {
   bool bold = false, italic = false;
   Coord stroke() const { return lineWidth > 0 ? lineWidth : height / 10; }
   bool operator==(const TextStyle&) const = default;
-};
-
-// The point of a text that `pos` gives: Left/Centre/Right × Top/Middle/Bottom.
-enum class TextAlign { LT, CT, RT, LM, CM, RM, LB, CB, RB };
-
-struct Text {
-  bool operator==(const Text&) const = default;  // (an undo step keeps only the lists its edit changed)
-  std::string text;  // lines parted by "\n" (TopoR writes "\r\n")
-  Vec2 pos;
-  double angle = 0;  // degrees, counter-clockwise on screen
-  bool mirror = false;
-  LayerId layer = -1;
-  int style = 0;     // into Board::textStyles
-  TextAlign align = TextAlign::LB;
-  // A label (TopoR's «ярлык»): the attribute `attr` of the component, shown where the text stands; it goes with
-  // the component when that moves, turns or goes to the other side, and its text is the attribute's value.
-  int component = -1;
-  std::string attr;
-  bool isLabel() const { return component >= 0; }
 };
 
 // A text laid out as TopoR draws it, in its own frame (about Text::pos, unturned, Y down): the lines one character

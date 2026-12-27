@@ -764,6 +764,9 @@ void setTextStyles(Board& b, std::vector<TextStyle> styles, const std::vector<in
     if (o >= 0 && o < int(to.size())) to[size_t(o)] = int(i);
   for (Text& t : b.texts)
     if (t.style >= 0 && t.style < int(to.size())) t.style = to[size_t(t.style)];
+  for (Component& c : b.components)
+    for (Text& t : c.hiddenLabels)
+      if (t.style >= 0 && t.style < int(to.size())) t.style = to[size_t(t.style)];
   b.textStyles = std::move(styles);
   if (b.textStyles.empty()) b.textStyles.push_back({});
 }

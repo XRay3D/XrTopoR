@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <utility>
 
 #include "core/Padstack.h"
 #include "core/Runs.h"
@@ -51,13 +52,13 @@ struct FpPadRec {
   std::string number, padstack;
   Vec2 org;  // footprint frame (mm, Y up)
   double angle = 0;
-  bool flipped = false;
+  bool flipped = false, mounting = false;
 };
 
 struct FpKey {
   std::string name;
-  std::vector<std::tuple<std::string, std::string, long long, long long, int, bool>> pads;
-  std::vector<std::tuple<int, std::string, long long, long long, long long, long long, long long, long long>> graphics;
+  std::vector<std::tuple<std::string, std::string, long long, long long, int, int>> pads;
+  std::vector<std::pair<std::string, std::vector<long long>>> graphics;  // the layer, and all there is of the figure
   auto operator<=>(const FpKey&) const = default;
 };
 
@@ -67,11 +68,18 @@ struct Writer {
   std::vector<std::string> layerName;  // per board layer: TopoR layer name ("" = not exported)
   std::map<PadKey, std::string> padstacks;
   std::vector<std::string> padPadstack;  // per board pad
-  std::map<std::pair<Coord, Coord>, std::string> viastacks;
-  std::vector<std::pair<Coord, Coord>> viastackOrder;  // the first one is the design's default
+  // The types of vias as they are written: those of the rules, then those only the vias and the classes know.
+  struct ViaStack {
+    std::string name;
+    Coord diameter = 0, drill = 0;
+    LayerMask layers = 0;          // the copper layers it goes through
+    const ViaType* type = nullptr;  // of the rules
+  };
+  std::vector<ViaStack> viastacks;
   std::map<FpKey, std::string> footprints;
   std::vector<std::string> compFootprint;  // per component
   std::vector<std::string> compPart;       // per component: its schematic component
+  std::vector<std::string> compName;       // per component: its designator, one of its own (the format's names are)
   std::set<std::string> fpNames;
   std::string defaultVia;
 
@@ -112,14 +120,13 @@ struct Writer {
     for (size_t i = 0; i < b.layers.size(); ++i) {
       const Layer& l = b.layers[i];
       if (l.kind == LayerKind::Edge || l.kind == LayerKind::Courtyard) continue;
-      if (l.kind != LayerKind::Copper && l.side == Side::None) continue;
       layerName[i] = unique(l.name.empty() ? "Layer" + std::to_string(i) : l.name);
     }
   }
 
-  static const char* layerType(LayerKind k) {
+  static const char* layerType(LayerKind k, bool plane = false) {
     switch (k) {
-      case LayerKind::Copper: return "Signal";
+      case LayerKind::Copper: return plane ? "Plane" : "Signal";
       case LayerKind::Silk: return "Silk";
       case LayerKind::Mask: return "Mask";
       case LayerKind::Paste: return "Paste";
@@ -137,7 +144,7 @@ struct Writer {
       else if (l.kind == LayerKind::Fab) x.empty("Layer", {{"name", layerName[i]}, {"type", "Assy"}});
       else if (l.kind != LayerKind::Copper && l.placement)
         x.empty("Layer", {{"name", layerName[i]}, {"type", layerType(l.kind)}, {"compsOutline", "on"}, {"thickness", mm(l.thickness)}});
-      else x.empty("Layer", {{"name", layerName[i]}, {"type", layerType(l.kind)}, {"thickness", mm(l.thickness)}});
+      else x.empty("Layer", {{"name", layerName[i]}, {"type", layerType(l.kind, l.plane)}, {"thickness", mm(l.thickness)}});
     };
     // Top-side layers outside-in, copper top to bottom, bottom-side layers inside-out.
     const LayerKind order[] = {LayerKind::Paste, LayerKind::Mask, LayerKind::Silk, LayerKind::Fab, LayerKind::Other};
@@ -149,6 +156,16 @@ struct Writer {
       for (size_t i = 0; i < b.layers.size(); ++i)
         if (!layerName[i].empty() && b.layers[i].kind == *it && b.layers[i].side == Side::Bottom) emit(LayerId(i));
     x.close();
+    // Those of no side are outside the stack.
+    bool any = false;
+    for (size_t i = 0; i < b.layers.size(); ++i) {
+      const Layer& l = b.layers[i];
+      if (layerName[i].empty() || l.kind == LayerKind::Copper || l.side != Side::None) continue;
+      if (!any) x.open("UnStackLayers");
+      any = true;
+      x.empty("Layer", {{"name", layerName[i]}, {"type", l.kind == LayerKind::Other ? "Doc" : layerType(l.kind)}});
+    }
+    if (any) x.close();
     x.close();
   }
 
@@ -365,45 +382,76 @@ struct Writer {
     x.close();
   }
 
-  std::string viastackName(Coord d, Coord drill) {
-    auto key = std::make_pair(d, drill);
-    auto it = viastacks.find(key);
-    if (it != viastacks.end()) return it->second;
-    std::string n = "Via" + mm(d) + "_" + mm(drill);
-    viastacks[key] = n;
-    viastackOrder.push_back(key);
-    return n;
+  LayerMask copperOf(LayerMask layers) const {
+    const LayerMask all = b.allCopperMask(), own = layers & all;
+    return own ? own : all;
+  }
+  LayerMask copperOf(const ViaType& t) const {
+    const LayerId from = t.from.empty() ? -1 : b.findLayer(t.from), to = t.to.empty() ? -1 : b.findLayer(t.to);
+    LayerMask m = 0;
+    if (from >= 0 && to >= 0 && b.layers[size_t(from)].kind == LayerKind::Copper && b.layers[size_t(to)].kind == LayerKind::Copper) {
+      const auto [lo, hi] = std::minmax({b.layers[size_t(from)].copperIndex, b.layers[size_t(to)].copperIndex});
+      for (int k = lo; k <= hi; ++k) m |= LayerMask(1) << b.copperByIndex(k);
+    }
+    return copperOf(m);
+  }
+
+  // The type of a via of that size through those layers.
+  std::string viastackName(Coord d, Coord drill, LayerMask layers) {
+    layers = copperOf(layers);
+    for (const ViaStack& s : viastacks)
+      if (s.diameter == d && s.drill == drill && s.layers == layers) return s.name;
+    std::string base = "Via" + mm(double(d)) + "_" + mm(double(drill));
+    if (layers != b.allCopperMask()) {
+      const auto [from, to] = span(layers);
+      base += "_" + layerName[size_t(from)] + "-" + layerName[size_t(to)];
+    }
+    return addStack({base, d, drill, layers, nullptr});
+  }
+  // The type a net class routes with: any of its size.
+  std::string classVia(const NetClass& nc) {
+    for (const ViaStack& s : viastacks)
+      if (s.diameter == nc.viaDiameter && s.drill == nc.viaDrill) return s.name;
+    return viastackName(nc.viaDiameter, nc.viaDrill, 0);
+  }
+  std::string addStack(ViaStack s) {
+    const std::string base = s.name;
+    for (int k = 2; r::contains(viastacks, s.name, &ViaStack::name); ++k) s.name = base + "_" + std::to_string(k);
+    viastacks.push_back(std::move(s));
+    return viastacks.back().name;
+  }
+  // The outer copper layers of a mask.
+  std::pair<LayerId, LayerId> span(LayerMask layers) const {
+    LayerId from = -1, to = -1;
+    for (LayerId l : b.copperLayers())
+      if ((layers >> l) & 1) {
+        if (from < 0) from = l;
+        to = l;
+      }
+    return {from, to};
   }
 
   void collectViastacks() {
     rules_ = b.rules ? *b.rules : rulesFromBoard(b);
     // Via types keep their names (TopoR's «(Default)» and the like).
-    std::set<std::string> taken;
-    for (auto& t : rules_.viaTypes)
-      if (!viastacks.contains({t.diameter, t.drill}) && taken.insert(t.name).second) {
-        viastacks[{t.diameter, t.drill}] = t.name;
-        viastackOrder.push_back({t.diameter, t.drill});
-      }
-    defaultVia = viastackName(b.netClasses[0].viaDiameter, b.netClasses[0].viaDrill);
-    for (auto& nc : b.netClasses) viastackName(nc.viaDiameter, nc.viaDrill);
-    for (auto& v : b.vias) viastackName(v.diameter, v.drill);
+    for (auto& t : rules_.viaTypes) addStack({t.name, t.diameter, t.drill, copperOf(t), &t});
+    defaultVia = classVia(b.netClasses[0]);
+    for (auto& nc : b.netClasses) classVia(nc);
+    for (auto& v : b.vias) viastackName(v.diameter, v.drill, v.layers);
   }
 
   void writeViastacks() {
     x.open("Viastacks");
-    for (auto& k : viastackOrder) {
-      const std::string& name = viastacks.at(k);
-      // The via type of that name with its layer range and its pads layer by layer, if the rules have it.
-      const ViaType* t = nullptr;
-      for (auto& v : rules_.viaTypes)
-        if (v.name == name && v.diameter == k.first && v.drill == k.second) t = &v;
-      if (t && t->viaOnPin) x.open("Viastack", {{"name", name}, {"holeDiameter", mm(k.second)}, {"viaOnPin", "on"}});
-      else x.open("Viastack", {{"name", name}, {"holeDiameter", mm(k.second)}});
+    for (const ViaStack& k : viastacks) {
+      // The type of the rules with its layer range and its pads layer by layer.
+      const ViaType* t = k.type;
+      if (t && t->viaOnPin) x.open("Viastack", {{"name", k.name}, {"holeDiameter", mm(k.drill)}, {"viaOnPin", "on"}});
+      else x.open("Viastack", {{"name", k.name}, {"holeDiameter", mm(k.drill)}});
       x.open("LayerRange");
-      LayerId from = t && !t->from.empty() ? b.findLayer(t->from) : -1, to = t && !t->to.empty() ? b.findLayer(t->to) : -1;
-      if (from >= 0 && to >= 0 && !layerName[from].empty() && !layerName[to].empty()) {
-        x.empty("LayerRef", {{"name", layerName[from]}});
-        x.empty("LayerRef", {{"name", layerName[to]}});
+      const auto [from, to] = span(k.layers);
+      if (from >= 0 && (k.layers != b.allCopperMask() || (t && !t->from.empty() && !t->to.empty()))) {
+        x.empty("LayerRef", {{"name", layerName[size_t(from)]}});
+        x.empty("LayerRef", {{"name", layerName[size_t(to)]}});
       } else {
         x.empty("AllLayers");
       }
@@ -420,7 +468,7 @@ struct Writer {
         x.close();
       };
       // The signal pad is the type's diameter.
-      circle(k.first, {"Signal", "", k.first});
+      circle(k.diameter, {"Signal", "", k.diameter});
       if (t)
         for (auto& p : t->pads)
           if (!(p.layer.empty() && p.layerClass == "Signal")) circle(p.diameter, p);
@@ -450,12 +498,16 @@ struct Writer {
         if (auto* pd = primaryDetail(b, b.padstacks[size_t(p.padstack)], p.bottomSide); pd && pd->shift.len() > 0.5)
           local = local - rotateBoard(detailOffset(*pd, p.mirror, p.angle), -c.angle);
       r.org = localToFst(local, bottom);
-      r.angle = bottom ? -p.localAngle : p.localAngle;
-      // SMD pad on the side opposite to the component.
+      r.angle = std::fmod(std::fmod(bottom ? -p.localAngle : p.localAngle, 360.0) + 360.0, 360.0);
+      if (std::abs(r.angle - 360) < 5e-4) r.angle = 0;
+      // A pad turned over to the side opposite to the component's: its stack's layers are mirrored.
       if (p.drill <= 0) {
         LayerId own = bottom ? b.bottomCopper() : b.topCopper();
         r.flipped = !p.onLayer(own) && b.copperCount() > 1;
+      } else if (p.padstack >= 0) {
+        r.flipped = p.bottomSide != bottom;
       }
+      r.mounting = p.mounting;
       d.pads.push_back(r);
     }
     for (auto& g : c.graphics) {
@@ -479,49 +531,100 @@ struct Writer {
     k.name = name;
     auto q = [](double v) { return std::llround(v * 10000); };  // 0.1 um
     for (auto& p : d.pads)
-      k.pads.emplace_back(p.number, p.padstack, q(p.org.x), q(p.org.y), int(std::lround(p.angle * 1000)), p.flipped);
+      k.pads.emplace_back(p.number, p.padstack, q(p.org.x), q(p.org.y), int(std::lround(p.angle * 1000)), p.flipped + 2 * p.mounting);
     for (auto& [layer, g] : d.graphics)
-      k.graphics.emplace_back(int(g.kind), layer, q(g.a.x), q(g.a.y), q(g.b.x), q(g.b.y), q(g.m.x), q(g.pts.size()));
+    {
+      std::vector<long long> all{int(g.kind), g.filled, g.width};
+      const bool poly = g.kind == GraphicKind::Poly, arc = g.kind == GraphicKind::Arc;
+      auto point = [&](Vec2 v) { all.insert(all.end(), {q(v.x), q(v.y)}); };
+      if (!poly) point(g.a), point(g.b);
+      if (arc) point(g.m);
+      for (size_t i = 0; poly && i < g.pts.size(); ++i) {
+        point(g.pts[i]);
+        all.push_back(std::llround(g.arcOf(i) * 1000));
+      }
+      k.graphics.emplace_back(layer, std::move(all));
+    }
     return k;
   }
 
+  // A pad on its own (TopoR's FreePad, and a mounting hole of the board): a component of no part, its pad's stack for a footprint.
+  bool freePad(size_t i) const {
+    const Component& c = b.components[i];
+    if (!c.part.empty() || !c.value.empty() || !c.attrs.empty() || !c.graphics.empty() || c.pads.size() != 1) return false;
+    const FpDesc d = describe(c);
+    return b.pads[size_t(c.pads[0])].padstack >= 0 && d.pads[0].padstack == c.footprint && d.pads[0].org.len() < 5e-5 &&
+           d.pads[0].angle == 0 && !d.pads[0].flipped;
+  }
+
   void collectFootprints() {
-    compFootprint.resize(b.components.size());
-    for (size_t i = 0; i < b.components.size(); ++i) {
+    const size_t n = b.components.size();
+    compFootprint.resize(n);
+    compPart.resize(n);
+    compName.resize(n);
+    free_.resize(n);
+    for (size_t i = 0; i < n; ++i) free_[i] = freePad(i);
+    // Names of their own: the nets tell the pins by them. A second component of the same designator, or of none, is
+    // given one.
+    std::set<std::string> names;
+    for (const Component& c : b.components) names.insert(c.ref);
+    std::set<std::string> given;
+    for (size_t i = 0; i < n; ++i) {
+      if (free_[i]) continue;
+      const std::string& ref = b.components[i].ref;
+      std::string name = ref;
+      if (name.empty() || given.contains(name)) {
+        const std::string base = name.empty() ? "noname" : name;
+        name = base + (ref.empty() ? "" : "_2");
+        for (int k = ref.empty() ? 1 : 3; name.empty() || names.contains(name) || given.contains(name); ++k) name = base + "_" + std::to_string(k);
+      }
+      given.insert(name);
+      compName[i] = std::move(name);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (free_[i]) continue;
       const Component& c = b.components[i];
-      std::string base = c.footprint.empty() ? "FP_" + c.ref : c.footprint;
+      std::string base = c.footprint.empty() ? "FP_" + compName[i] : c.footprint;
       FpKey k = keyOf(base, describe(c));
       auto it = footprints.find(k);
       if (it == footprints.end()) {
         std::string name = base;
-        for (int n = 2; fpNames.count(name); ++n) name = base + "_" + std::to_string(n);
+        for (int k = 2; fpNames.count(name); ++k) name = base + "_" + std::to_string(k);
         fpNames.insert(name);
         it = footprints.emplace(std::move(k), name).first;
       }
       compFootprint[i] = it->second;
     }
-    // The schematic components: one per footprint and equivalence of its pins. The first of a footprint is named
-    // as the footprint, the others with a number.
-    using Signature = std::vector<std::tuple<std::string, int, int, int>>;
+    // The schematic components: by the name the file had (else the footprint's: one per footprint) and the pins,
+    // their names and equivalence. The first of a name has it as it is, the others with a number.
+    using Signature = std::vector<std::tuple<std::string, std::string, int, int, int>>;
     std::map<std::pair<std::string, Signature>, std::string> partOf;
     std::set<std::string> partNames;
-    compPart.resize(b.components.size());
-    for (size_t i = 0; i < b.components.size(); ++i) {
+    for (size_t i = 0; i < n; ++i) {
+      if (free_[i]) continue;
+      const Component& c = b.components[i];
       Signature sig;
-      for (int pi : b.components[i].pads) {
+      for (int pi : c.pads) {
         const Pad& p = b.pads[size_t(pi)];
-        sig.emplace_back(p.symbolName(), p.pinEqual, p.gate, p.gateEqual);
+        sig.emplace_back(p.designator(), p.symbolName(), p.pinEqual, p.gate, p.gateEqual);
       }
-      auto [it, fresh] = partOf.try_emplace({compFootprint[i], std::move(sig)});
+      const std::string base = c.part.empty() ? compFootprint[i] : c.part;
+      auto [it, fresh] = partOf.try_emplace({base, std::move(sig)});
       if (fresh) {
-        std::string name = compFootprint[i];
-        for (int n = 2; partNames.count(name) || (name != compFootprint[i] && fpNames.count(name)); ++n)
-          name = compFootprint[i] + "_" + std::to_string(n);
+        std::string name = base;
+        for (int k = 2; partNames.count(name) || (name != base && fpNames.count(name)); ++k) name = base + "_" + std::to_string(k);
         partNames.insert(name);
         it->second = name;
       }
       compPart[i] = it->second;
     }
+  }
+  std::vector<char> free_;  // per component: a pad on its own
+
+  // The name a contact goes by in the file: the pin's, a nameless one its number (as they are read).
+  std::string pinName(const Component& c, size_t k) const {
+    const std::string& d = b.pads[size_t(c.pads[k])].designator();
+    return d.empty() ? std::to_string(k + 1) : d;
   }
 
   void writeFigure(const Graphic& g) {
@@ -562,8 +665,12 @@ struct Writer {
         break;
       }
       case GraphicKind::Poly:
-        if (g.pts.size() < 3) break;
-        if (g.hasArcs()) {
+        if (g.pts.size() < 3 && !g.hasArcs()) {
+          x.open("Line");
+          xy("Dot", g.pts.empty() ? Vec2{} : g.pts.front());
+          xy("Dot", g.pts.empty() ? Vec2{} : g.pts.back());
+          x.close();
+        } else if (g.hasArcs()) {
           // Arcs on the sides: a contour of lines and arcs by angle (fst frame, Y up: the angle as it is).
           x.open(g.filled ? "FilledContour" : "Contour");
           xy("Start", g.pts.front());
@@ -580,7 +687,7 @@ struct Writer {
           for (auto& v : g.pts) xy("Dot", v);
           x.close();
         } else {
-          x.open("Polyline");
+          x.open("Contour");  // (a Polyline is lines)
           xy("Start", g.pts.front());
           for (size_t i = 1; i <= g.pts.size(); ++i) {
             x.open("SegmentLine");
@@ -603,7 +710,8 @@ struct Writer {
   void writeFootprints() {
     // One representative component per footprint.
     std::map<std::string, int> rep;
-    for (size_t i = 0; i < b.components.size(); ++i) rep.emplace(compFootprint[i], int(i));
+    for (size_t i = 0; i < b.components.size(); ++i)
+      if (!free_[i]) rep.emplace(compFootprint[i], int(i));
     x.open("Footprints");
     for (auto& [name, ci] : rep) {
       FpDesc d = describe(b.components[ci]);
@@ -611,6 +719,7 @@ struct Writer {
       x.open("Pads");
       for (size_t i = 0; i < d.pads.size(); ++i) {
         auto& p = d.pads[i];
+        if (p.mounting) continue;
         std::string n = std::to_string(i + 1);
         if (p.flipped)
           x.open("Pad", {{"padNum", n}, {"name", p.number}, {"angle", deg(p.angle)}, {"flipped", "on"}});
@@ -623,6 +732,17 @@ struct Writer {
         x.close();
       }
       x.close();
+      if (r::contains(d.pads, true, &FpPadRec::mounting)) {
+        x.open("Mntholes");
+        for (size_t i = 0; i < d.pads.size(); ++i) {
+          if (!d.pads[i].mounting) continue;
+          x.open("Mnthole", {{"id", holeId(i)}});
+          x.empty("PadstackRef", {{"name", d.pads[i].padstack}});
+          xy("Org", d.pads[i].org);
+          x.close();
+        }
+        x.close();
+      }
       if (!d.graphics.empty()) {
         x.open("Details");
         for (auto& [layer, g] : d.graphics) writeDetail(layer, g);
@@ -633,7 +753,12 @@ struct Writer {
     x.close();
     // Schematic components and packages: one per footprint and equivalence of its pins, pins named after the pads.
     std::map<std::string, int> parts;
-    for (size_t i = 0; i < b.components.size(); ++i) parts.emplace(compPart[i], int(i));
+    std::map<std::pair<std::string, std::string>, int> packages;
+    for (size_t i = 0; i < b.components.size(); ++i) {
+      if (free_[i]) continue;
+      parts.emplace(compPart[i], int(i));
+      packages.emplace(std::pair(compPart[i], compFootprint[i]), int(i));
+    }
     x.open("Components");
     for (auto& [name, ci] : parts) {
       x.open("Component", {{"name", name}});
@@ -642,7 +767,8 @@ struct Writer {
       for (size_t i = 0; i < c.pads.size(); ++i) {
         std::string n = std::to_string(i + 1);
         const Pad& p = b.pads[c.pads[i]];
-        x.empty("Pin", {{"pinNum", n}, {"name", p.number}, {"pinSymName", p.symbolName()}, {"pinEqual", std::to_string(p.pinEqual)},
+        if (p.mounting) continue;
+        x.empty("Pin", {{"pinNum", n}, {"name", pinName(c, i)}, {"pinSymName", p.symbolName()}, {"pinEqual", std::to_string(p.pinEqual)},
                         {"gate", std::to_string(p.gate)}, {"gateEqual", std::to_string(p.gateEqual)}});
       }
       x.close();
@@ -650,11 +776,12 @@ struct Writer {
     }
     x.close();
     x.open("Packages");
-    for (auto& [name, ci] : parts) {
+    for (auto& [name, ci] : packages) {
       x.open("Package");
-      x.empty("ComponentRef", {{"name", name}});
-      x.empty("FootprintRef", {{"name", compFootprint[size_t(ci)]}});
+      x.empty("ComponentRef", {{"name", name.first}});
+      x.empty("FootprintRef", {{"name", name.second}});
       for (size_t i = 0; i < b.components[ci].pads.size(); ++i) {
+        if (b.pads[size_t(b.components[size_t(ci)].pads[i])].mounting) continue;
         std::string n = std::to_string(i + 1);
         x.empty("Pinpack", {{"pinNum", n}, {"padNum", n}});
       }
@@ -662,6 +789,8 @@ struct Writer {
     }
     x.close();
   }
+
+  static std::string holeId(size_t i) { return "hole_" + std::to_string(i + 1); }
 
   // --- constructive ---
   void writeContour(const std::vector<Vec2>& loop) {
@@ -733,6 +862,15 @@ struct Writer {
       x.close();
     }
     x.close();
+    // The mounting holes of the board.
+    bool holes = false;
+    for (size_t i = 0; i < b.components.size(); ++i) {
+      if (!boardHole(i)) continue;
+      if (!holes) x.open("Mntholes");
+      holes = true;
+      writeFreePad("MntholeInstance", i, false);
+    }
+    if (holes) x.close();
     std::vector<std::pair<std::string, Graphic>> details;
     for (auto& g : b.graphics) {
       if (g.layer < 0 || g.layer >= int(b.layers.size()) || layerName[g.layer].empty()) continue;
@@ -752,6 +890,23 @@ struct Writer {
     }
     writeTexts();
     writeKeepouts();
+    x.close();
+  }
+
+  bool boardHole(size_t i) const {
+    return free_[i] && b.components[i].side != Side::Bottom && b.components[i].ref.empty() && b.pads[size_t(b.components[i].pads[0])].mounting;
+  }
+  void writeFreePad(const char* element, size_t i, bool side) {
+    const Component& c = b.components[i];
+    std::vector<std::pair<std::string, std::string>> at;
+    if (side && !c.ref.empty()) at.push_back({"name", c.ref});
+    if (side) at.push_back({"side", c.side == Side::Bottom ? "Bottom" : "Top"});
+    if (const std::string angle = deg(c.angle); angle != "0") at.push_back({"angle", angle});
+    if (c.locked) at.push_back({"fixed", "on"});
+    x.openList(element, at);
+    x.empty("PadstackRef", {{"name", c.footprint}});
+    if (const int net = b.pads[size_t(c.pads[0])].net; net >= 0) x.empty("NetRef", {{"name", netName(net)}});
+    xy("Org", toFst(c.pos));
     x.close();
   }
 
@@ -808,10 +963,21 @@ struct Writer {
   }
 
   // --- placement ---
-  static std::string uniqueId(size_t i) {
-    std::string s(8, 'A');
-    for (int k = 7; k >= 0; --k, i /= 26) s[k] = char('A' + i % 26);
-    return s;
+  // The file's own, else one no other component has.
+  std::vector<std::string> uniqueIds() const {
+    std::set<std::string> used;
+    std::vector<std::string> ids(b.components.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (const std::string& own = b.components[i].uid; !own.empty() && used.insert(own).second) ids[i] = own;
+    size_t next = 0;
+    for (std::string& id : ids)
+      while (id.empty()) {
+        std::string s(8, 'A');
+        size_t v = next++;
+        for (int k = 7; k >= 0; --k, v /= 26) s[size_t(k)] = char('A' + v % 26);
+        if (used.insert(s).second) id = s;
+      }
+    return ids;
   }
 
   // The attributes of a component on the board with their labels: a label's point in the footprint's frame, its
@@ -820,58 +986,85 @@ struct Writer {
     static const char* aligns[] = {"LT", "CT", "RT", "LM", "CM", "RM", "LB", "CB", "RB"};
     const Component& c = b.components[size_t(ci)];
     const bool bottom = c.side == Side::Bottom;
+    auto onLayer = [&](const Text& t) { return t.layer >= 0 && t.layer < LayerId(b.layers.size()) && !layerName[t.layer].empty(); };
+    // A label with its point and its angle in the footprint's frame.
+    auto label = [&](const Text& t, Vec2 org, double angle, bool mirror, bool visible) {
+      std::vector<std::pair<std::string, std::string>> la;
+      angle = std::fmod(angle + 720.0, 360.0);
+      if (std::abs(angle) > 1e-9 && std::abs(angle - 360.0) > 1e-9) la.push_back({"angle", num(angle)});
+      if (mirror) la.push_back({"mirror", "on"});
+      la.push_back({"align", aligns[int(t.align)]});
+      la.push_back({"visible", onOff(visible)});
+      x.openList("Label", la);
+      x.empty("LayerRef", {{"name", layerName[t.layer]}});
+      x.empty("TextStyleRef", {{"name", b.styleOf(t).name}});
+      xy("Org", org);
+      x.close();
+    };
     x.open("Attributes");
     for (const Attribute& a : b.attributesOf(ci)) {
-      const bool typed = a.name == "RefDes" || a.name == "PartName";
+      // (the part's name is told by the reference to it: one that says other than it is an attribute like any)
+      const bool typed = a.name == "RefDes" || (a.name == "PartName" && a.value == compPart[size_t(ci)]);
       const int li = b.labelOf(ci, a.name);
-      const Text* t = li >= 0 ? &b.texts[size_t(li)] : nullptr;
-      if (t && (t->layer < 0 || t->layer >= LayerId(b.layers.size()) || layerName[t->layer].empty())) t = nullptr;
+      const Text* t = li >= 0 && onLayer(b.texts[size_t(li)]) ? &b.texts[size_t(li)] : nullptr;
+      const Text* hidden = nullptr;
+      for (const Text& h : c.hiddenLabels)
+        if (!t && !hidden && h.attr == a.name && onLayer(h)) hidden = &h;
       std::vector<std::pair<std::string, std::string>> at;
       if (typed) at = {{"type", a.name}};
       else at = {{"name", a.name}, {"value", a.value}};
-      if (!t) {
-        if (a.name != "PartName") x.emptyList("Attribute", at);
+      if (!t && !hidden) {
+        x.emptyList("Attribute", at);
         continue;
       }
       x.openList("Attribute", at);
-      std::vector<std::pair<std::string, std::string>> la;
-      const double angle = std::fmod((bottom ? c.angle - t->angle : t->angle - c.angle) + 720.0, 360.0);
-      if (std::abs(angle) > 1e-9 && std::abs(angle - 360.0) > 1e-9) la.push_back({"angle", num(angle)});
-      if (t->mirror != bottom) la.push_back({"mirror", "on"});
-      la.push_back({"align", aligns[int(t->align)]});
-      la.push_back({"visible", "on"});
-      x.openList("Label", la);
-      x.empty("LayerRef", {{"name", layerName[t->layer]}});
-      x.empty("TextStyleRef", {{"name", b.styleOf(*t).name}});
-      xy("Org", absToFp(t->pos, c));
-      x.close();
+      if (t) label(*t, absToFp(t->pos, c), bottom ? c.angle - t->angle : t->angle - c.angle, t->mirror != bottom, true);
+      else label(*hidden, hidden->pos, hidden->angle, hidden->mirror, false);
       x.close();
     }
     x.close();
   }
 
   void writeComponents() {
+    const std::vector<std::string> ids = uniqueIds();
     x.open("ComponentsOnBoard", {{"version", "1.3"}});
     x.open("Components");
     for (size_t i = 0; i < b.components.size(); ++i) {
+      if (free_[i]) continue;
       const Component& c = b.components[i];
-      std::string side = c.side == Side::Bottom ? "Bottom" : "Top";
-      std::string angle = deg(c.angle);
-      if (angle == "0") {
-        if (c.locked) x.open("CompInstance", {{"name", c.ref}, {"uniqueId", uniqueId(i)}, {"side", side}, {"fixed", "on"}});
-        else x.open("CompInstance", {{"name", c.ref}, {"uniqueId", uniqueId(i)}, {"side", side}});
-      } else {
-        if (c.locked)
-          x.open("CompInstance", {{"name", c.ref}, {"uniqueId", uniqueId(i)}, {"side", side}, {"angle", angle}, {"fixed", "on"}});
-        else x.open("CompInstance", {{"name", c.ref}, {"uniqueId", uniqueId(i)}, {"side", side}, {"angle", angle}});
-      }
+      std::vector<std::pair<std::string, std::string>> at{{"name", compName[i]}, {"uniqueId", ids[i]}, {"side", c.side == Side::Bottom ? "Bottom" : "Top"}};
+      if (const std::string angle = deg(c.angle); angle != "0") at.push_back({"angle", angle});
+      if (c.locked) at.push_back({"fixed", "on"});
+      x.openList("CompInstance", at);
       x.empty("ComponentRef", {{"name", compPart[i]}});
       x.empty("FootprintRef", {{"name", compFootprint[i]}});
       xy("Org", toFst(c.pos));
+      bool holes = false;
+      for (size_t k = 0; k < c.pads.size(); ++k) {
+        const Pad& p = b.pads[size_t(c.pads[k])];
+        if (!p.mounting) continue;
+        if (!holes) x.open("Mntholes");
+        holes = true;
+        if (p.net < 0) x.empty("Mnthole", {{"mntholeRef", holeId(k)}});
+        else {
+          x.open("Mnthole", {{"mntholeRef", holeId(k)}});
+          x.empty("NetRef", {{"name", netName(p.net)}});
+          x.close();
+        }
+      }
+      if (holes) x.close();
       writeAttributes(int(i));
       x.close();
     }
     x.close();
+    bool any = false;
+    for (size_t i = 0; i < b.components.size(); ++i) {
+      if (!free_[i] || boardHole(i)) continue;
+      if (!any) x.open("FreePads");
+      any = true;
+      writeFreePad("FreePad", i, true);
+    }
+    if (any) x.close();
     x.close();
   }
 
@@ -885,16 +1078,18 @@ struct Writer {
       x.open("Net", {{"name", b.nets[n].name}});
       for (int pi : padsOfNet[n]) {
         const Pad& p = b.pads[pi];
-        if (p.component < 0) continue;
+        if (p.component < 0 || free_[size_t(p.component)] || p.mounting) continue;  // (those name their net themselves)
         const Component& c = b.components[p.component];
+        const std::string& ref = compName[size_t(p.component)];
         // Pads are referenced by name unless the footprint has duplicate pad names.
         int dup = 0, idx = 0;
-        for (size_t k = 0; k < c.pads.size(); ++k) {
-          if (b.pads[c.pads[k]].number == p.number) ++dup;
+        for (size_t k = 0; k < c.pads.size(); ++k)
           if (c.pads[k] == pi) idx = int(k);
-        }
-        if (dup == 1) x.empty("PinRef", {{"compName", c.ref}, {"pinName", p.number}});
-        else x.empty("PadRef", {{"compName", c.ref}, {"padNum", std::to_string(idx + 1)}});
+        const std::string name = pinName(c, size_t(idx));
+        for (size_t k = 0; k < c.pads.size(); ++k)
+          if (pinName(c, k) == name || b.pads[size_t(c.pads[k])].number == name) ++dup;
+        if (dup == 1) x.empty("PinRef", {{"compName", ref}, {"pinName", name}});
+        else x.empty("PadRef", {{"compName", ref}, {"padNum", std::to_string(idx + 1)}});
       }
       x.close();
     }
@@ -1148,19 +1343,26 @@ struct Writer {
     }
     for (auto& n : names)
       if (LayerId l = b.findLayer(n); l >= 0 && !layerName[l].empty()) x.empty("LayerRef", {{"name", layerName[l]}});
-    for (auto& g : groups) x.empty("LayerGroupRef", {{"name", g}});
+    for (auto& g : groups)
+      if (r::contains(rules_.layerGroups, g, &LayerGroup::name)) x.empty("LayerGroupRef", {{"name", g}});
   }
 
   std::string viaTypeName(const std::string& type) {
-    for (auto& t : rules_.viaTypes)
-      if (t.name == type) return viastackName(t.diameter, t.drill);
-    return defaultVia;
+    return r::contains(viastacks, type, &ViaStack::name) ? type : defaultVia;
+  }
+
+  // Whether a rule names layers and the design has none of them: written with none it would be of all.
+  bool ofNoLayer(const auto& rule) const {
+    if (rule.layers.empty() && rule.layerGroups.empty()) return false;
+    return r::none_of(rule.layers, [&](const std::string& n) { const LayerId l = b.findLayer(n); return l >= 0 && !layerName[size_t(l)].empty(); }) &&
+           r::none_of(rule.layerGroups, [&](const std::string& g) { return r::contains(rules_.layerGroups, g, &LayerGroup::name); });
   }
 
   void writeRules() {
     x.open("Rules", {{"version", "2.0"}});
     x.open("RulesWidthOfWires");
     for (auto& w : rules_.widths) {
+      if (ofNoLayer(w)) continue;
       x.open("WidthOfWires", {{"enabled", onOff(w.enabled)}, {"widthMin", mm(w.min)}, {"widthNom", mm(w.nom)}});
       ruleLayers(w.layers, w.layerGroups);
       x.open("ObjectsAffected");
@@ -1171,6 +1373,7 @@ struct Writer {
     x.close();
     x.open("RulesClearancesNetToNet");
     for (auto& c : rules_.clearances) {
+      if (ofNoLayer(c)) continue;
       x.open("ClearanceNetToNet", {{"enabled", onOff(c.enabled)}, {"clrnMin", mm(c.min)}, {"clrnNom", mm(c.nom)}});
       ruleLayers(c.layers, c.layerGroups);
       x.open("ObjectsAffected");
@@ -1192,6 +1395,7 @@ struct Writer {
       }
     };
     for (auto& c : comps) {
+      if (ofNoLayer(c)) continue;
       x.open("ClearanceCompToComp", {{"enabled", onOff(c.enabled)}, {"clrn", mm(c.clrn)}});
       // (TopoR writes no layers for a rule over all of them)
       if (!c.layers.empty() || !c.layerGroups.empty()) ruleLayers(c.layers, c.layerGroups);
@@ -1273,7 +1477,7 @@ struct Writer {
     for (auto& v : b.vias) {
       if (v.locked) x.open("Via", {{"fixed", "on"}});
       else x.open("Via");
-      x.empty("ViastackRef", {{"name", viastackName(v.diameter, v.drill)}});
+      x.empty("ViastackRef", {{"name", viastackName(v.diameter, v.drill, v.layers)}});
       if (v.net >= 0) x.empty("NetRef", {{"name", netName(v.net)}});
       xy("Org", toFst(v.pos));
       x.close();
@@ -1313,9 +1517,10 @@ struct Writer {
     x.open("Wires");
     writeWires();
     x.close();
-    if (!b.zones.empty()) {
+    if (!r::all_of(b.zones, [&](const Zone& z) { return ownPlane(z); })) {
       x.open("Coppers");
-      for (auto& z : b.zones) writeCopper(z);
+      for (auto& z : b.zones)
+        if (!ownPlane(z)) writeCopper(z);
       x.close();
     }
     x.close();
@@ -1409,8 +1614,53 @@ struct Writer {
     x.close();
   }
 
+  // The copper a plane layer is by itself (addPlaneZones), all of it untouched: made anew as the file is read.
+  bool ownPlane(const Zone& z) const {
+    if (z.layer < 0 || z.layer >= int(b.layers.size()) || z.net < 0 || z.net != b.layers[size_t(z.layer)].planeNet) return false;
+    return r::all_of(b.zones, [&](const Zone& o) {
+      return o.layer != z.layer || o.net != z.net || (isPlaneZone(b, o) && o.shape.empty() && r::contains(b.outline, o.outline));
+    });
+  }
+
+  bool written(const Zone& z) const {
+    return z.outline.size() >= (z.open() ? 2u : 3u) && z.layer >= 0 && z.layer < int(b.layers.size()) && !layerName[z.layer].empty() && !ownPlane(z);
+  }
+  // Whether a cutout of the pours is among an area's: on its layer, reaching it.
+  static bool cutoutOf(const Keepout& k, const Graphic& g, const Zone& z) {
+    if (!k.pour || !k.onLayer(z.layer) || !Keepout::isArea(g)) return false;
+    BBox zb;
+    for (Vec2 p : z.outline) zb.add(p);
+    return g.bbox().intersects(zb.inflated(double(z.lineWidth) / 2));
+  }
+
+  // The format has cutouts only within an area. When some of the pours' keepouts are not told so (one that reaches no
+  // area on some layer of its), they are all told in an instruction of the program's after the document.
+  std::string cutouts() {
+    auto told = [&](const Keepout& k) {
+      if (k.shape.size() != 1) return false;
+      return r::all_of(b.copperLayers(), [&](LayerId l) {
+        return !k.onLayer(l) || r::any_of(b.zones, [&](const Zone& z) { return z.layer == l && written(z) && cutoutOf(k, k.shape.front(), z); });
+      });
+    };
+    if (r::all_of(b.keepouts, [&](const Keepout& k) { return !k.pour || told(k); })) return {};
+    xml::Writer main = std::exchange(x, xml::Writer{"\t", "\r\n"});
+    x.open("Cutouts");
+    for (const Keepout& k : b.keepouts) {
+      if (!k.pour) continue;
+      x.open("Cutout");
+      for (LayerId l : b.copperLayers())
+        if (k.layers && k.onLayer(l)) x.empty("LayerRef", {{"name", layerName[size_t(l)]}});
+      for (const Graphic& g : k.shape) writeFigure(fstGraphic(g));
+      x.close();
+    }
+    x.close();
+    std::string out = std::move(x).str();
+    x = std::move(main);
+    return out;
+  }
+
   void writeCopper(const Zone& z) {
-    if (z.outline.size() < (z.open() ? 2u : 3u) || z.layer < 0 || z.layer >= int(b.layers.size()) || layerName[z.layer].empty()) return;
+    if (!written(z)) return;
     auto how = [](const ZoneThermal& t) { return t.connection == PadConnection::Thermal ? "Thermal" : t.connection == PadConnection::None ? "None" : "Direct"; };
     x.open("Copper", {{"priority", std::to_string(z.priority)}, {"useBackoff", onOff(z.useClearance)},
                       {"backoff", mm(z.clearance > 0 ? z.clearance : b.netClasses[0].clearance)},
@@ -1460,20 +1710,15 @@ struct Writer {
     x.close();
     // The keepouts of the pours on its layer that reach it: its cutouts.
     bool voids = false;
-    BBox zb;
-    for (Vec2 p : z.outline) zb.add(p);
-    zb = zb.inflated(double(z.lineWidth) / 2);
-    for (const Keepout& k : b.keepouts) {
-      if (!k.pour || !k.onLayer(z.layer)) continue;
+    for (const Keepout& k : b.keepouts)
       for (const Graphic& g : k.shape) {
-        if (!Keepout::isArea(g) || !g.bbox().intersects(zb)) continue;
+        if (!cutoutOf(k, g, z)) continue;
         if (!voids) x.open("Voids");
         voids = true;
         Graphic l = fstGraphic(g);
         l.filled = true;
         writeFigure(l);
       }
-    }
     if (voids) x.close();
     if (!z.filled.empty()) {
       x.open("Islands");
@@ -1595,6 +1840,7 @@ struct Writer {
       more(x);
     }
     x.close();
+    if (const std::string kept = meta ? std::string() : cutouts(); !kept.empty()) x.instruction(kCutoutsMark, kept);
     std::string out = "\xEF\xBB\xBF" + std::move(x).str();
     return out;
   }

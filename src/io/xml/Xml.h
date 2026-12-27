@@ -36,7 +36,8 @@ class Writer {
  public:
   explicit Writer(std::string indent = "\t", std::string eol = "\r\n") : indent_(std::move(indent)), eol_(std::move(eol)) {}
   void declaration(std::string_view encoding = "UTF-8");
-  void comment(std::string_view text);
+  void comment(std::string_view text);  // («--», which a comment may not have, is parted)
+  void instruction(std::string_view name, std::string_view text);  // <?name text?>: every other program skips it
   void blank() { out_ += eol_; }
   // Opens an element; attributes are given as name/value pairs.
   void open(std::string_view name, std::initializer_list<std::pair<std::string_view, std::string_view>> attrs = {});

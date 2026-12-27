@@ -269,8 +269,22 @@ void Writer::declaration(std::string_view encoding) {
 void Writer::comment(std::string_view text) {
   pad();
   out_ += "<!--";
-  out_ += text;
+  for (const char c : text) {
+    if (c == '-' && out_.back() == '-') out_ += ' ';
+    out_ += c;
+  }
+  if (out_.back() == '-') out_ += ' ';
   out_ += "-->";
+  out_ += eol_;
+}
+
+void Writer::instruction(std::string_view name, std::string_view text) {
+  pad();
+  out_ += "<?";
+  out_ += name;
+  out_ += eol_;
+  out_ += text;
+  out_ += "?>";
   out_ += eol_;
 }
 

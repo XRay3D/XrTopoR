@@ -50,6 +50,7 @@ struct FpPad {
   std::string name;
   double angle = 0;
   bool flipped = false;
+  bool mounting = false;  // a mounting hole (Mnthole): `name` is its id
   std::string padstack;
   Vec2 org;  // fst frame
 };
@@ -73,6 +74,7 @@ struct FootprintDef {
 struct Reader {
   Board& b;
   double s = double(kNmPerMm);  // nm per file unit
+  double ps = 1;                // ps per unit of time of the file
   std::map<std::string, PadstackDef> padstacks;
   std::map<std::string, int> stackIndex;  // into b.padstacks
   std::map<std::string, ViastackDef> viastacks;
@@ -138,7 +140,12 @@ struct Reader {
       }
     }
     if (auto* un = layers.find("UnStackLayers"))
-      for (auto* l : un->findAll("Layer")) b.addLayer(std::string(l->attr("name")), LayerKind::Other, Side::None);
+      for (auto* l : un->findAll("Layer")) {
+        const auto t = l->attr("type", "Doc");
+        const LayerKind kind = t == "Paste" ? LayerKind::Paste : t == "Mask" ? LayerKind::Mask : t == "Silk" ? LayerKind::Silk
+                             : t == "Assy" ? LayerKind::Fab : LayerKind::Other;
+        b.addLayer(std::string(l->attr("name")), kind, Side::None);
+      }
   }
   LayerMask planeLayers = 0;
   LayerMask signalLayers() const { return b.allCopperMask() & ~planeLayers; }
@@ -528,6 +535,15 @@ struct Reader {
         fpad.org = pt(p->find("Org"));
         d.pads.push_back(fpad);
       }
+    if (auto* holes = fp.find("Mntholes"))
+      for (auto* h : holes->findAll("Mnthole")) {
+        FpPad hole;
+        hole.mounting = true;
+        hole.name = std::string(h->attr("id"));
+        if (auto* r = h->find("PadstackRef")) hole.padstack = std::string(r->attr("name"));
+        hole.org = pt(h->find("Org"));
+        d.pads.push_back(std::move(hole));
+      }
     if (auto* dets = fp.find("Details"))
       for (auto* det : dets->findAll("Detail")) readDetail(*det, d.graphics);
     footprints[std::string(fp.attr("name"))] = std::move(d);
@@ -653,6 +669,8 @@ struct Reader {
     c.pos = Point(toBoard(org));
     c.angle = std::fmod(rot + 720.0, 360.0);
     c.locked = ci.flag("fixed");
+    c.part = compRef;
+    c.uid = std::string(ci.attr("uniqueId"));
     int idx = int(b.components.size());
     b.components.push_back(c);
     readAttributes(idx, ci.find("Attributes"), compRef, org, rot, bottom);
@@ -668,6 +686,22 @@ struct Reader {
       return toBoard(org + p.rotated(degToRad(rot)));
     };
     for (auto& fpad : fp.pads) {
+      if (!fpad.mounting) continue;
+      std::string psName = fpad.padstack, net;
+      if (auto* holes = ci.find("Mntholes"))
+        for (auto* h : holes->findAll("Mnthole")) {
+          if (h->attr("mntholeRef") != fpad.name) continue;
+          if (auto* r = h->find("PadstackRef")) psName = std::string(r->attr("name"));
+          if (auto* r = h->find("NetRef")) net = std::string(r->attr("name"));
+        }
+      auto psIt = padstacks.find(psName);
+      if (psIt == padstacks.end()) continue;
+      placePad(idx, "", psName, psIt->second, fpad.org, 0, false, org, rot, bottom);
+      b.pads.back().mounting = true;
+      if (!net.empty()) b.pads.back().net = b.addNet(net);
+    }
+    for (auto& fpad : fp.pads) {
+      if (fpad.mounting) continue;
       std::string psName = fpad.padstack;
       Vec2 local = fpad.org;
       if (auto it = pinOverride.find(fpad.padNum); it != pinOverride.end()) {
@@ -686,6 +720,7 @@ struct Reader {
     if (auto lp = libPins.find(compRef); lp != libPins.end()) {
       const auto pack = pinpacks.find({compRef, c.footprint});
       for (auto& fpad : fp.pads) {
+        if (fpad.mounting) continue;
         auto pi = pinToPad.find(key(c.ref, '\x02', std::to_string(fpad.padNum)));
         if (pi == pinToPad.end()) continue;
         int pinNum = fpad.padNum;
@@ -746,7 +781,6 @@ struct Reader {
         b.components[size_t(ci)].attrs.push_back({name, partName});
       }
       for (auto* l : a->findAll("Label")) {
-        if (!l->flag("visible")) continue;
         Text t;
         if (auto* lr = l->find("LayerRef")) t.layer = b.findLayer(std::string(lr->attr("name")));
         if (t.layer < 0) continue;
@@ -755,21 +789,30 @@ struct Reader {
         std::string_view al = l->attr("align", "CM");
         for (int i = 0; i < 9; ++i)
           if (al == aligns[i]) t.align = TextAlign(i);
+        t.component = ci;
+        t.attr = name;
+        if (!l->flag("visible")) {
+          // Not shown: kept as the file has it.
+          t.pos = pt(l->find("Org"));
+          t.angle = l->num("angle");
+          t.mirror = l->flag("mirror");
+          b.components[size_t(ci)].hiddenLabels.push_back(std::move(t));
+          continue;
+        }
         Vec2 local = pt(l->find("Org"));
         if (bottom) local.x = -local.x;
         t.pos = toBoard(org + local.rotated(degToRad(rot)));
         const double a0 = l->num("angle");
         t.angle = std::fmod((bottom ? rot - a0 : rot + a0) + 720.0, 360.0);
         t.mirror = l->flag("mirror") != bottom;
-        t.component = ci;
-        t.attr = name;
         b.texts.push_back(std::move(t));
         break;  // one label an attribute
       }
     }
   }
 
-  void readFreePad(const Element& fp) {
+  // (A mounting hole of the board is told as one, but for its side.)
+  void readFreePad(const Element& fp, bool mounting = false) {
     Component c;
     c.ref = std::string(fp.attr("name"));
     bool bottom = fp.attr("side", "Top") == "Bottom";
@@ -788,8 +831,8 @@ struct Reader {
     if (psIt == padstacks.end()) return;
     placePad(idx, "1", psName, psIt->second, {}, 0, false, org, rot, bottom);
     int pi = int(b.pads.size() - 1);
-    pinToPad[key(c.ref, '\x01', "1")] = pi;
-    pinToPad[key(c.ref, '\x02', "1")] = pi;
+    b.pads.back().mounting = mounting;
+    if (!c.ref.empty()) pinToPad[key(c.ref, '\x01', "1")] = pinToPad[key(c.ref, '\x02', "1")] = pi;
     if (auto* nr = fp.find("NetRef")) b.pads[pi].net = b.addNet(std::string(nr->attr("name")));
   }
 
@@ -861,6 +904,11 @@ struct Reader {
       }
     if (auto* ts = cs.find("Texts"))
       for (auto* t : ts->findAll("Text")) readText(*t);
+    if (auto* hs = cs.find("Mntholes"))
+      for (auto* h : hs->findAll("MntholeInstance")) readFreePad(*h, true);
+  }
+  // (once the groups of layers are known)
+  void readKeepouts(const Element& cs) {
     if (auto* ks = cs.find("Keepouts"))
       for (auto* k : ks->findAll("Keepout")) readKeepout(*k);
   }
@@ -910,8 +958,10 @@ struct Reader {
         std::string_view r = tr->attr("role", "Wires and Vias");
         k.wires = r != "Vias";
         k.vias = r != "Wires";
-        for (auto* lr : tr->findAll("LayerRef"))
-          if (LayerId l = copperByName(lr->attr("name")); l >= 0) k.layers |= LayerMask(1) << l;
+        if (const auto on = ruleLayers(*tr)) {
+          if (!*on) return;  // on layers the design has not
+          k.layers = *on;
+        }
       } else if (auto* pl = role->find("Place")) {
         k.role = Keepout::Role::Place;
         std::string_view side = pl->attr("side", "Both");
@@ -1033,10 +1083,10 @@ struct Reader {
       else if (k.is("AllLayersSignal")) add([](bool, const Layer& L) { return !L.plane; });
       else if (k.is("AllLayersOuter")) add([](bool outer, const Layer&) { return outer; });
       else if (k.is("LayerRef")) {
-        if (LayerId l = b.findLayer(std::string(k.attr("name"))); l >= 0) m |= LayerMask(1) << l;
+        if (LayerId l = copperByName(k.attr("name")); l >= 0) m |= LayerMask(1) << l;
       } else if (k.is("LayerGroupRef")) {
         LayerMask of = 0;
-        if (auto it = layerGroups.find(k.attr("name")); it != layerGroups.end()) of = it->second;
+        if (auto it = layerGroups.find(k.attr("name")); it != layerGroups.end()) of = it->second & b.allCopperMask();
         if (groups) {
           groups->emplace_back(k.attr("name"));
           gm |= of;
@@ -1137,7 +1187,7 @@ struct Reader {
         d.enabled = r.flag("enabled", true);
         d.time = r.attr("valueType", "Dist") == "Time";
         // (a time in ps; a length as every length of the design: nm)
-        auto value = [&](const char* name) { return d.time ? r.num(name) : double(len(r.num(name))); };
+        auto value = [&](const char* name) { return d.time ? r.num(name) * ps : double(len(r.num(name))); };
         d.constant = value("constant");
         d.tolerance = value("tolerance");
         d.toleranceUnder = value("toleranceUnder");
@@ -1213,20 +1263,30 @@ struct Reader {
         if ((*m >> l) & 1) names.push_back(b.layers[l].name);
       return names;
     };
+    // Its layers one by one, for the rules that are of one layer here.
+    auto each = [&](const Element& rule) {
+      const LayerMask m = ruleLayers(rule).value_or(b.allCopperMask());
+      std::vector<std::string> names;
+      for (LayerId l : b.copperLayers())
+        if ((m >> l) & 1) names.push_back(b.layers[l].name);
+      return names;
+    };
     if (auto* pl = rules.find("RulesPlaneLayersNets"))
       for (auto* p : pl->findAll("PlaneLayerNets")) {
-        auto* lr = p->find("LayerRef");
         auto* oa = p->find("ObjectsAffected");
-        auto* nr = oa ? oa->find("NetRef") : nullptr;
-        if (lr && nr) r.planes.push_back({p->flag("enabled", true), std::string(lr->attr("name")), std::string(nr->attr("name"))});
+        if (!oa) continue;
+        for (auto* nr : oa->findAll("NetRef"))
+          for (const std::string& layer : each(*p)) r.planes.push_back({p->flag("enabled", true), layer, std::string(nr->attr("name"))});
       }
     if (auto* rw = rules.find("RulesWidthOfWires"))
       for (auto* w : rw->findAll("WidthOfWires")) {
         auto obj = objects(*w);
         auto ls = layers(*w);
         if (obj.empty() || !ls) continue;
-        r.widths.push_back({w->flag("enabled", true), *ls, ruleNets(*obj[0]), len(w->num("widthMin", w->num("widthNom"))),
-                            len(w->num("widthNom", w->num("widthMin"))), groups});
+        // (a rule of several objects is one of each of them)
+        for (auto* o : obj)
+          r.widths.push_back({w->flag("enabled", true), *ls, ruleNets(*o), len(w->num("widthMin", w->num("widthNom"))),
+                              len(w->num("widthNom", w->num("widthMin"))), groups});
       }
     if (auto* rc = rules.find("RulesClearancesNetToNet"))
       for (auto* c : rc->findAll("ClearanceNetToNet")) {
@@ -1266,7 +1326,7 @@ struct Reader {
         auto* vs = v->find("Viastacks");
         auto* ref = vs ? vs->find("ViastackRef") : nullptr;
         if (obj.empty()) continue;
-        r.vias.push_back({v->flag("enabled", true), ruleNets(*obj[0]), ref ? std::string(ref->attr("name")) : std::string()});
+        for (auto* o : obj) r.vias.push_back({v->flag("enabled", true), ruleNets(*o), ref ? std::string(ref->attr("name")) : std::string()});
       }
     // The nets' properties: the flexible fixation and «Трассировать».
     if (auto* np = rules.find("NetProperties"))
@@ -1279,11 +1339,11 @@ struct Reader {
       }
     if (auto* sl = rules.find("RulesSignalLayersNets"))
       for (auto* s : sl->findAll("SignalLayerNets")) {
-        auto* lr = s->find("LayerRef");
-        if (!lr) continue;
-        LayerNetsRule rule{s->flag("enabled", true), std::string(lr->attr("name")), {}};
-        for (auto* o : objects(*s)) rule.nets.push_back(ruleNets(*o));
-        r.layerNets.push_back(std::move(rule));
+        for (const std::string& layer : each(*s)) {
+          LayerNetsRule rule{s->flag("enabled", true), layer, {}};
+          for (auto* o : objects(*s)) rule.nets.push_back(ruleNets(*o));
+          r.layerNets.push_back(std::move(rule));
+        }
       }
     // The pads that take a wire at their corners.
     if (auto* pc = rules.find("PadConnectSettings")) {
@@ -1593,6 +1653,36 @@ struct Reader {
     return toGraphic(figs.front(), -1).path();
   }
 
+  // A cutout is told in each area it reaches: once here, on the layers of them all.
+  bool cutoutsApart = false;  // (told after the document, FstWriter's cutouts())
+  void addCutout(Keepout k) {
+    auto it = r::find_if(b.keepouts, [&](const Keepout& o) { return o.pour && o.shape == k.shape; });
+    if (it == b.keepouts.end()) b.keepouts.push_back(std::move(k));
+    else if (it->layers) it->layers |= k.layers;
+  }
+  void readCutouts(const std::string& text) {
+    const std::string mark = "<?" + std::string(kCutoutsMark);
+    const size_t at = text.rfind(mark), end = at == std::string::npos ? at : text.find("?>", at);
+    if (end == std::string::npos) return;
+    auto doc = xml::parse(std::string_view(text).substr(at + mark.size(), end - at - mark.size()));
+    if (!doc) return;
+    cutoutsApart = true;
+    for (auto* e : doc->findAll("Cutout")) {
+      Keepout k;
+      k.wires = k.vias = false;
+      k.pour = true;
+      if (const auto on = ruleLayers(*e)) {
+        if (!*on) continue;
+        k.layers = *on;
+      }
+      std::vector<FpGraphic> figs;
+      for (auto& f : e->kids)
+        if (!f.is("LayerRef")) figure(f, figs, "", 0);
+      for (auto& f : figs) k.shape.push_back(toGraphic(f, -1));
+      if (!k.shape.empty()) b.keepouts.push_back(std::move(k));
+    }
+  }
+
   void readCopper(const Element& c) {
     const Element* lr = c.find("LayerRef");
     if (!lr) return;
@@ -1650,7 +1740,7 @@ struct Reader {
         Graphic g = toGraphic(figs.front(), -1);
         g.filled = true;
         k.shape.push_back(std::move(g));
-        b.keepouts.push_back(std::move(k));
+        if (!cutoutsApart) addCutout(std::move(k));
       }
     if (auto* is = c.find("Islands"))
       for (auto* island : is->findAll("Island")) {
@@ -1698,6 +1788,10 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
     else if (d == "m") r.s = 1000.0 * kNmPerMm;
     else if (d == "inch") r.s = 1000.0 * kNmPerMil;
   }
+  if (auto* units = root.path({"Header", "Units"})) {
+    const auto t = units->attr("time", "ps");
+    r.ps = t == "fs" ? 1e-3 : t == "ns" ? 1e3 : t == "us" ? 1e6 : 1;
+  }
   b->designUnitNm = r.s;
   if (auto* layers = root.find("Layers")) r.readLayers(*layers);
   if (b->copperCount() == 0) {
@@ -1711,6 +1805,8 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
   syncPadsFromStacks(*b);  // shape, hole and layers as the stacks say
   if (auto* nl = root.find("NetList")) r.readNetList(*nl);
   if (auto* groups = root.find("Groups")) r.readGroups(*groups);
+  if (auto* cs = root.find("Constructive")) r.readKeepouts(*cs);
+  r.readCutouts(text);
   if (auto* hs = root.find("HiSpeedRules")) r.readHiSpeed(*hs);
   if (auto* cn = root.find("Connectivity"))
     if (auto* vias = cn->find("Vias")) {
@@ -1726,6 +1822,8 @@ Result<BoardPtr> readFst(const std::string& text, const std::string& path) {
   if (auto* dc = root.find("DisplayControl")) r.readDisplay(*dc);
   if (auto* st = root.find("Settings")) r.readSettings(*st);
   if (auto* ds = root.find("DialogSettings")) r.readDialogSettings(*ds);
+  for (Keepout& k : b->keepouts)
+    if (k.pour && k.layers == b->allCopperMask()) k.layers = 0;
   // The inner loops of the Contour: cutouts where no pad and no track lies in them.
   for (auto& loop : r.contourHoles) {
     bool empty = true;

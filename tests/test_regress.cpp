@@ -13,6 +13,7 @@
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
+#include "io/topor/Fst.h"
 #include "router/topo/ModelTools.h"
 #include "router/topo/TopoRouter.h"
 #include "core/Padstack.h"
@@ -586,4 +587,264 @@ TEST(Regress, KicadForms) {
   EXPECT_TRUE((*back)->keepouts[0].vias);
   EXPECT_EQ((*back)->keepouts[0].layers, b.keepouts[0].layers);
   EXPECT_EQ((*back)->vias[0].layers, b.vias[0].layers);
+}
+
+// ---------------------------------------------------------------- TopoR's files
+
+namespace {
+std::unique_ptr<Board> throughFst(const Board& b) {
+  auto r = io::readFst(io::writeFst(b), "x.fst");
+  EXPECT_TRUE(r) << (r ? "" : r.error());
+  return r ? std::move(*r) : nullptr;
+}
+}  // namespace
+
+TEST(Regress, FstPlanesAndLayersOutsideTheStack) {
+  Small x(4);
+  Board& b = x.b;
+  x.pad("GND", 10, 10, 1, 15, 0.5);
+  x.pad("A", 20, 10, 1, 15, 0.5);
+  b.rules = rulesFromBoard(b);
+  b.rules->planes.push_back({true, "In1", "GND"});
+  b.layers[1].plane = true;
+  compileRules(b);
+  addPlaneZones(b);
+  fillZones(b);
+  ASSERT_EQ(b.zones.size(), 1u);
+  const LayerId doc = b.addLayer("Comments", LayerKind::Other, Side::None);
+  Graphic g;
+  g.layer = doc;
+  g.a = mm(1, 1), g.b = mm(5, 5), g.width = mmToNm(0.2);
+  b.graphics.push_back(g);
+  auto same = throughFst(b);
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->layers[1].plane);
+  EXPECT_FALSE(same->layers[2].plane);
+  ASSERT_EQ(same->zones.size(), 1u);
+  EXPECT_TRUE(isPlaneZone(*same, same->zones[0]));
+  EXPECT_EQ(r::count(same->graphics, same->findLayer("Comments"), &Graphic::layer), 1);
+  for (size_t i = 0; i < b.pads.size(); ++i) EXPECT_EQ(same->pads[i].copper, b.pads[i].copper);
+}
+
+// The cutouts of the pours: one that reaches two areas is one, one that reaches none is not lost.
+TEST(Regress, FstCutouts) {
+  Small x;
+  Board& b = x.b;
+  x.pad("GND", 10, 10, 1, 3, 0.5);
+  for (LayerId l : {0, 1}) {
+    Zone z;
+    z.net = 0;
+    z.layer = l;
+    z.outline = {mm(2, 2), mm(20, 2), mm(20, 28), mm(2, 28)};
+    b.zones.push_back(z);
+  }
+  auto cutout = [&](double at, LayerMask layers) {
+    Keepout k;
+    k.wires = k.vias = false;
+    k.pour = true;
+    k.layers = layers;
+    Graphic g;
+    g.kind = GraphicKind::Rect;
+    g.filled = true;
+    g.a = mm(at, 5), g.b = mm(at + 3, 8);
+    k.shape = {g};
+    b.keepouts.push_back(k);
+  };
+  cutout(4, 0);
+  cutout(12, 1);
+  for (int round = 0; round < 2; ++round) {
+    auto same = throughFst(b);
+    ASSERT_TRUE(same);
+    auto more = throughFst(*same);
+    ASSERT_TRUE(more);
+    EXPECT_EQ(more->keepouts.size(), b.keepouts.size());
+    EXPECT_TRUE(more->keepouts == b.keepouts);
+    EXPECT_EQ(io::writeFst(b).contains("<?xrtopor"), round == 1);
+    if (!round) cutout(30, 1);  // reaches no area
+  }
+}
+
+TEST(Regress, FstViaTypesOfOneSize) {
+  Small x(4);
+  Board& b = x.b;
+  x.pad("A", 10, 10);
+  b.rules = rulesFromBoard(b);
+  b.rules->viaTypes = {{"Through", 600000, 300000}, {"Blind", 600000, 300000, "Top", "In1"}, {"OnPin", 600000, 300000, "", "", true}};
+  b.rules->vias = {{true, {}, "Through"}, {true, {RuleNets::Kind::Net, "A"}, "OnPin"}};
+  compileRules(b);
+  auto via = [&](double at, LayerMask layers) {
+    Via v;
+    v.pos = Point(mm(at, 20));
+    v.diameter = 600000, v.drill = 300000;
+    v.net = 0;
+    v.layers = layers;
+    b.vias.push_back(v);
+  };
+  via(10, 15), via(15, 3), via(20, 12);
+  auto same = throughFst(b);
+  ASSERT_TRUE(same);
+  ASSERT_EQ(same->vias.size(), 3u);
+  for (size_t i = 0; i < 3; ++i) EXPECT_EQ(same->vias[i].layers, b.vias[i].layers) << i;
+  auto type = [&](const char* name) { return r::find(same->rules->viaTypes, name, &ViaType::name); };
+  ASSERT_NE(type("OnPin"), same->rules->viaTypes.end());
+  EXPECT_TRUE(type("OnPin")->viaOnPin);
+  ASSERT_NE(type("Blind"), same->rules->viaTypes.end());
+  EXPECT_EQ(type("Blind")->to, "In1");
+  EXPECT_EQ(same->rules->vias.back().viaType, "OnPin");
+}
+
+// Components of one designator, or of none: every pad keeps its net.
+TEST(Regress, FstDesignators) {
+  Small x;
+  Board& b = x.b;
+  for (int i = 0; i < 6; ++i) x.pad(("N" + std::to_string(i)).c_str(), 5 + 5 * i, 10);
+  b.components[1].ref = b.components[2].ref = "U1";
+  b.components[3].ref = b.components[4].ref = "";
+  // Contacts whose names cross, as the pins and the pads of a footprint may.
+  Component& c = b.components[5];
+  for (int k = 0; k < 2; ++k) {
+    Pad p = b.pads[5];
+    p.number = k ? "" : "2";
+    p.pin = k ? "" : "1";
+    p.net = b.addNet(k ? "K1" : "K0");
+    p.localPos = Point(mm(0, 3 + 3 * k));
+    c.pads.push_back(int(b.pads.size()));
+    b.pads.push_back(p);
+  }
+  b.pads[5].pin = "2";
+  b.updatePadPositions(5);
+  c.part = "LM358", c.uid = "QWERTYUI";
+  c.attrs = {{"PartName", "LM358"}, {"Type", "x"}};
+  Text t;
+  t.attr = "Type", t.component = 5, t.layer = 0, t.pos = {1, 2}, t.angle = 90;
+  c.hiddenLabels = {t};
+  auto same = throughFst(b);
+  ASSERT_TRUE(same);
+  ASSERT_EQ(same->pads.size(), b.pads.size());
+  std::set<std::string> refs;
+  for (const Component& o : same->components) refs.insert(o.ref);
+  EXPECT_EQ(refs.size(), b.components.size());
+  for (size_t i = 0; i < b.pads.size(); ++i) EXPECT_EQ(same->netName(same->pads[i].net), b.netName(b.pads[i].net)) << i;
+  EXPECT_EQ(same->pads[5].designator(), "2");
+  EXPECT_EQ(same->pads[6].designator(), "1");
+  EXPECT_EQ(same->components[5].part, "LM358");
+  EXPECT_EQ(same->components[5].uid, "QWERTYUI");
+  ASSERT_EQ(same->components[5].hiddenLabels.size(), 1u);
+  EXPECT_EQ(same->components[5].hiddenLabels[0].pos, t.pos);
+  EXPECT_TRUE(same->components[5].attrs == c.attrs);
+}
+
+// What TopoR writes and we do not: rules of several objects and of layers by their class, keepouts so too, holes,
+// units of time, pads turned over; and what is read is written.
+TEST(Regress, FstForms) {
+  Small x(4);
+  Board& b = x.b;
+  for (int i = 0; i < 3; ++i) x.pad(std::string(1, char('A' + i)).c_str(), 5 + 5 * i, 10, 1, 15, 0.5);
+  std::string text = io::writeFst(b);
+  auto put = [&](const std::string& before, const std::string& what) {
+    const size_t at = text.find(before);
+    ASSERT_NE(at, std::string::npos) << before;
+    text.insert(at, what);
+  };
+  auto swap = [&](const std::string& was, const std::string& now) {
+    const size_t at = text.find(was);
+    ASSERT_NE(at, std::string::npos) << was;
+    text.replace(at, was.size(), now);
+  };
+  const std::string stack = text.substr(text.find("<PadstackRef name=\"") + 19, text.find('"', text.find("<PadstackRef name=\"") + 19) - text.find("<PadstackRef name=\"") - 19);
+  swap("time=\"ps\"", "time=\"ns\"");
+  put("</RulesWidthOfWires>",
+      "<WidthOfWires enabled=\"on\" widthMin=\"0.5\" widthNom=\"0.7\"><AllLayers/><ObjectsAffected><NetRef name=\"A\"/><NetRef name=\"B\"/></ObjectsAffected></WidthOfWires>");
+  put("<PadConnectSettings",
+      "<RulesSignalLayersNets><SignalLayerNets enabled=\"on\"><AllLayersInner/><ObjectsAffected><NetRef name=\"C\"/></ObjectsAffected></SignalLayerNets></RulesSignalLayersNets>");
+  put("</Constructive>",
+      "<Mntholes><MntholeInstance angle=\"30\" fixed=\"on\"><PadstackRef name=\"" + stack + "\"/><NetRef name=\"C\"/><Org x=\"30\" y=\"-20\"/></MntholeInstance></Mntholes>"
+      "<Keepouts><Keepout><Role><Trace role=\"Wires\"><AllLayersInner/></Trace></Role><FilledRect><Dot x=\"1\" y=\"-1\"/><Dot x=\"2\" y=\"-2\"/></FilledRect></Keepout>"
+      "<Keepout><Role><Trace role=\"Wires\"><LayerRef name=\"gone\"/></Trace></Role><FilledRect><Dot x=\"1\" y=\"-1\"/><Dot x=\"2\" y=\"-2\"/></FilledRect></Keepout></Keepouts>");
+  swap("<HiSpeedRules version=\"3.0\">",
+       "<HiSpeedRules version=\"3.0\"><RulesDelay><DelayEqual enabled=\"on\" valueType=\"Time\" tolerance=\"0.25\"><ObjectsAffected/></DelayEqual></RulesDelay>");
+  auto read = io::readFst(text, "x.fst");
+  ASSERT_TRUE(read) << read.error();
+  for (int round = 0; round < 2; ++round) {
+    const Board& r = **read;
+    EXPECT_EQ(r.trackWidth(r.findNet("A"), 0), 700000);
+    EXPECT_EQ(r.trackWidth(r.findNet("B"), 0), 700000);
+    EXPECT_NE(r.trackWidth(r.findNet("C"), 0), 700000);
+    EXPECT_EQ(r.assignedLayers(r.findNet("C")), 6u);
+    ASSERT_EQ(r.keepouts.size(), 1u);
+    EXPECT_EQ(r.keepouts[0].layers, 6u);
+    ASSERT_EQ(r.hispeed.delays.size(), 1u);
+    EXPECT_NEAR(r.hispeed.delays[0].tolerance, 250, 1e-6);
+    ASSERT_EQ(r.pads.size(), 4u);
+    const Pad& hole = *r::find(r.pads, true, &Pad::mounting);
+    EXPECT_EQ(r.netName(hole.net), "C");
+    EXPECT_NEAR((hole.pos.v() - mm(30, 20)).len(), 0, 100);
+    EXPECT_TRUE(r.components[size_t(hole.component)].locked);
+    if (!round) read = io::readFst(io::writeFst(r), "x.fst");
+    ASSERT_TRUE(read);
+  }
+}
+
+// Every design at hand written and read back is the same: pads, layers, vias, areas, cutouts, footprints.
+TEST(Regress, FstAgain) {
+  for (const char* name : {"topor/Example_01/SingleLayer_polygons.fst", "topor/Example_02/Placement.fst", "topor/Example_03/arz_4L.fst", "topor/Example_03/arz_standard_routing.fst",
+                           "topor/Example_05/MinVia.fst", "topor/Example_06/Signals.fst", "tt.kicad_pcb", "astable.kicad_pcb", "el4134_pcad_ascii.pcb"}) {
+    SCOPED_TRACE(name);
+    auto lb = io::loadBoard(data(name));
+    ASSERT_TRUE(lb);
+    const Board& b = **lb;
+    auto same = throughFst(b);
+    ASSERT_TRUE(same);
+    ASSERT_EQ(same->components.size(), b.components.size());
+    ASSERT_EQ(same->pads.size(), b.pads.size());
+    EXPECT_EQ(same->tracks.size(), b.tracks.size());
+    ASSERT_EQ(same->vias.size(), b.vias.size());
+    EXPECT_EQ(same->zones.size(), b.zones.size());
+    EXPECT_EQ(same->keepouts.size(), b.keepouts.size());
+    EXPECT_EQ(same->graphics.size(), b.graphics.size());
+    int nets = 0, copper = 0, places = 0, parts = 0;
+    // (free pads go after the components; the layers may stand in another order: their copper told by its place)
+    auto stack = [](const Board& of, LayerMask m) {
+      LayerMask out = 0;
+      for (LayerId l : of.copperLayers())
+        if ((m >> l) & 1) out |= LayerMask(1) << of.layers[size_t(l)].copperIndex;
+      return out;
+    };
+    std::multimap<std::pair<Coord, Coord>, const Pad*> at;
+    for (const Pad& p : same->pads) at.emplace(std::pair(p.pos.x / 1000, p.pos.y / 1000), &p);
+    for (const Pad& p : b.pads) {
+      const Pad* q = nullptr;
+      for (Coord dx = -1; dx <= 1; ++dx)
+        for (Coord dy = -1; dy <= 1; ++dy)
+          for (auto [it, last] = at.equal_range({p.pos.x / 1000 + dx, p.pos.y / 1000 + dy}); it != last; ++it)
+            if (stack(*same, it->second->copper) == stack(b, p.copper) || !q) q = it->second;
+      places += !q;
+      if (!q) continue;
+      nets += same->netName(q->net) != b.netName(p.net);
+      copper += stack(*same, q->copper) != stack(b, p.copper);
+    }
+    std::multiset<std::string> was, now;
+    for (const Component& c : b.components) was.insert(c.part + "/" + c.uid);
+    for (const Component& c : same->components) now.insert(c.part + "/" + c.uid);
+    if (std::string(name).ends_with(".fst")) parts = was != now;
+    EXPECT_EQ(places, 0);
+    EXPECT_EQ(nets, 0);
+    EXPECT_EQ(copper, 0);
+    EXPECT_EQ(parts, 0);
+    for (size_t i = 0; i < b.vias.size(); ++i) ASSERT_EQ(stack(*same, same->vias[i].layers), stack(b, b.vias[i].layers));
+    auto twice = throughFst(*same);
+    ASSERT_TRUE(twice);
+    for (auto [c, d] : v::zip(twice->components, same->components)) {
+      ASSERT_EQ(c.graphics.size(), d.graphics.size());
+      for (auto [g, h] : v::zip(c.graphics, d.graphics)) {
+        ASSERT_EQ(g.kind, h.kind);
+        ASSERT_LE((g.bbox().center() - h.bbox().center()).len(), 200) << c.ref;  // (coordinates to 0.1 um)
+        ASSERT_EQ(g.pts.size(), h.pts.size());
+        g = h;
+      }
+    }
+    EXPECT_TRUE(twice->components == same->components);
+    EXPECT_TRUE(twice->keepouts == same->keepouts);
+    EXPECT_TRUE(twice->rules == same->rules);
+  }
 }

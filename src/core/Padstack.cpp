@@ -331,10 +331,11 @@ void syncPadsFromStacks(Board& b, const std::vector<Padstack>& before) {
     p.drill = ps.drill;
     p.drillH = ps.drillH;
     p.plated = ps.plated;
+    if (!pd && p.shape.w <= 0) p.shape.w = p.shape.h = p.drill;  // a bare hole
     LayerMask m = 0;
     for (LayerId l : b.copperLayers())
       if (detailOn(b, ps, l, p.bottomSide)) m |= LayerMask(1) << l;
-    if (!m && b.copperCount() > 0)
+    if (!m && b.copperCount() > 0 && ps.type != PadstackType::MountHole)  // (a hole with no pad has no copper)
       m = p.drill > 0 ? b.allCopperMask() : LayerMask(1) << (p.bottomSide ? b.bottomCopper() : b.topCopper());
     p.copper = m;
     if (p.component >= 0) {
