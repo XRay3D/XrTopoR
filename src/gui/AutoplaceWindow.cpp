@@ -92,7 +92,7 @@ AutoplaceWindow::AutoplaceWindow(Document* doc, QWidget* parent) : QDialog(paren
 
   tick_ = new QTimer(this);
   tick_->setInterval(500);
-  connect(tick_, &QTimer::timeout, this, &AutoplaceWindow::refreshNumbers);
+  connect(tick_, &QTimer::timeout, this, &AutoplaceWindow::refresh);
   connect(doc_, &Document::boardReplaced, this, &AutoplaceWindow::forget);
   connect(doc_, &Document::boardChanged, this, [this] {
     if (own_ || running() || !isVisible()) return;
@@ -169,6 +169,10 @@ void AutoplaceWindow::refresh() {
   bool can = false;
   if (running()) {
     text = tr("Автоматическое размещение будет продолжаться, пока не будет остановлено");
+    if (now_.faults > 0 && worked_ + clock_.elapsed() > 2000) {
+      text = tr("Компонентов без места по правилам: %1 (мала область или велики зазоры)").arg(now_.faults);
+      sign = QStyle::SP_MessageBoxWarning;
+    }
   } else if (open) {
     const Board& b = *doc_->board();
     using S = PlacementResult::Status;
@@ -182,9 +186,15 @@ void AutoplaceWindow::refresh() {
       case S::LockedInArea: text = tr("В области размещения зафиксированы все компоненты"); break;
       case S::AllLocked: text = tr("Все компоненты на плате зафиксированы"); break;
       case S::Ok:
-        if (!b.tracks.empty() || !b.vias.empty()) {
+        if (measured_ && rounds_ > 0 && now_.faults > 0) {
+          text = tr("Компонентов без места по правилам: %1 (мала область или велики зазоры)").arg(now_.faults);
+          sign = QStyle::SP_MessageBoxWarning;
+        } else if (!b.tracks.empty() || !b.vias.empty()) {
           text = tr("При запуске вся имеющаяся разводка будет удалена");
           sign = QStyle::SP_MessageBoxWarning;
+        } else if (measured_ && rounds_ > 0 && now_.length == before_.length && now_.crossings == before_.crossings) {
+          text = tr("Размещения лучше исходного не найдено");
+          sign = QStyle::SP_MessageBoxInformation;
         }
         break;
     }
@@ -238,7 +248,7 @@ void AutoplaceWindow::computeArea() {
   const Board& b = *doc_->board();
   BBox box;
   for (int c = 0; c < int(b.components.size()); ++c)
-    if (!b.components[size_t(c)].locked) box.add(b.componentExtent(c).box);
+    if (!b.components[size_t(c)].locked) box.add(componentBody(b, c));
   if (!box.valid()) {
     message_->setText(tr("Невозможно рассчитать область размещения, пока все компоненты зафиксированы"));
     icon_->setPixmap(style()->standardIcon(QStyle::SP_MessageBoxCritical).pixmap(16, 16));

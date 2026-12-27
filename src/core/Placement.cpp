@@ -435,7 +435,7 @@ PlacementMeasure measureOf(const Board& b, const Model& m, const Layout& l) {
       // (One within the other's outline, drawn as lines, touches nothing: the middles tell.)
       else if (!m.clear(c, l[size_t(c)], int(o), l[o]) && (e.box.contains(extent[o].box.center()) || extent[o].box.contains(e.box.center()))) bad[size_t(c)] = 1;
     }
-    if (!w.outline.empty())
+    if (!w.outline.empty() && !m.offBoard)
       if (auto g = w.componentEdgeGap(e); g && g->margin < -kTolerance) bad[size_t(c)] = 1;
     for (const Keepout& k : w.keepouts) {
       if (k.role != Keepout::Role::Place) continue;
@@ -468,7 +468,18 @@ BBox placementArea(const Board& b) {
   for (const Polyline& loop : b.outline)
     for (Vec2 p : loop) box.add(p);
   if (!box.valid())
-    for (int c = 0; c < int(b.components.size()); ++c) box.add(b.componentExtent(c).box);
+    for (int c = 0; c < int(b.components.size()); ++c) box.add(componentBody(b, c));
+  return box;
+}
+
+BBox componentBody(const Board& b, int c) {
+  BBox box = b.componentExtent(c).box;
+  const Component& k = b.components[size_t(c)];
+  auto on = [&](const Graphic& g, auto what) { return g.layer >= 0 && g.layer < LayerId(b.layers.size()) && what(b.layers[size_t(g.layer)]); };
+  if (r::any_of(k.graphics, [&](const Graphic& g) { return on(g, [](const Layer& l) { return l.placement; }); })) return box;
+  for (const Graphic& g : k.graphics)
+    if (on(g, [](const Layer& l) { return l.kind == LayerKind::Silk; }))
+      for (Vec2 p : g.path()) box.add(p);
   return box;
 }
 

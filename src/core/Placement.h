@@ -4,7 +4,7 @@
 // in two again and again with the components shared out between the halves, each iteration from the coordinates of the
 // one before, the best variant kept (TopoR's help; Бессонов, Кноп, Лячек, Изв. СПбГЭТУ «ЛЭТИ» 2014 № 1). Beyond
 // TopoR's: a chip goes with the two-pin parts that serve it, the components may turn by quarters, they keep the
-// rules' clearances, the board's edge and the placement keepouts, and the crossings of the connections count with
+// rules' clearances, the board's edge (in an area on the board) and the placement keepouts, and the crossings of the connections count with
 // their length (Zhang et al., Cypress, ISPD 2025: they tell a routable placement better than the density does).
 //
 // What moves: the components not locked, with a connected pad, whose middle is in the area. The rest stand as they
@@ -36,7 +36,7 @@ struct PlacementState {
 };
 
 struct PlacementOptions {
-  BBox area;           // not valid: placementArea()
+  BBox area;           // not valid: placementArea(); with nothing of the board in it, the edge does not count
   bool turn = true;    // by 90, 180, 270 degrees
   bool groups = true;  // the chips' two-pin parts stand at their chips
   double crossing = 4e6;  // a crossing is as bad as this much length, nm
@@ -59,6 +59,9 @@ struct PlacementResult {
 
 // The rectangle round the board's outline; without one, round all the components.
 BBox placementArea(const Board& b);
+// The box of the component: its outline on the layers told to count, or what is drawn of it on the silk screen; and
+// its pads.
+BBox componentBody(const Board& b, int c);
 // The components that would move, and why there are none.
 std::vector<int> placementMovable(const Board& b, const BBox& area, PlacementResult::Status* why = nullptr);
 PlacementMeasure measurePlacement(const Board& b, const BBox& area = {});

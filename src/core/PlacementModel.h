@@ -77,6 +77,7 @@ struct Model {
   std::vector<Net> nets;
   std::vector<Tie> ties;
   double haloScale = 1;
+  bool offBoard = false;  // the area has nothing of the board: its edge keeps nobody
   void setHaloScale(double s);
   double step = 1e5;       // the grid the components are put on
   double wire = 0, gap = 0;  // the usual width and clearance

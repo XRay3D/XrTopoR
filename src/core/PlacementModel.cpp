@@ -373,6 +373,12 @@ void Model::makeField() {
         for (const Side& s : edge_) d = std::min(d, distPointSegment(p, s.a, s.b));
         field_[size_t(j) * size_t(nx_ + 1) + size_t(i)] = float(board.onBoard(p) ? d : -d);
       }
+  // Components beside the board, an area round them: they are set out there, as TopoR does, to be moved on it whole.
+  if (!edge_.empty() && r::none_of(field_, [](float d) { return d > 0; })) {
+    offBoard = true;
+    edge_.clear();
+    r::fill(field_, std::numeric_limits<float>::max());
+  }
   freeSum_.assign(size_t(nx_ + 1) * size_t(ny_ + 1), 0);
   for (int j = 0; j < ny_; ++j)
     for (int i = 0; i < nx_; ++i) {

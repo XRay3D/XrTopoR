@@ -126,6 +126,10 @@ void BoardView::fitAll() {
   }
   for (auto& v : b.vias) bb.add(v.pos.v());
   for (auto& g : b.graphics) bb.add(g.bbox());
+  for (const Pad& p : b.pads) bb.add(p.shapeGeom().bbox());  // (those beside the board too)
+  for (const Component& c : b.components)
+    for (const Graphic& g : c.graphics) bb.add(g.bbox());
+  if (areaShown_ && area_.valid()) bb.add(area_);
   if (!bb.valid()) return;
   bb = bb.inflated(2 * kNmPerMm);
   setView(bb.center(), std::min(width() / bb.width(), height() / bb.height()));

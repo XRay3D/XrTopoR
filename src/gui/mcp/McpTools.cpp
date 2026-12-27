@@ -1205,7 +1205,7 @@ void Tools::addProcedureTools() {
                 "undo; another call goes on from there. Answers the length of the connections and their crossings before and "
                 "after, and the components with no place by the rules (faults). Waits up to wait_s seconds; else poll with job.",
                 schemaOf({{"seconds", "number", "How long to search, 1 to 3600 (default 20; a dense board gains from 60)"},
-                          {"area", "array<number>", "The area of placement [x1, y1, x2, y2], mm (default: the board); only the components in it move"},
+                          {"area", "array<number>", "The area of placement [x1, y1, x2, y2], mm (default: the board); only the components in it move; one wholly beside the board is set out there"},
                           {"bring_all", "boolean", "First bring the components that are outside the area into it (default false)"},
                           {"turn", "boolean", "Turn the components by 90, 180 and 270 degrees too (default true)"},
                           {"groups", "boolean", "Keep the decoupling capacitors and other two-pin parts at the pins of their chip (default true)"},

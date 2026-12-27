@@ -2596,6 +2596,66 @@ TEST(Gui, AutoplaceRunsStopsAndIsUndone) {
   EXPECT_EQ(run->text(), QString("Запустить"));
 }
 
+// The components beside the board, as an imported design has them: the area computed is round their bodies, the silk
+// screen's drawings too, and they are set out in it, on the picture as well. No room: it is told.
+TEST(Gui, AutoplaceBesideTheBoard) {
+  Fixture f("topor/Example_01/SingleLayer.fst");
+  for (int c = 0; c < int(f.b().components.size()); ++c)
+    f.doc.board()->moveComponent(c, f.b().components[size_t(c)].pos - Point(mmToNm(32.6), mmToNm(10.2)));
+  f.doc.invalidate();
+  emit f.doc.boardChanged();
+  AutoplaceWindow w(&f.doc);
+  QObject::connect(&w, &AutoplaceWindow::areaChanged, &f.view, [&](const BBox& a) { f.view.showPlacementArea(a, true); });
+  w.show();
+  EXPECT_EQ(w.message(), QString("В области размещения нет ни одного компонента"));
+  w.computeArea();
+  const BBox area = w.area();
+  for (int c = 0; c < int(f.b().components.size()); ++c) EXPECT_TRUE(area.contains(componentBody(f.b(), c).center()));
+  // «Показать всё» shows them: the frame round them is in the picture, both its sides.
+  f.view.fitAll();
+  const QImage before = f.view.picture();
+  auto frame = [](const QImage& i, int x0, int x1) {
+    int n = 0;
+    for (int y = 0; y < i.height(); ++y)
+      for (int x = x0; x < x1; ++x)
+        if (const QColor c = i.pixelColor(x, y); c.red() > 230 && c.green() > 170 && c.blue() < 80) ++n;
+    return n;
+  };
+  EXPECT_GT(frame(before, 0, before.width() / 8), 100);
+  EXPECT_GT(frame(before, before.width() / 8, before.width()), 100);
+  QSignalSpy done(&w, &AutoplaceWindow::finished);
+  ASSERT_TRUE(w.start(1.0));
+  ASSERT_TRUE(done.wait(60000));
+  EXPECT_EQ(w.now().faults, 0);
+  EXPECT_LT(w.now().length, 0.8 * w.before().length);
+  const QImage after = f.view.picture();
+  EXPECT_FALSE(before == after);
+  if (const char* dir = std::getenv("XR_SHOT_DIR")) before.save(QString(dir) + "/beside0.png"), after.save(QString(dir) + "/beside1.png"), w.grab().save(QString(dir) + "/beside2.png");
+  // A strip of the board in the area: they are to stand on it, and there is no room.
+  ASSERT_LT(area.maxX, placementArea(f.b()).minX);
+  BBox strip = area;
+  strip.maxX = placementArea(f.b()).minX + 1e6;
+  w.setArea(strip);
+  done.clear();
+  ASSERT_TRUE(w.start(0.3));
+  ASSERT_TRUE(done.wait(60000));
+  EXPECT_GT(w.now().faults, 0);
+  EXPECT_TRUE(w.message().contains("без места по правилам")) << w.message().toStdString();
+}
+
+// The ring of the example is as good as it gets by the rules of the edge: it stays, and that is told.
+TEST(Gui, AutoplaceTellsThereIsNoBetter) {
+  Fixture f("topor/Example_01/SingleLayer.fst");
+  AutoplaceWindow w(&f.doc);
+  w.show();
+  const auto was = f.b().components;
+  QSignalSpy done(&w, &AutoplaceWindow::finished);
+  ASSERT_TRUE(w.start(0.5));
+  ASSERT_TRUE(done.wait(60000));
+  if (f.b().components == was) EXPECT_EQ(w.message(), QString("Размещения лучше исходного не найдено"));
+  else EXPECT_TRUE(w.now().length != w.before().length || w.now().crossings != w.before().crossings);
+}
+
 // Why it does not start, as TopoR says it; the auxiliary operations.
 TEST(Gui, AutoplaceSaysWhyNot) {
   Fixture f("tt.kicad_pcb");

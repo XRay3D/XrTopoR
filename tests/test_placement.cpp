@@ -228,6 +228,25 @@ TEST(Placement, StopsWhenCancelledAndTellsProgress) {
   EXPECT_EQ(r.best.measure.length, last);
 }
 
+// The components beside the board, the area round them: set out there (nothing was found for them: the edge kept them
+// all off). An area on the board keeps the edge.
+TEST(Placement, AnAreaBesideTheBoardIsSetOutToo) {
+  Bed t;
+  t.heap(mm(-60, 20));
+  PlacementOptions o;
+  o.area.add(mm(-80, 0)), o.area.add(mm(-30, 40));
+  o.rounds = 2;
+  const auto r = placeComponents(t.b, o);
+  EXPECT_EQ(r.status, PlacementResult::Status::Ok);
+  EXPECT_GT(r.before.faults, 0);
+  EXPECT_EQ(r.best.measure.faults, 0);
+  applyPlacement(t.b, r.best.poses);
+  for (int c = 0; c < int(t.b.components.size()); ++c) {
+    const BBox box = componentBody(t.b, c);
+    EXPECT_TRUE(o.area.contains(Vec2{box.minX, box.minY}) && o.area.contains(Vec2{box.maxX, box.maxY})) << c;
+  }
+}
+
 TEST(Placement, BringsTheComponentsIntoTheArea) {
   Bed t;
   for (int i = 0; i < 6; ++i) t.part("R" + std::to_string(i), mm(80 + i, -10), 3.2, 1.6, {"A", "B"});
