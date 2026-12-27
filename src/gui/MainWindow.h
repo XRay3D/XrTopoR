@@ -30,6 +30,7 @@ class Tools;
 
 namespace xr::gui {
 
+class AutoplaceWindow;
 class AutorouteWindow;
 class DisplayPanel;
 class ModeBar;
@@ -47,6 +48,9 @@ class MainWindow : public QMainWindow {
   bool openLastFile();  // the project or design opened in the previous session, if any
   Project* project() { return project_ ? &*project_ : nullptr; }
   AutorouteWindow* autorouteWindow();  // F11, created on first use
+  AutoplaceWindow* autoplaceWindow();  // F12, the same
+  void autoplace();
+  void placingChanged();  // its window opened, closed, runs or stopped: what may be used meanwhile
   // Takes over an installed TopoR's settings (hotkeys, panels, recent projects, start-up).
   bool importToporSettings(const QString& cfg, bool interactive = true);
   Commands* commands() const { return cmds_; }
@@ -154,6 +158,7 @@ class MainWindow : public QMainWindow {
   std::optional<Project> project_;
   DisplayPanel* display_ = nullptr;
   AutorouteWindow* autoroute_ = nullptr;
+  AutoplaceWindow* autoplace_ = nullptr;
   QLabel* stMain_ = nullptr;
   QLabel* stHint_ = nullptr;
   QLabel* stXY_ = nullptr;

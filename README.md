@@ -49,6 +49,7 @@ xrtopor-cli fill     board.fst -o out.fst                    # залить об
 xrtopor-cli flexfix  board.fst -o out.fst --nets a,b [--off] # гибкая фиксация цепей
 xrtopor-cli report   board.fst [--bom out.csv]               # длины по слоям и цепям, переходы, BOM
 xrtopor-cli import-ses board.dsn routes.ses -o out.dsn
+xrtopor-cli place    board.fst -o out.fst [--seconds 30] [--area x1,y1,x2,y2] [--no-turn] [--no-groups] # F12
 xrtopor-cli gerber   board.kicad_pcb outdir/
 xrtopor-cli svg      board.kicad_pcb out.svg
 ```
@@ -82,6 +83,7 @@ xrtopor-cli svg      board.kicad_pcb out.svg
 | `F8` | Freestyle: перемещение с раздвиганием |
 | `F9` | DRC |
 | `F11` | автотрассировка (варианты, в фоне) |
+| `F12` | авторазмещение компонентов |
 | `Ctrl+Z` / `Ctrl+Y` | отмена / повтор |
 | колесо / средняя или правая кнопка с перемещением | масштаб / панорамирование |
 
@@ -108,6 +110,10 @@ xrtopor-cli svg      board.kicad_pcb out.svg
 - **Автотрассировка F11** (`src/router/topo`): A* по состояниям триангуляции с проверкой планарности, негоциация
   перегрузок рёбер (PathFinder), rip-up & reroute, шины, затем реализация, DRC, F7 и F6. Ищет варианты, пока не
   остановлена; лучший открывается в редакторе, любой — добавляется в проект.
+- **Авторазмещение F12** (`src/core/Placement`): компоненты сводятся силами связей и разводятся делением области
+  пополам, как в TopoR, затем отжиг ищет расстановку с короткими и мало пересекающимися связями. Учитывает контур,
+  вырезы, запреты размещения и зазоры правил, поворачивает на 90°, ставит обвязку у выводов своей микросхемы. Идёт,
+  пока не остановлено; лучшее найденное видно на плате.
 
 ## MCP-сервер (для ИИ-агентов)
 
@@ -129,7 +135,7 @@ xrtopor --mcp-stdio board.fst    # JSON-RPC построчно на stdin/stdout
 - чтение: `nets`, `net`, `components`, `component`, `ratsnest`, `region`, `rules`, `log`;
 - разводка: `route` (связь по топологической модели, как инструмент «Прокладка»), `add_track`, `add_via`, `delete`,
   `unroute`, `move_component`, `fix`, `flex_fix`, `swap` (переназначение контактов и вентилей);
-- процедуры: `fanouts` («Расставить фанауты»), `autoroute` (F11), `autoroute_variants`, `autoroute_open`, `reshape`
+- процедуры: `autoplace` (F12), `fanouts` («Расставить фанауты»), `autoroute` (F11), `autoroute_variants`, `autoroute_open`, `reshape`
   (F5), `refine` (F6), `optimize` (F7), `drc`, `job`, `remove_excess_vias`, `remove_single_pin_nets`, `teardrops`;
 - скоростные сигналы: `delays` (сигналы, правила выравнивания, нарушения с советами), `serpents`, `serpent`,
   `serpents_auto` («Создать змейки»), `diff_pairs` (застёгнутые пары: список, восстановить, застегнуть, расстегнуть);

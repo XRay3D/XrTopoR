@@ -66,6 +66,7 @@
 #include "gui/Commands.h"
 #include "router/topo/ModelTools.h"
 #include "gui/Document.h"
+#include "gui/AutoplaceWindow.h"
 #include "gui/AutorouteWindow.h"
 #include "gui/EcoDialog.h"
 #include "gui/WiresToCopperDialog.h"
@@ -2550,6 +2551,148 @@ TEST(Gui, AutorouteVariants) {
   EXPECT_TRUE(f.doc.connectivity().ratsnest.empty());
   f.doc.undoStack()->undo();
   EXPECT_FALSE(f.doc.connectivity().ratsnest.empty());
+}
+
+// «Автоматическое размещение»: runs until stopped, the best placement on the board all the while, one step of undo
+// with the routing it took off; continued from where it is.
+TEST(Gui, AutoplaceRunsStopsAndIsUndone) {
+  Fixture f("tt.kicad_pcb");
+  AutoplaceWindow w(&f.doc);
+  EXPECT_EQ(w.windowTitle(), QString("Автоматическое размещение"));
+  w.show();
+  auto* run = w.findChild<QPushButton*>("run");
+  EXPECT_EQ(run->text(), QString("Запустить"));
+  EXPECT_EQ(w.message(), QString("При запуске вся имеющаяся разводка будет удалена"));
+  EXPECT_TRUE(w.area().valid());
+  const Board was = f.b();
+  const int steps = f.doc.undoStack()->count();
+  QSignalSpy placed(&w, &AutoplaceWindow::placed), done(&w, &AutoplaceWindow::finished);
+  run->click();
+  ASSERT_TRUE(w.running());
+  EXPECT_EQ(run->text(), QString("Остановить"));
+  EXPECT_EQ(w.message(), QString("Автоматическое размещение будет продолжаться, пока не будет остановлено"));
+  EXPECT_TRUE(f.b().tracks.empty() && f.b().vias.empty());
+  ASSERT_TRUE(placed.wait(60000));
+  EXPECT_FALSE(f.b().components == was.components);  // (shown as it goes)
+  run->click();
+  if (done.isEmpty()) ASSERT_TRUE(done.wait(60000));
+  EXPECT_FALSE(w.running());
+  EXPECT_EQ(run->text(), QString("Продолжить"));
+  EXPECT_LT(w.now().length, w.before().length);
+  EXPECT_EQ(w.now().faults, 0);
+  EXPECT_TRUE(w.findChild<QLabel*>("length")->text().contains("−"));
+  if (const char* dir = std::getenv("XR_SHOT_DIR")) w.grab().save(QString(dir) + "/autoplace.png"), f.view.picture().save(QString(dir) + "/autoplaced.png");
+  EXPECT_EQ(f.doc.undoStack()->count(), steps + 1);
+  // Continued: no worse, and its own step.
+  const double length = w.before().length;
+  const auto then = w.now();
+  ASSERT_TRUE(w.start(0.2));
+  ASSERT_TRUE(done.wait(60000));
+  EXPECT_EQ(w.before().length, length);
+  EXPECT_LE(w.now().length + 4e6 * w.now().crossings, (then.length + 4e6 * then.crossings) * 1.05);
+  while (f.doc.undoStack()->count() && f.doc.undoStack()->index() > steps) f.doc.undoStack()->undo();
+  EXPECT_TRUE(f.b().components == was.components && f.b().pads == was.pads && f.b().texts == was.texts);
+  EXPECT_EQ(f.b().tracks.size(), was.tracks.size());
+  EXPECT_EQ(run->text(), QString("Запустить"));
+}
+
+// Why it does not start, as TopoR says it; the auxiliary operations.
+TEST(Gui, AutoplaceSaysWhyNot) {
+  Fixture f("tt.kicad_pcb");
+  AutoplaceWindow w(&f.doc);
+  w.show();
+  auto* run = w.findChild<QPushButton*>("run");
+  const BBox board = w.area();
+  BBox far;
+  far.add(Vec2{board.maxX + 1e7, board.minY}), far.add(Vec2{board.maxX + 2e8, board.maxY + 1e8});
+  w.setArea(far);
+  EXPECT_EQ(w.message(), QString("В области размещения нет ни одного компонента"));
+  EXPECT_FALSE(run->isEnabled());
+  EXPECT_FALSE(w.start());
+  BBox half = board;
+  half.minX = board.center().x;
+  w.setArea(half);
+  w.bringAll();
+  EXPECT_TRUE(run->isEnabled());
+  for (int c = 0; c < int(f.b().components.size()); ++c) EXPECT_TRUE(half.contains(f.b().componentExtent(c).box.center())) << c;
+  f.doc.undoStack()->undo();
+  w.computeArea();
+  EXPECT_TRUE(run->isEnabled());
+  EXPECT_NEAR(w.area().width(), 100e6, 20e6);
+  w.removeRouting();
+  EXPECT_TRUE(f.b().tracks.empty());
+  EXPECT_TRUE(w.message().isEmpty()) << w.message().toStdString();
+  w.removePours();
+  EXPECT_TRUE(f.b().zones[0].filled.empty());
+  for (Component& c : f.doc.board()->components) c.locked = true;
+  w.setArea(board);
+  EXPECT_EQ(w.message(), QString("Все компоненты на плате зафиксированы"));
+  w.computeArea();
+  EXPECT_TRUE(w.message().contains("пока все компоненты зафиксированы"));
+}
+
+// The area on the board: moved by its inside, stretched by a handle, drawn anew from the outside.
+TEST(Gui, AutoplaceAreaIsDragged) {
+  Fixture f("tt.kicad_pcb");
+  BBox a;
+  const BBox board = placementArea(f.b());
+  a.add(Vec2{board.minX + 2e7, board.minY + 2e7}), a.add(Vec2{board.minX + 6e7, board.minY + 5e7});
+  f.look(a.center(), 120);
+  f.view.showPlacementArea(a, true);
+  BBox now = a;
+  int told = 0;
+  QObject::connect(&f.view, &BoardView::placementAreaChanged, &f.view, [&](const BBox& b) { now = b, ++told; });
+  const double tol = 3 / f.scale;
+  f.drag(f.at(a.center() + Vec2{5e6, 5e6}), f.at(a.center() + Vec2{15e6, 5e6}));
+  EXPECT_NEAR(now.minX, a.minX + 1e7, tol);
+  EXPECT_NEAR(now.maxX, a.maxX + 1e7, tol);
+  EXPECT_NEAR(now.minY, a.minY, tol);
+  const BBox moved = now;
+  f.drag(f.at({now.maxX, now.maxY}), f.at({now.maxX + 5e6, now.maxY - 4e6}));
+  EXPECT_NEAR(now.maxX, moved.maxX + 5e6, tol);
+  EXPECT_NEAR(now.maxY, moved.maxY - 4e6, tol);
+  EXPECT_NEAR(now.minX, moved.minX, tol);
+  const Vec2 out{now.minX - 2e7, now.minY - 1e7};
+  f.drag(f.at(out), f.at(out + Vec2{1e7, 5e6}));
+  EXPECT_NEAR(now.minX, out.x, tol);
+  EXPECT_NEAR(now.maxY, out.y + 5e6, tol);
+  EXPECT_EQ(told, 3);
+  EXPECT_TRUE(f.doc.selectedComponents().empty());
+  QTest::mouseClick(&f.view, Qt::LeftButton, {}, f.at(board.center()));  // a click is no rectangle
+  EXPECT_EQ(told, 3);
+  f.view.hidePlacementArea();
+  EXPECT_FALSE(f.view.showsPlacementArea());
+}
+
+// While the window is open the tools of editing are off but the ruler; while it runs, all but the view, the help,
+// the summary and closing.
+TEST(Gui, AutoplaceTurnsTheEditorOff) {
+  app();
+  MainWindow w;
+  ASSERT_TRUE(w.openFile(QString::fromStdString(data("tt.kicad_pcb"))));
+  auto on = [&](const char* id) { return (*w.commands())[id]->isEnabled(); };
+  (*w.commands())["Accel_PT"]->trigger();
+  AutoplaceWindow* ap = w.autoplaceWindow();
+  EXPECT_TRUE(ap->isVisible());
+  for (const char* id : {"Accel_TO", "Accel_RecalcWires", "Accel_RouteMode", "Accel_InsertText", "Accel_Delete", "Cmd_Fanout"}) EXPECT_FALSE(on(id)) << id;
+  for (const char* id : {"Accel_Measure", "Accel_ZoomAll", "Accel_FileSave", "Cmd_Summary"}) EXPECT_TRUE(on(id)) << id;
+  QSignalSpy done(ap, &AutoplaceWindow::finished);
+  ASSERT_TRUE(ap->start(0.3));
+  for (const char* id : {"Accel_Measure", "Accel_FileSave", "Accel_TO"}) EXPECT_FALSE(on(id)) << id;
+  for (const char* id : {"Accel_ZoomAll", "Cmd_Summary", "Cmd_CloseProject"}) EXPECT_TRUE(on(id)) << id;
+  EXPECT_FALSE(w.busy().isEmpty());
+  ASSERT_TRUE(done.wait(60000));
+  EXPECT_TRUE(w.busy().isEmpty());
+  ap->reject();
+  EXPECT_FALSE(ap->isVisible());
+  for (const char* id : {"Accel_TO", "Accel_RouteMode", "Accel_Measure"}) EXPECT_TRUE(on(id)) << id;
+  // Closed as it runs: what it has found stays, one edit.
+  ap->show();
+  ASSERT_TRUE(ap->start());
+  ap->finishNow();
+  EXPECT_FALSE(ap->running());
+  EXPECT_FALSE(w.document()->undoStack()->isClean());
+  w.document()->undoStack()->setClean();
 }
 
 // «Показывать процесс трассировки»: what the router has laid is shown in place of the board's routing while it
@@ -5487,6 +5630,47 @@ TEST(Mcp, RoutingTools) {
   // A command that opens a dialog is refused: the call would wait for someone to close it.
   mcpCall(s, "command", {{"id", "Accel_DRC"}}, &error);
   EXPECT_TRUE(error);
+}
+
+// F12 for an agent: the area and the time given, the numbers before and after, one step of undo, the window not left
+// open; what cannot start says why.
+TEST(Mcp, Autoplace) {
+  app();
+  QTemporaryDir dir;
+  const QString file = dir.filePath("tt.kicad_pcb");
+  ASSERT_TRUE(QFile::copy(QString::fromStdString(data("tt.kicad_pcb")), file));
+  MainWindow w;
+  mcp::Server* s = w.mcpServer();
+  bool error = false;
+  mcpCall(s, "open", {{"path", file}}, &error);
+  ASSERT_FALSE(error);
+  const Board was = *w.document()->board();
+  auto refused = [&](const QJsonObject& args) {
+    bool err = false;
+    return !mcpCall(s, "autoplace", args, &err)["text"].toString().isEmpty() && err;
+  };
+  EXPECT_TRUE(refused({{"seconds", 0}}));
+  EXPECT_TRUE(refused({{"area", QJsonArray{1, 2, 3}}}));
+  EXPECT_TRUE(refused({{"area", QJsonArray{1, 2, 1, 2}}}));
+  EXPECT_TRUE(refused({{"area", QJsonArray{900, 900, 950, 950}}}));  // (no component there)
+  EXPECT_FALSE(w.autoplaceWindow()->isVisible());
+  EXPECT_FALSE(mcpCall(s, "job")["running"].toBool());
+  EXPECT_TRUE(w.document()->board()->components == was.components && w.document()->board()->tracks == was.tracks);
+  const int steps = w.document()->undoStack()->count();
+  const QJsonObject r = mcpCall(s, "autoplace", {{"seconds", 2}}, &error);
+  ASSERT_FALSE(error) << r["text"].toString().toStdString();
+  EXPECT_FALSE(r["running"].toBool());
+  EXPECT_LT(r["after"].toObject()["length_mm"].toDouble(1e9), r["before"].toObject()["length_mm"].toDouble());
+  EXPECT_EQ(r["after"].toObject()["faults"].toInt(-1), 0);
+  EXPECT_FALSE(w.autoplaceWindow()->isVisible());
+  EXPECT_EQ(w.document()->undoStack()->count(), steps + 1);
+  // Not waited for: its state, no edits meanwhile, stopped through `job`.
+  EXPECT_TRUE(mcpCall(s, "autoplace", {{"seconds", 600}, {"wait_s", 0}})["running"].toBool());
+  mcpCall(s, "unroute", {}, &error);
+  EXPECT_TRUE(error);
+  EXPECT_FALSE(mcpCall(s, "job", {{"stop", true}})["running"].toBool());
+  mcpCall(s, "undo", {{"steps", 2}});
+  EXPECT_TRUE(w.document()->board()->components == was.components && w.document()->board()->tracks == was.tracks);
 }
 
 // Arguments an agent gets wrong are refused, the board untouched: points that are not [x, y] of numbers, widths of

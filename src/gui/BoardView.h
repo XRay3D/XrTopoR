@@ -72,6 +72,12 @@ class BoardView : public QOpenGLWidget {
   // The autorouter's progress shown in place of the board's tracks and vias (null: the board's again).
   void setRouteSketch(std::shared_ptr<const topo::RouteSketch> sketch);
   bool showsRouteSketch() const { return sketch_ != nullptr; }
+  // The autoplacement's area, while its window is open: a rectangle the left button sets, moves by its edge or its
+  // inside and stretches by its handles (`editable`); nothing else of the board is picked meanwhile. Not valid:
+  // none set yet.
+  void showPlacementArea(const BBox& area, bool editable);
+  void hidePlacementArea();
+  bool showsPlacementArea() const { return areaShown_; }
 
  public slots:
   void setMode(Mode m);
@@ -162,6 +168,7 @@ class BoardView : public QOpenGLWidget {
   void viewChanged();  // ratsnest / only-active-layer toggles
   void contextMenuRequested(QPoint globalPos);  // right click (the object under it is selected first)
   void measured(const QString& text);
+  void placementAreaChanged(const xr::BBox& area);  // by the mouse
 
  protected:
   void initializeGL() override;
@@ -276,6 +283,16 @@ class BoardView : public QOpenGLWidget {
   Vec2 snappedOnLine(Vec2 p, Vec2 dir) const;
   std::optional<Track> makeSegment(Vec2 from, Vec2 to) const;  // honours angle mode (arc)
   double rubberMargin(const Track& t) const;
+
+  // The placement area: which sides the cursor takes at a point (1 left, 2 top, 4 right, 8 bottom; all: it moves).
+  int areaSidesAt(QPointF screen) const;
+  void areaDrag(Vec2 to);
+  void drawPlacementArea(QPainter& p);
+  bool areaShown_ = false, areaEditable_ = false;
+  BBox area_;
+  int areaSides_ = 0;  // being dragged; 0: no drag
+  Vec2 areaFrom_;      // of the drag
+  BBox areaWas_, areaKept_;  // the rectangle dragged from, the one there was before
 
   Document* doc_;
   Mode mode_ = Mode::Select;

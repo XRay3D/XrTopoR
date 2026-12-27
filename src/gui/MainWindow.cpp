@@ -38,6 +38,7 @@
 #include "core/ZoneFill.h"
 #include "gui/AboutDialog.h"
 #include "gui/AppSettings.h"
+#include "gui/AutoplaceWindow.h"
 #include "gui/AutorouteWindow.h"
 #include "gui/mcp/McpServer.h"
 #include "gui/mcp/McpTools.h"
@@ -379,6 +380,7 @@ void MainWindow::bindCommands() {
 
   // Трассировка
   c.bind("Accel_TO", [this] { autoroute(); });
+  c.bind("Accel_PT", [this] { autoplace(); });
   c.bind("Cmd_RouteWire", [this] {
     view_->setRoutePair(false);
     view_->setMode(Mode::Route);
@@ -998,6 +1000,7 @@ void MainWindow::updateTitle() {
 // ---------------------------------------------------------------- files
 
 bool MainWindow::maybeSave() {
+  if (autoplace_) autoplace_->finishNow();  // (what it has found is on the board, as one edit)
   if (view_->isDragging()) view_->cancelTool();  // (as undo: what is being dragged or pasted is dropped)
   if (!doc_->hasBoard() || doc_->undoStack()->isClean()) return true;
   auto r = QMessageBox::question(this, tr("Сохранение"),
@@ -1662,6 +1665,57 @@ void MainWindow::autoroute() {
   w->show();
   w->raise();
   w->activateWindow();
+}
+
+// F12. While its window is open the editor's tools and automatic procedures are off but the ruler, as in TopoR; while
+// it runs, everything but the view, the help, the summary and closing.
+AutoplaceWindow* MainWindow::autoplaceWindow() {
+  if (autoplace_) return autoplace_;
+  autoplace_ = new AutoplaceWindow(doc_, this);
+  autoplace_->setGate([this](std::shared_ptr<std::atomic<bool>> cancel, QFutureWatcherBase* watcher) {
+    if (!beginProcedure(tr("Автоматическое размещение"), std::move(cancel))) return false;
+    procedureRuns(watcher);
+    return true;
+  });
+  connect(autoplace_, &AutoplaceWindow::shown, this, &MainWindow::placingChanged);
+  connect(autoplace_, &AutoplaceWindow::runningChanged, this, [this](bool on) {
+    if (!on) proc_.reset();  // (its result is on the board already: the board changed under it by itself alone)
+    placingChanged();
+  });
+  connect(autoplace_, &AutoplaceWindow::areaChanged, this, &MainWindow::placingChanged);
+  connect(autoplace_, &AutoplaceWindow::status, this, [this](const QString& s) { showHint(s); });
+  connect(view_, &BoardView::placementAreaChanged, autoplace_, &AutoplaceWindow::setArea);
+  return autoplace_;
+}
+
+void MainWindow::autoplace() {
+  if (!doc_->hasBoard()) return;
+  AutoplaceWindow* w = autoplaceWindow();
+  w->show();
+  w->raise();
+  w->activateWindow();
+}
+
+void MainWindow::placingChanged() {
+  const bool open = autoplace_->isVisible(), running = autoplace_->running();
+  if (open || running) view_->showPlacementArea(autoplace_->area(), !running);
+  else view_->hidePlacementArea();
+  for (QDockWidget* d : findChildren<QDockWidget*>())
+    if (d->widget() && d->objectName() != "display_control") d->widget()->setEnabled(!running);
+  if (autoroute_) autoroute_->setEnabled(!open && !running);
+  if (!open && !running) {
+    cmds_->setAllowed({});
+    return;
+  }
+  cmds_->setAllowed([this, running](const QString& id) {
+    static const QStringList kAlways{"Accel_PT",   "Accel_Zoom",       "Accel_Toggle",         "Accel_View",    "Accel_SetActiveLayer", "Accel_ColorScheme_", "Accel_VisibilityScheme_",
+                                     "Accel_Prev", "Accel_Next",       "Accel_Help",           "Cmd_Features",  "Cmd_HotkeysHelp",      "Cmd_HomePage",       "Cmd_About",
+                                     "Cmd_Summary", "Cmd_CloseProject", "Cmd_Exit"};
+    static const QStringList kStopped{"Accel_File",  "Cmd_NewProject", "Cmd_Open",   "Cmd_SaveAs",   "Cmd_Import", "Cmd_Export", "Cmd_Gerber",       "Cmd_Drill",
+                                      "Accel_Print", "Accel_Undo",     "Accel_Redo", "Accel_Measure", "Cmd_Measure", "Cmd_Settings", "Accel_ShowDPE", "Cmd_MsgFilter"};
+    auto of = [&](const QStringList& ids) { return r::any_of(ids, [&](const QString& s) { return id.startsWith(s); }); };
+    return of(kAlways) || (!running && of(kStopped));
+  });
 }
 
 // F6. The whole board is re-laid on the topological model (the wires led by cheaper paths over the

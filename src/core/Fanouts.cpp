@@ -13,14 +13,6 @@
 
 namespace xr {
 
-namespace {
-
-constexpr double kJoin = 2.0;  // nm: ends that meet
-
-LayerId layerOf(const Pad& p) { return LayerId(std::countr_zero(p.copper)); }
-bool planar(const Pad& p) { return p.drill == 0 && std::popcount(p.copper) == 1; }
-
-// The nets of the plane layers, and those assigned to a plane layer.
 std::vector<char> planeNets(const Board& b) {
   std::vector<char> out(b.nets.size(), 0);
   LayerMask planes = 0;
@@ -33,6 +25,13 @@ std::vector<char> planeNets(const Board& b) {
     if (b.assignedLayers(n) & planes) out[size_t(n)] = 1;
   return out;
 }
+
+namespace {
+
+constexpr double kJoin = 2.0;  // nm: ends that meet
+
+LayerId layerOf(const Pad& p) { return LayerId(std::countr_zero(p.copper)); }
+bool planar(const Pad& p) { return p.drill == 0 && std::popcount(p.copper) == 1; }
 
 // What is on the board and what is being placed, asked whether a via or a track fits.
 struct Room {

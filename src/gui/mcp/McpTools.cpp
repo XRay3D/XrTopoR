@@ -26,6 +26,7 @@
 #include "core/Fanouts.h"
 #include "core/Edit.h"
 #include "drc/Drc.h"
+#include "gui/AutoplaceWindow.h"
 #include "gui/AutorouteWindow.h"
 #include "gui/BoardView.h"
 #include "gui/Commands.h"
@@ -65,7 +66,7 @@ const QStringList kBlocked{"Cmd_NewProject",   "Accel_FileOpen",  "Cmd_ImportDes
                            "Cmd_EditSettings", "Cmd_PadConnect",  "Cmd_MsgFilter",     "Accel_Duplicate"};
 // The procedures that run in the background: the tools refine and optimize start them and wait for them.
 const QStringList kProcedures{"Accel_RefineWires", "Cmd_RefineLayers", "Cmd_RefineSame", "Accel_AutoStart", "Cmd_MoveVias",
-                              "Cmd_MoveViasRefine", "Cmd_MoveCompsVias", "Accel_TO"};
+                              "Cmd_MoveViasRefine", "Cmd_MoveCompsVias", "Accel_TO", "Accel_PT"};
 
 
 // The numbers an agent gives, in mm: coordinates within 1 m of the origin (the view draws in 32-bit nanometres from
@@ -124,7 +125,8 @@ QString Tools::instructions() {
       "edits). Copper areas, keepouts, serpents and the zipped sections of differential pairs go by their numbers in "
       "their lists (zones, keepouts, serpents, diff_pairs): those behind a deleted one move down — list again before "
       "an edit.\n"
-      "Typical routing: info -> on a board with BGAs or plane layers fanouts -> ratsnest / nets(unrouted_only) -> "
+      "A board not placed yet: autoplace (it takes the routing off), move_component for what must stand elsewhere, fix "
+      "for what must stay. Typical routing: info -> on a board with BGAs or plane layers fanouts -> ratsnest / nets(unrouted_only) -> "
       "autoroute (variants, then the best opens) -> drc -> screenshot of the problem spots -> route / delete / "
       "move_component -> reshape (F5), refine (F6), optimize (F7) -> drc -> remove_excess_vias, teardrops -> save. "
       "Procedures run one at a time; a call waits up to wait_s seconds and else returns the state: poll with job.\n"
@@ -183,6 +185,10 @@ QJsonObject Tools::jobState() const {
     o["percent"] = w_->autoroute_->progress_->value();
     o["variants"] = int(w_->autoroute_->variants().size());
   }
+  if (job_.name == "autoplace" && w_->autoplace_) {
+    o["length_mm"] = mm(w_->autoplace_->now().length);
+    o["crossings"] = w_->autoplace_->now().crossings;
+  }
   return o;
 }
 
@@ -227,7 +233,7 @@ Tools::Tools(MainWindow* w, Server* server) : QObject(server), w_(w), server_(se
   addViewTools();
   // F6 and F7 say when they are done (a chain of them: when the last one is).
   connect(w_, &MainWindow::procedureFinished, this, [this](const QString& title, const QString& summary, bool more) {
-    if (!job_.running || job_.name == "autoroute") return;
+    if (!job_.running || job_.name == "autoroute" || job_.name == "autoplace") return;
     job_.summary << title + ": " + summary;
     if (!more) finishJob();
   });
@@ -1192,6 +1198,67 @@ void Tools::addEditTools() {
 }
 
 void Tools::addProcedureTools() {
+  addEdit({"autoplace",
+                "Automatic placement (F12): the components that are not locked go where their connections are shorter and "
+                "cross less, by the rules' gaps, the board's edge and the keepouts of placement. All the routing and the "
+                "pours are taken off first; the sides stay. The best placement found is on the board when done, one step of "
+                "undo; another call goes on from there. Answers the length of the connections and their crossings before and "
+                "after, and the components with no place by the rules (faults). Waits up to wait_s seconds; else poll with job.",
+                schemaOf({{"seconds", "number", "How long to search, 1 to 3600 (default 20; a dense board gains from 60)"},
+                          {"area", "array<number>", "The area of placement [x1, y1, x2, y2], mm (default: the board); only the components in it move"},
+                          {"bring_all", "boolean", "First bring the components that are outside the area into it (default false)"},
+                          {"turn", "boolean", "Turn the components by 90, 180 and 270 degrees too (default true)"},
+                          {"groups", "boolean", "Keep the decoupling capacitors and other two-pin parts at the pins of their chip (default true)"},
+                          {"wait_s", "integer", "Seconds to wait for the result (default: seconds + 60)"}}),
+                [this](const QJsonObject& a, Reply reply) {
+                  NEED_BOARD;
+                  if (w_->autoroute_ && w_->autoroute_->running()) {
+                    reply(Result::fail("Busy: the autorouter's window is searching (job(stop=true) or stop it there first)"));
+                    return;
+                  }
+                  const auto seconds = mmArg(a, "seconds", 20, 1, 3600);
+                  if (!seconds) {
+                    reply(Result::fail("seconds: a number in [1, 3600]"));
+                    return;
+                  }
+                  BBox area = placementArea(b);
+                  if (a.contains("area")) {
+                    const QJsonArray r = a.value("area").toArray();
+                    const auto p = pointOf(QJsonArray{r.at(0), r.at(1)}), q = pointOf(QJsonArray{r.at(2), r.at(3)});
+                    area = {};
+                    if (r.size() == 4 && p && q) area.add(*p), area.add(*q);
+                    if (!area.valid() || area.width() <= 0 || area.height() <= 0) {
+                      reply(Result::fail("area: [x1, y1, x2, y2] in mm, not empty"));
+                      return;
+                    }
+                  }
+                  if (!startJob("autoplace", reply)) return;
+                  AutoplaceWindow* ap = w_->autoplaceWindow();
+                  const bool wasOpen = ap->isVisible();
+                  ap->show();
+                  ap->raise();
+                  ap->setArea(area);
+                  ap->setOptions(!a.contains("turn") || a.value("turn").toBool(), !a.contains("groups") || a.value("groups").toBool());
+                  if (a.value("bring_all").toBool()) ap->bringAll();
+                  job_.links.push_back(connect(ap, &AutoplaceWindow::finished, this, [this, ap, wasOpen] {
+                    auto numbers = [](const PlacementMeasure& m) {
+                      return QJsonObject{{"length_mm", mm(m.length)}, {"crossings", m.crossings}, {"faults", m.faults}};
+                    };
+                    const QJsonObject o{{"components", ap->movable()}, {"before", numbers(ap->before())}, {"after", numbers(ap->now())}};
+                    if (!wasOpen) ap->hide();  // (while it is open the editor's tools are off)
+                    finishJob(o);
+                  }));
+                  if (!ap->start(*seconds)) {
+                    const QString why = ap->message();
+                    if (!wasOpen) ap->hide();
+                    for (auto& l : job_.links) disconnect(l);
+                    job_ = {};
+                    reply(Result::fail(why.isEmpty() ? QString("The placement did not start") : why));
+                    return;
+                  }
+                  await(intArg(a, "wait_s", int(*seconds) + 60), reply);
+                }});
+
   addEdit({"autoroute",
                 "The autorouter (F11): searches routing variants, each from the board as it is, and opens the best one in "
                 "the editor (fewest violations + unrouted, then length + vias). The user sees the window and the progress. "
@@ -1454,8 +1521,8 @@ void Tools::addProcedureTools() {
                 }});
 
   server_->add({"job",
-                "The procedure running (autoroute, refine, optimize): waits up to wait_s seconds for it and answers its "
-                "result, or its state while it runs; stop=true stops it (the autorouter keeps the variants found).",
+                "The procedure running (autoplace, autoroute, refine, optimize): waits up to wait_s seconds for it and answers its "
+                "result, or its state while it runs; stop=true stops it (the autorouter keeps the variants found, the placement its best).",
                 schemaOf({{"wait_s", "integer", "Seconds to wait (default 0)"}, {"stop", "boolean", ""}}),
                 [this](const QJsonObject& a, Reply reply) {
                   if (a.value("stop").toBool() && job_.running) {
@@ -1609,7 +1676,7 @@ void Tools::addViewTools() {
                     return;
                   }
                   if (kProcedures.contains(id)) {
-                    reply(Result::fail(QString("%1 runs in the background; use the tools refine, optimize or autoroute (they wait for it)").arg(id)));
+                    reply(Result::fail(QString("%1 runs in the background; use the tools refine, optimize, autoroute or autoplace (they wait for it)").arg(id)));
                     return;
                   }
                   QAction* act = (*c)[id];

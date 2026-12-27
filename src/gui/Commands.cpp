@@ -322,7 +322,7 @@ QAction* Commands::operator[](const QString& id) const {
 QAction* Commands::bind(const QString& id, std::function<void()> fn, bool needsBoard) {
   QAction* a = (*this)[id];
   connect(a, &QAction::triggered, this, [this, id, fn = std::move(fn)] {
-    if (!gate_ || gate_(id)) fn();
+    if ((!allowed_ || allowed_(id)) && (!gate_ || gate_(id))) fn();
   });
   bound_[id] = true;
   needsBoard_[id] = needsBoard;
@@ -345,8 +345,18 @@ QAction* Commands::bind(const QString& id, std::function<void()> fn, bool needsB
 
 void Commands::setBoardOpen(bool open) {
   boardOpen_ = open;
+  refreshEnabled();
+}
+
+void Commands::setAllowed(std::function<bool(const QString& id)> allowed) {
+  allowed_ = std::move(allowed);
+  refreshEnabled();
+}
+
+void Commands::refreshEnabled() {
+  // (Of the commands that need no board some are enabled by their own rules — undo and redo —: those are the gate's.)
   for (auto it = bound_.cbegin(); it != bound_.cend(); ++it)
-    if (needsBoard_.value(it.key())) (*this)[it.key()]->setEnabled(open);
+    if (needsBoard_.value(it.key())) (*this)[it.key()]->setEnabled(boardOpen_ && (!allowed_ || allowed_(it.key())));
 }
 
 const CommandGroup* Commands::group(const QString& id) const {

@@ -25,6 +25,8 @@ add_library(xrcore STATIC
   core/Swap.cpp
   core/Serpents.cpp
   core/Fanouts.cpp
+  core/Placement.cpp
+  core/PlacementModel.cpp
   core/ZoneFill.cpp
   io/sexpr/SExpr.cpp
 )
@@ -100,6 +102,7 @@ if(XR_BUILD_GUI)
     gui/UpdateCheck.cpp
     gui/AppSettings.cpp
     gui/AutorouteWindow.cpp
+    gui/AutoplaceWindow.cpp
     gui/BoardPick.cpp
     gui/BoardRoute.cpp
     gui/BoardScene.cpp

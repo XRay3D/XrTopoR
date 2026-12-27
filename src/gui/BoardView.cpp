@@ -289,6 +289,7 @@ BBox BoardView::viewBox(double marginPx) const {
 }
 
 void BoardView::drawTools(QPainter& p) {
+  if (areaShown_) drawPlacementArea(p);
   if (mode_ == Mode::Draw) drawDrawing(p);
   if (mode_ == Mode::Swap) drawSwap(p);
   if (mode_ == Mode::Via && viaStart_) {
@@ -447,6 +448,70 @@ void BoardView::setRouteSketch(std::shared_ptr<const topo::RouteSketch> sketch) 
   refresh();
 }
 
+// ---------------------------------------------------------------- the autoplacement's area
+
+void BoardView::showPlacementArea(const BBox& area, bool editable) {
+  if (!areaShown_) {
+    cancelTool();
+    setMode(Mode::Select);
+    doc_->clearSelection();
+  }
+  areaShown_ = true;
+  areaEditable_ = editable;
+  areaSides_ = 0;
+  area_ = area;
+  update();
+}
+
+void BoardView::hidePlacementArea() {
+  areaShown_ = areaEditable_ = false;
+  areaSides_ = 0;
+  setCursor(Qt::ArrowCursor);
+  update();
+}
+
+int BoardView::areaSidesAt(QPointF at) const {
+  if (!area_.valid()) return 0;
+  const QPointF a = toScreen({area_.minX, area_.minY}), b = toScreen({area_.maxX, area_.maxY});
+  constexpr double kNear = 6;
+  if (at.x() < a.x() - kNear || at.x() > b.x() + kNear || at.y() < a.y() - kNear || at.y() > b.y() + kNear) return 0;
+  // The handles: at the corners and the middles of the sides.
+  auto near = [&](double v, double lo, double hi) { return std::abs(v - lo) <= kNear ? 1 : std::abs(v - hi) <= kNear ? 3 : std::abs(v - (lo + hi) / 2) <= kNear ? 2 : 0; };
+  const int x = near(at.x(), a.x(), b.x()), y = near(at.y(), a.y(), b.y());
+  if (x && y && !(x == 2 && y == 2)) return (x == 1 ? 1 : x == 3 ? 4 : 0) | (y == 1 ? 2 : y == 3 ? 8 : 0);
+  return 15;
+}
+
+void BoardView::areaDrag(Vec2 to) {
+  const Vec2 d = to - areaFrom_;
+  BBox r = areaWas_;
+  if (areaSides_ & 1) r.minX += d.x;
+  if (areaSides_ & 2) r.minY += d.y;
+  if (areaSides_ & 4) r.maxX += d.x;
+  if (areaSides_ & 8) r.maxY += d.y;
+  area_ = {};  // (a side drawn past the other changes places with it)
+  area_.add(Vec2{r.minX, r.minY});
+  area_.add(Vec2{r.maxX, r.maxY});
+  update();
+}
+
+void BoardView::drawPlacementArea(QPainter& p) {
+  if (!area_.valid()) return;
+  const QRectF r = QRectF(toScreen({area_.minX, area_.minY}), toScreen({area_.maxX, area_.maxY})).normalized();
+  p.setBrush(Qt::NoBrush);
+  p.setPen(QPen(Qt::black, 3));
+  p.drawRect(r);
+  p.setPen(QPen(QColor(0xff, 0xc0, 0x20), 1.5, Qt::DashLine));
+  p.drawRect(r);
+  if (!areaEditable_) return;
+  p.setPen(QPen(QColor(0x20, 0x20, 0x20), 1));
+  p.setBrush(QColor(0xff, 0xc0, 0x20));
+  const QPointF c = r.center();
+  for (QPointF at : {r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight(), QPointF(c.x(), r.top()), QPointF(c.x(), r.bottom()),
+                     QPointF(r.left(), c.y()), QPointF(r.right(), c.y())})
+    p.drawRect(QRectF(at - QPointF(3.5, 3.5), QSizeF(7, 7)));
+}
+
 // ---------------------------------------------------------------- mouse / keys
 
 void BoardView::mousePressEvent(QMouseEvent* e) {
@@ -469,6 +534,17 @@ void BoardView::mousePressEvent(QMouseEvent* e) {
     return;
   }
   if (e->button() != Qt::LeftButton || !doc_->hasBoard()) return;
+  if (areaShown_ && mode_ != Mode::Measure) {
+    if (!areaEditable_) return;
+    areaFrom_ = toWorld(e->position());
+    areaWas_ = areaKept_ = area_;
+    areaSides_ = areaSidesAt(e->position());
+    if (!areaSides_) {  // outside: another rectangle is drawn from here
+      areaSides_ = 4 | 8;
+      areaWas_ = {areaFrom_.x, areaFrom_.y, areaFrom_.x, areaFrom_.y};
+    }
+    return;
+  }
   // TopoR: the first click of «Прокладка» turns «Проводники» on in the selection filter — a wire is begun from
   // a wire, and ended on one, as often as from a pad.
   if (mode_ == Mode::Route && !std::exchange(routeFilterSet_, true) && !(doc_->selectionFilter() & SelWires))
@@ -768,6 +844,21 @@ void BoardView::mouseMoveEvent(QMouseEvent* e) {
     update();  // (the board's picture is moved, not drawn anew)
     return;
   }
+  if (areaShown_ && mode_ != Mode::Measure) {
+    if (areaSides_) areaDrag(cursor_);
+    else {
+      const int at = areaEditable_ ? areaSidesAt(pos) : 0;
+      setCursor(!areaEditable_ ? Qt::ArrowCursor
+                : at == 0      ? Qt::CrossCursor
+                : at == 15     ? Qt::SizeAllCursor
+                : at == 3 || at == 12 ? Qt::SizeFDiagCursor
+                : at == 6 || at == 9  ? Qt::SizeBDiagCursor
+                : at == 1 || at == 4  ? Qt::SizeHorCursor
+                                      : Qt::SizeVerCursor);
+    }
+    lastMouse_ = pos;
+    return;
+  }
   if (frameStart_) {
     frameEnd_ = pos;
     update();  // (the frame is drawn over the board's picture)
@@ -849,7 +940,7 @@ void BoardView::mouseReleaseEvent(QMouseEvent* e) {
   if (e->button() == Qt::RightButton) {
     bool click = rightDown_ && !rightMoved_;
     rightDown_ = false;
-    if (!click || !doc_->hasBoard()) return;
+    if (!click || !doc_->hasBoard() || (areaShown_ && mode_ != Mode::Measure)) return;
     if (mode_ == Mode::Draw && !drawPts_.empty()) {
       finishShape();  // a polygon or line ends with the right button
       return;
@@ -872,6 +963,14 @@ void BoardView::mouseReleaseEvent(QMouseEvent* e) {
     emit contextMenuRequested(e->globalPosition().toPoint());
     return;
   }
+  if (areaSides_ && e->button() == Qt::LeftButton) {
+    areaSides_ = 0;
+    if (px(area_.width()) < 4 || px(area_.height()) < 4) area_ = areaKept_;  // (a click, no rectangle)
+    update();
+    const BBox &a = area_, &k = areaKept_;
+    if (a.minX != k.minX || a.minY != k.minY || a.maxX != k.maxX || a.maxY != k.maxY) emit placementAreaChanged(area_);
+    return;
+  }
   if (frameStart_) {
     QRectF r = QRectF(*frameStart_, frameEnd_).normalized();
     bool crossing = frameEnd_.x() < frameStart_->x();
@@ -885,6 +984,7 @@ void BoardView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void BoardView::mouseDoubleClickEvent(QMouseEvent* e) {
+  if (areaShown_) return;
   // On a wire: the whole of it (the first click took the segment).
   if (mode_ == Mode::Select && e->button() == Qt::LeftButton && doc_->hasBoard() &&
       !(e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier))) {

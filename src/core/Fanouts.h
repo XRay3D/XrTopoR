@@ -36,6 +36,9 @@ struct FanoutRef {
 };
 std::vector<FanoutRef> findFanouts(const Board& b);
 
+// Per net: of a plane layer, or assigned to one.
+std::vector<char> planeNets(const Board& b);
+
 // Whether a component is a BGA by the above.
 bool isBga(const Board& b, int component);
 // The via of a pad's fanout: a track of the pad's net runs from the planar pad, on its layer, to the via. -1: none.

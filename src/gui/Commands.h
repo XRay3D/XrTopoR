@@ -43,6 +43,8 @@ class Commands : public QObject {
   // Connects a handler and enables the command; `needsBoard` commands are disabled with no board open.
   QAction* bind(const QString& id, std::function<void()> fn, bool needsBoard = true);
   void setBoardOpen(bool open);
+  // While a rule is set the commands it refuses are disabled (none: those that can run are enabled again).
+  void setAllowed(std::function<bool(const QString& id)> allowed);
   // Asked before each command runs: false, and it does not.
   void setGate(std::function<bool(const QString& id)> gate) { gate_ = std::move(gate); }
 
@@ -76,7 +78,8 @@ class Commands : public QObject {
   QHash<QString, bool> bound_;
   std::vector<CommandGroup> groups_;
   bool boardOpen_ = false;
-  std::function<bool(const QString&)> gate_;
+  std::function<bool(const QString&)> gate_, allowed_;
+  void refreshEnabled();
 };
 
 }  // namespace xr::gui

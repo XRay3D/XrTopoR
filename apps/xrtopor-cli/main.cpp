@@ -1,4 +1,5 @@
 // xrtopor-cli: headless access to XrTopoR (conversion, DRC, autorouting, Gerber/SVG output).
+#include <chrono>
 #include <flat_map>
 #include <print>
 #include <ranges>
@@ -9,6 +10,7 @@
 
 #include "core/Fanouts.h"
 #include "core/Connectivity.h"
+#include "core/Placement.h"
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
@@ -43,6 +45,9 @@ void usage() {
       "  convert    <board> <out.kicad_pcb|.dsn|.ses>\n"
       "  drc        <board> [--max N] [--nominal] [--components]   design rule check (--nominal: against the nominal\n"
       "             clearances; --components: the clearance between components and from them to the board's edge too)\n"
+      "  place      <board> [-o out] [--seconds S | --rounds N] [--area x1,y1,x2,y2] [--no-turn] [--no-groups] [--crossing MM] [--seed N] [--verbose] [--svg out.svg]\n"
+      "             autoplacement (F12): the components not locked, by the length and the crossings of their connections;\n"
+      "             the routing is taken off (default: 10 s, the area of the board's outline)\n"
       "  route      <board> [-o out] [--passes N] [--via-cost MM] [--no-vias] [--layers 0,1] [--nets a,b] [--keep] [--no-fanouts] [--soft] [--buses] [--no-optimize] [--no-refine] [--no-fill] [--svg out.svg]\n"
       "  import-ses <board> <routes.ses> -o <out>\n"
       "  gerber     <board> <outdir>\n"
@@ -166,6 +171,46 @@ int cmdRoute(Board& b, const Args& a) {
   return res.failed == 0 ? 0 : 3;
 }
 
+int cmdPlace(Board& b, const Args& a) {
+  PlacementOptions po;
+  if (auto p = a.opt("--area"); !p.empty()) {  // x1,y1,x2,y2 in mm
+    std::vector<double> xs;
+    for (auto part : v::split(p, ',')) xs.push_back(std::stod(std::string(part.begin(), part.end())) * kNmPerMm);
+    if (xs.size() != 4) return fail("place: --area x1,y1,x2,y2 in mm");
+    po.area.add(Vec2{xs[0], xs[1]});
+    po.area.add(Vec2{xs[2], xs[3]});
+  }
+  po.turn = !a.flag("--no-turn");
+  po.groups = !a.flag("--no-groups");
+  if (auto p = a.opt("--crossing"); !p.empty()) po.crossing = std::stod(std::string(p)) * kNmPerMm;
+  if (auto p = a.opt("--seed"); !p.empty()) po.seed = std::stoull(std::string(p));
+  if (auto p = a.opt("--rounds"); !p.empty()) po.rounds = std::stoi(std::string(p));
+  if (auto p = a.opt("--seconds"); !p.empty()) po.seconds = std::stod(std::string(p));
+  if (po.rounds <= 0 && po.seconds <= 0) po.seconds = 10;
+  const auto began = std::chrono::steady_clock::now();
+  auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
+  auto text = [](const PlacementMeasure& m) { return std::format("{:.1f} mm, {} crossings, {} faults", m.length / 1e6, m.crossings, m.faults); };
+  if (a.flag("--verbose"))
+    po.progress = [&](const PlacementState& s) { std::println(stderr, "  round {} ({:.1f} s): {}", s.round, seconds(), text(s.measure)); };
+  removeRoutingAndPours(b);
+  const PlacementResult res = placeComponents(b, po);
+  using S = PlacementResult::Status;
+  if (res.status != S::Ok)
+    return fail(res.status == S::NoNets       ? "place: no nets"
+                : res.status == S::NoneInArea ? "place: no component in the area"
+                : res.status == S::AllLocked  ? "place: every component is locked"
+                                              : "place: every component in the area is locked");
+  applyPlacement(b, res.best.poses);
+  std::println("placed {} component(s): {} -> {}; {} round(s), {:.2f} s", res.movable, text(res.before), text(res.best.measure), res.best.round, seconds());
+  if (auto out = a.opt("-o"); !out.empty()) {
+    if (auto r = io::saveBoard(b, std::string(out)); !r) return fail(r.error());
+    std::println("written {}", out);
+  }
+  if (auto svg = a.opt("--svg"); !svg.empty())
+    if (auto r = io::writeFile(std::string(svg), io::writeSvg(b)); !r) return fail(r.error());
+  return 0;
+}
+
 }  // namespace
 
 // The violations that stopped a tool on the model, as the GUI lists them (a crossing is marked where the
@@ -226,6 +271,7 @@ int main(int argc, char** argv) {
     return cmdDrc(b, m.empty() ? 50 : std::stoul(std::string(m)), a.flag("--components"));
   }
   if (cmd == "route") return cmdRoute(b, a);
+  if (cmd == "place") return cmdPlace(b, a);
   if (cmd == "report") {
     std::print("{}", io::routingReport(b));
     if (auto p = a.opt("--bom"); !p.empty()) {
