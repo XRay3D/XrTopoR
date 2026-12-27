@@ -406,7 +406,11 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
   // (... and fewer places at all, the shallow ones too: since the arcs are measured as they are, a place of a few
   // micrometres is no noise of the measure — it is there, and the DRC names it. Left to the score, two such places
   // were bought with 4 mm of wire: RMT19M_A8SWA_V5 ended with 3 violations of 2-3 um for none, arz_2L with 9 for 7.)
-  auto keys = [](const Drawn& c) { return std::tuple(c.unrouted, c.shorts, c.deep, c.real, c.places.size()); };
+  // Of the connections those lost count: one more than the board came with is no gain (a wire shifted onto a kept piece
+  // of its net that waits for the pour, paid for with a short: tt with every fifth track locked, 0 -> 5 violations).
+  const size_t came = Connectivity::compute(b).ratsnest.size();
+  auto lost = [came](const Drawn& c) { return std::max(c.unrouted, came); };
+  auto keys = [lost](const Drawn& c) { return std::tuple(lost(c), c.shorts, c.deep, c.real, c.places.size()); };
   auto better = [&](const Drawn& c, const Drawn& than) { return keys(c) < keys(than) || (keys(c) == keys(than) && c.score() < than.score()); };
   // Where the walk may stand: on a drawing better than the best, or on one with nothing lost, no place of violation
   // the best drawing has not or has shallower by more than the noise, and no longer than it by more than the slack.
@@ -415,7 +419,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
   // whole (AMK310, 624 places: the last eight of 31; with the places compared none of the five boards' but two).
   auto walkable = [&](const Drawn& c, const Drawn& best) {
     if (better(c, best)) return true;
-    return c.unrouted <= best.unrouted && c.length <= best.length + kWalkSlack && addedPlaces(best.places, c.places).empty();
+    return lost(c) <= lost(best) && c.length <= best.length + kWalkSlack && addedPlaces(best.places, c.places).empty();
   };
 
   OwnerGrid grid;
@@ -646,7 +650,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
       // (... and against the best drawing: what the walk is held to.)
       for (const Place& p : addedPlaces(best.places, now.places))
         if (r::none_of(added, [&](const Place& q) { return q.nets == p.nets && (q.pos - p.pos).len() < 1; })) added.push_back(p);
-      if (now.unrouted > prev.unrouted) r::copy(lostLinks(prev.loose, now.loose), std::back_inserter(added));
+      if (lost(now) > lost(prev)) r::copy(lostLinks(prev.loose, now.loose), std::back_inserter(added));
       return added;
     };
     if (debug) {
@@ -718,7 +722,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
       cur = draw(&cur);
     }
     const bool kept = walkable(cur, best);
-    if (cur.unrouted > prev.unrouted)
+    if (lost(cur) > lost(prev))
       for (const Place& v : lostLinks(prev.loose, cur.loose))
         r.log.push_back(std::format("relax {}: a connection of {} lost, an end at ({:.3f}, {:.3f})", r.iterations + 1,
                                     v.nets.first >= 0 ? b.netName(v.nets.first) : "-", v.pos.x / 1e6, -v.pos.y / 1e6));
@@ -820,7 +824,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
           if ((tr.a.v() - j.c).len() <= kAt) tr.a = to;
           if ((tr.b.v() - j.c).len() <= kAt) tr.b = to;
         }
-        std::erase_if(mb.tracks, [&](const Track& tr) { return (tr.id && gone.contains(tr.id)) || (!tr.isArc() && tr.a == tr.b); });
+        std::erase_if(mb.tracks, [&](const Track& tr) { return (tr.id && gone.contains(tr.id)) || (!tr.isArc() && tr.a == tr.b && !tr.locked); });
         Topology merged;
         if (stopping(mb, merged) > 0) {
           if (debug) std::println(stderr, "merge: branch point of {} at ({:.3f}, {:.3f}) stays: its wires would cross what lies between", b.netName(j.net), j.c.x / 1e6, -j.c.y / 1e6);

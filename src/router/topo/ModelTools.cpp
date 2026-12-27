@@ -816,8 +816,12 @@ void drawModel(Board& b, Topology& t, bool direct, RealizeStats& stats, int& nWi
     r::sort(chosen);
   }
   aimExits(t, chosen);
+  // (Not those fixed: a locked run inside a pad stays as any locked track does, and a serpent's piece.)
+  std::set<uint32_t> fixed;
+  for (const Track& tr : b.tracks)
+    if (tr.id && (tr.locked || tr.serp >= 0)) fixed.insert(tr.id);
   for (auto [owner, id] : t.ownerTracks)
-    if (redrawnAt.contains(owner)) gone.insert(id);
+    if (redrawnAt.contains(owner) && !fixed.contains(id)) gone.insert(id);
   // The sketches here only for the drawing by the tracks (`direct` off) and the debugging output:
   // realizeFromModel makes its own (sketchOf was a tenth of F5, done twice).
   static const char* const kNear = std::getenv("XR_TOPO_NEAR");

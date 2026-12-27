@@ -129,8 +129,17 @@ struct State {
 
 struct NetJob {
   int net = kNoNet;
-  std::vector<int> pads;
+  std::vector<int> pads;  // the ends to join: the board's pads, and beyond their number the pieces (Router::pieces_)
   double estLen = 0;
+};
+
+// Copper kept on the board that comes to no pad (a locked track, a via): an end of its net like a pad. A wire begins or
+// ends at the ends of its tracks and at its vias.
+struct Piece {
+  int net = kNoNet;
+  std::vector<std::pair<int, LayerMask>> verts;  // the mesh's vertices there, and the layers its copper has at each
+  std::vector<int> tracks, vias;                 // of the board
+  Vec2 pos;
 };
 
 struct SNode {
@@ -187,6 +196,19 @@ class Router {
   State s_;
   std::vector<NetJob> jobs_;
   std::vector<int> padCluster_;  // pads joined by the wires kept on the board (Connectivity clusters)
+  std::vector<Piece> pieces_;    // to be joined by wires
+  std::vector<Piece> toPour_;    // in an area of their net: the pour joins them
+  std::flat_map<int, LayerMask> pieceLayers_;  // of the pieces' vertices
+  void findPieces(const Connectivity& c);
+  Piece* pieceOf(int end) { return end < int(b_.pads.size()) ? nullptr : &pieces_[size_t(end) - b_.pads.size()]; }
+  const Piece* pieceOf(int end) const { return const_cast<Router*>(this)->pieceOf(end); }
+  int clusterOf(int end) const { return end < int(padCluster_.size()) ? padCluster_[size_t(end)] : -1; }  // (a piece is one alone)
+  Vec2 endPos(int end) const { return pieceOf(end) ? pieceOf(end)->pos : b_.pads[size_t(end)].pos.v(); }
+  std::string endName(int end) const {
+    if (const Piece* p = pieceOf(end)) return std::format("piece at ({:.3f}, {:.3f})", p->pos.x / 1e6, p->pos.y / 1e6);
+    return std::format("{}-{}", b_.components[b_.pads[size_t(end)].component].ref, b_.pads[size_t(end)].number);
+  }
+  bool endInTree(int end) const { return pieceOf(end) ? r::any_of(pieceOf(end)->verts | v::keys, [&](int v) { return inTree(v); }) : inTree(m_.padVerts[size_t(end)][0]); }
   double presFac_ = 1;
   double viaCost_ = o_.viaCost;  // mm of wire; dearer in the clean-up
   bool hardCap_ = false;
@@ -574,13 +596,18 @@ void Router::setup() {
   hist_ = Grid<double>(NL_, m_.edges.size());
   treeStamp_.assign(m_.verts.size(), 0);
 
-  // Net jobs: every net with at least two routable pads.
+  const Connectivity conn = Connectivity::compute(b_);
+  padCluster_ = conn.padCluster;
+  findPieces(conn);
+
+  // Net jobs: every net with at least two ends: routable pads and loose pieces.
   std::flat_map<int, std::vector<int>> netPads;
   for (auto [i, p] : v::enumerate(b_.pads)) {
     if (p.net == kNoNet || m_.padVerts[i].empty()) continue;
     if (!r::any_of(layers_, [&](LayerId l) { return p.onLayer(l); })) continue;
     netPads[p.net].push_back(int(i));
   }
+  for (auto [i, p] : v::enumerate(pieces_)) netPads[p.net].push_back(int(b_.pads.size() + size_t(i)));
   for (auto&& [net, pads] : netPads) {
     if (pads.size() < 2) continue;
     if (!o_.nets.empty() && !r::contains(o_.nets, b_.nets[net].name)) continue;
@@ -601,7 +628,7 @@ void Router::setup() {
       j.estLen += bd;
       for (size_t q = 0; q < pads.size(); ++q)
         if (!in[q])
-          best[q] = std::min(best[q], (b_.pads[pads[k]].pos.v() - b_.pads[pads[q]].pos.v()).len());
+          best[q] = std::min(best[q], (endPos(pads[k]) - endPos(pads[q])).len());
     }
     jobs_.push_back(std::move(j));
   }
@@ -635,9 +662,50 @@ void Router::setup() {
     for (const FanoutRef& f : findFanouts(b_))
       if (vertOf[size_t(f.via)] >= 0) fanVerts_[size_t(f.pad)].push_back(vertOf[size_t(f.via)]);
   }
-  padCluster_ = Connectivity::compute(b_).padCluster;
   copperIdx_.build(b_);
   for (auto& j : jobs_) res_.connections += int(j.pads.size()) - 1;
+}
+
+// The kept copper that comes to no pad, by the clusters of what touches.
+void Router::findPieces(const Connectivity& c) {
+  std::flat_set<int> withPad(c.padCluster.begin(), c.padCluster.end());
+  std::flat_map<int, Piece> found;  // by cluster
+  for (auto [i, t] : v::enumerate(b_.tracks))
+    if (int cl = c.trackCluster[size_t(i)]; cl >= 0 && !withPad.contains(cl)) {
+      found[cl].net = t.net;
+      found[cl].tracks.push_back(int(i));
+    }
+  for (auto [i, via] : v::enumerate(b_.vias))
+    if (int cl = c.viaCluster[size_t(i)]; cl >= 0 && !withPad.contains(cl)) {
+      found[cl].net = via.net;
+      found[cl].vias.push_back(int(i));
+    }
+  if (found.empty()) return;
+  // Of points that coincide the mesh has one vertex, whichever came first.
+  std::map<std::pair<double, double>, int> vertAt;
+  for (auto [i, v] : v::enumerate(m_.verts))
+    if (!v.tris.empty()) vertAt.try_emplace({v.p.x, v.p.y}, int(i));
+  for (Piece& p : found | v::values) {
+    std::map<std::pair<double, double>, LayerMask> at;
+    for (int i : p.tracks)
+      for (Point e : {b_.tracks[size_t(i)].a, b_.tracks[size_t(i)].b}) at[{e.v().x, e.v().y}] |= LayerMask(1) << b_.tracks[size_t(i)].layer;
+    for (int i : p.vias) {
+      const Vec2 e = b_.vias[size_t(i)].pos.v();
+      for (LayerId l : b_.copperLayers())
+        if (b_.vias[size_t(i)].onLayer(l)) at[{e.x, e.y}] |= LayerMask(1) << l;
+    }
+    p.pos = {at.begin()->first.first, at.begin()->first.second};
+    const bool poured = r::any_of(b_.zones, [&](const Zone& z) {
+      return z.net == p.net && !z.alwaysCopper() &&
+             r::any_of(at, [&](const auto& x) { return ((x.second >> z.layer) & 1) && pointInPolygon({x.first.first, x.first.second}, z.outline); });
+    });
+    for (auto [pt, layers] : at)
+      if (auto it = vertAt.find(pt); it != vertAt.end()) {
+        p.verts.push_back({it->second, layers});
+        if (!poured) pieceLayers_[it->second] |= layers;
+      }
+    (poured ? toPour_ : pieces_).push_back(std::move(p));
+  }
 }
 
 void Router::setNet(int net) {
@@ -1407,6 +1475,7 @@ int Router::countCrossings(std::vector<char>* netsInvolved) const {
 
 bool Router::isTarget(int v, int li) const {
   if (!inTree(v)) return false;
+  if (auto it = pieceLayers_.find(v); it != pieceLayers_.end()) return (it->second >> layers_[li]) & 1;
   const MVertex& mv = m_.verts[v];
   if (mv.pad >= 0) return b_.pads[mv.pad].onLayer(layers_[li]);
   if (mv.kind == VKind::FixedVia) return b_.vias[mv.fixedVia].onLayer(layers_[li]);
@@ -1434,6 +1503,10 @@ void Router::addVertexToTree(int v) {
 }
 
 void Router::addPadToTree(int pad) {
+  if (const Piece* p = pieceOf(pad)) {
+    for (int v : p->verts | v::keys) addVertexToTree(v);
+    return;
+  }
   for (int v : m_.padVerts[pad])
     if (m_.verts[v].kind != VKind::PadCorner || cornerOk_[pad]) addVertexToTree(v);
   // The via of the pad's fanout is the pad's on every layer: a wire to the pad may end on it.
@@ -1472,10 +1545,20 @@ std::optional<std::vector<SNode>> Router::search(int pad) {
     return idx;
   };
 
-  const Pad& sp = b_.pads[pad];
-  for (int v : m_.padVerts[pad])
+  if (const Piece* p = pieceOf(pad))
+    for (auto [v, layers] : p->verts)
+      for (int li = 0; li < NL_; ++li) {
+        if (!((layers >> layers_[li]) & 1)) continue;
+        SNode n;
+        n.li = li;
+        n.atVertex = true;
+        n.vtx = v;
+        n.pt = n.cpt = P(v);
+        push(n, keyVertex(li, v));
+      }
+  for (int v : pieceOf(pad) ? std::vector<int>{} : m_.padVerts[pad])
     for (int li = 0; li < NL_; ++li) {
-      if (!sp.onLayer(layers_[li])) continue;
+      if (!b_.pads[pad].onLayer(layers_[li])) continue;
       if (m_.verts[v].kind == VKind::PadCorner && !cornerOk_[pad]) continue;
       SNode n;
       n.li = li;
@@ -2150,9 +2233,9 @@ void Router::routeJob(int ji) {
   // A pad joins the tree with every pad the kept wires already connect it to.
   auto markJoined = [&](int pad) {
     addPadToTree(pad);
-    int cl = pad < int(padCluster_.size()) ? padCluster_[pad] : -1;
+    const int cl = clusterOf(pad);
     for (size_t k = 0; k < job.pads.size(); ++k)
-      if (!done[k] && (job.pads[k] == pad || (cl >= 0 && padCluster_[job.pads[k]] == cl))) {
+      if (!done[k] && (job.pads[k] == pad || (cl >= 0 && clusterOf(job.pads[k]) == cl))) {
         done[k] = 1;
         addPadToTree(job.pads[k]);
       }
@@ -2164,17 +2247,17 @@ void Router::routeJob(int ji) {
     double bd = std::numeric_limits<double>::max();
     for (size_t k = 0; k < job.pads.size(); ++k) {
       if (done[k]) continue;
-      double d = heuristic(b_.pads[job.pads[k]].pos.v());
+      double d = heuristic(endPos(job.pads[k]));
       if (d < bd) { bd = d; pick = int(k); }
     }
     if (pick < 0) break;
     done[pick] = 1;
     int pad = job.pads[pick];
-    startPad_ = pad;
+    startPad_ = pieceOf(pad) ? -1 : pad;
     // A pad already touching the tree (e.g. overlapping pads of the same net) needs no wire.
     bool touching = false;
-    for (int k = 0; k < int(job.pads.size()) && !touching; ++k)
-      if (k != pick && inTree(m_.padVerts[job.pads[k]][0]) &&
+    for (int k = 0; k < int(job.pads.size()) && !touching && !pieceOf(pad); ++k)
+      if (k != pick && !pieceOf(job.pads[k]) && inTree(m_.padVerts[job.pads[k]][0]) &&
           padShape_[pad].distance(padShape_[job.pads[k]]) <= 0 &&
           (b_.pads[pad].copper & b_.pads[job.pads[k]].copper))
         touching = true;
@@ -2183,7 +2266,7 @@ void Router::routeJob(int ji) {
       continue;
     }
     auto path = search(pad);
-    if (!path && std::getenv("XR_DEBUG5")) {
+    if (!path && !pieceOf(pad) && !pieceOf(job.pads[0]) && std::getenv("XR_DEBUG5")) {
       const Pad& p = b_.pads[pad];
       std::println(stderr, "no path from {}-{} net {}", b_.components[p.component].ref, p.number, b_.nets[net_].name);
       for (int padX : {pad, job.pads[0]})
@@ -2210,8 +2293,8 @@ void Router::routeJob(int ji) {
       double nd = std::numeric_limits<double>::max();
       for (int k = 0; k < int(job.pads.size()); ++k) {
         int q = job.pads[k];
-        if (q == pad || !inTree(m_.padVerts[q][0])) continue;
-        double d = (b_.pads[q].pos.v() - b_.pads[pad].pos.v()).len();
+        if (q == pad || !endInTree(q)) continue;
+        double d = (endPos(q) - endPos(pad)).len();
         if (d < nd) { nd = d; nearest = q; }
       }
       s_.failed[ji].push_back({pad, nearest});
@@ -2253,7 +2336,7 @@ int Router::countOverflow() const {
 std::vector<int> Router::blockersOf(int ji) const {
   std::flat_map<int, int> count;  // net -> crossings on the corridor
   for (auto [pa, pb] : s_.failed[ji]) {
-    Vec2 a = b_.pads[pa].pos.v(), c = b_.pads[pb].pos.v();
+    Vec2 a = endPos(pa), c = endPos(pb);
     for (auto [e, me] : v::enumerate(m_.edges)) {
       if (me.v[0] < 0 || !segmentsIntersect(a, c, P(me.v[0]), P(me.v[1]))) continue;
       for (int li = 0; li < NL_; ++li)
@@ -2830,9 +2913,41 @@ RouterResult Router::run() {
   for (auto [j, f] : v::enumerate(s_.failed)) {
     fails += int(f.size());
     for (auto [pa, pb] : f)
-      res_.log.push_back(std::format("failed: {} {}-{} -> {}-{}", b_.nets[jobs_[j].net].name,
-                                     b_.components[b_.pads[pa].component].ref, b_.pads[pa].number,
-                                     b_.components[b_.pads[pb].component].ref, b_.pads[pb].number));
+      res_.log.push_back(std::format("failed: {} {} -> {}", b_.nets[jobs_[j].net].name, endName(pa), endName(pb)));
+  }
+  // The pieces the pour was to join, or a wire that came apart from its piece: what is on the board is what counts.
+  if (!pieces_.empty() || !toPour_.empty()) {
+    const Connectivity c = Connectivity::compute(b_);
+    const std::flat_set<int> withPad(c.padCluster.begin(), c.padCluster.end());
+    std::flat_map<int, std::set<int>> loose;  // net -> its clusters with no pad
+    auto look = [&](const auto& items, const std::vector<int>& clusters) {
+      for (auto [i, x] : v::enumerate(items))
+        if (int cl = clusters[size_t(i)]; cl >= 0 && !withPad.contains(cl)) loose[x.net].insert(cl);
+    };
+    look(b_.tracks, c.trackCluster);
+    look(b_.vias, c.viaCluster);
+    std::flat_set<int> nets;
+    for (const Piece& p : pieces_) nets.insert(p.net);
+    for (const Piece& p : toPour_) nets.insert(p.net);
+    for (int net : nets) {
+      const auto it = loose.find(net);
+      if (it == loose.end()) continue;
+      const int left = int(r::count(toPour_, net, &Piece::net));
+      if (left && !o_.fillZones) {
+        res_.log.push_back(std::format("{}: {} kept piece(s) of copper left to the pour", b_.nets[size_t(net)].name, left));
+        continue;
+      }
+      int told = 0;
+      for (auto [j, f] : v::enumerate(s_.failed))
+        if (jobs_[size_t(j)].net == net) told += int(r::count_if(f | v::keys, [&](int end) { return pieceOf(end) != nullptr; }));
+      // (Of a net with no pads at all one of its pieces is what the others are to be joined to.)
+      const int alone = r::any_of(b_.pads, [&](const Pad& p) { return p.net == net; }) ? 0 : 1;
+      if (const int more = int(it->second.size()) - alone - told; more > 0) {
+        res_.log.push_back(std::format("failed: {}: {} kept piece(s) of copper not joined", b_.nets[size_t(net)].name, more));
+        res_.connections += more;
+        fails += more;
+      }
+    }
   }
   res_.failed = fails;
   res_.routed = res_.connections - fails;

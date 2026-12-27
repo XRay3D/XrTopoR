@@ -76,6 +76,60 @@ TEST(Router, OtherNetsStayAsTheyAre) {
   EXPECT_EQ(Connectivity::compute(b).ratsnest.size(), 0u);
 }
 
+// A locked track of a net to be routed that comes to no pad is an end of the net as a pad is: it stays where it is and
+// is joined. One that lies in an area of its net is the pour's to join.
+TEST(Router, LockedPiecesAreJoined) {
+  for (unsigned step : {3u, 5u, 7u}) {
+    SCOPED_TRACE(step);
+    auto lb = io::loadBoard(data("tt.kicad_pcb"));
+    ASSERT_TRUE(lb);
+    Board& b = **lb;
+    for (size_t i = 0; i < b.tracks.size(); i += step) b.tracks[i].locked = true;
+    auto fixed = [&] {
+      std::vector<std::tuple<int, int, Point, Point>> v;
+      for (const Track& t : b.tracks)
+        if (t.locked) v.push_back({t.net, t.layer, t.a, t.b});
+      return v;
+    };
+    const auto was = fixed();
+    std::erase_if(b.tracks, [](const Track& t) { return !t.locked; });
+    std::erase_if(b.vias, [](const Via& v) { return !v.locked; });
+    const Connectivity c = Connectivity::compute(b);
+    ASSERT_TRUE(r::any_of(c.trackCluster, [&](int cl) { return cl >= 0 && !r::contains(c.padCluster, cl); }));
+    const auto res = topo::routeBoard(b, {});
+    EXPECT_TRUE(fixed() == was);
+    EXPECT_EQ(res.failed, int(Connectivity::compute(b).ratsnest.size()));
+    EXPECT_EQ(res.failed, 0);
+    EXPECT_EQ(clearanceViolations(b), 0);
+  }
+}
+
+// What cannot be joined is said not to be: a locked piece shut in by a keepout.
+TEST(Router, APieceShutInIsNotRouted) {
+  auto lb = io::loadBoard(data("astable.kicad_pcb"));
+  ASSERT_TRUE(lb);
+  Board& b = **lb;
+  auto longest = r::max_element(b.tracks, {}, &Track::length);
+  Track piece = *longest;
+  b.clearRouting(false);
+  b.zones.clear();
+  piece.locked = true;
+  const Vec2 mid = (piece.a.v() + piece.b.v()) * 0.5, d = (piece.b.v() - piece.a.v()).normalized() * (0.3 * kNmPerMm);
+  piece.a = Point(mid - d);
+  piece.b = Point(mid + d);
+  b.tracks.push_back(piece);
+  Keepout k;
+  Graphic g;
+  g.kind = GraphicKind::Circle;
+  g.a = mid;
+  g.b = mid + Vec2{1.0 * kNmPerMm, 0};
+  k.shape = {g};
+  b.keepouts.push_back(k);
+  const auto res = topo::routeBoard(b, {});
+  EXPECT_GE(res.failed, 1);
+  EXPECT_EQ(res.failed, int(Connectivity::compute(b).ratsnest.size()));
+}
+
 TEST(Router, Adg508fDsn) {
   auto b = io::loadBoard(data("adg508f_single.dsn"));
   ASSERT_TRUE(b);

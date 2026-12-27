@@ -707,7 +707,7 @@ BranchResult mergeBranchPoints(Board& b, Topology& t, const BranchOptions& o) {
       if ((tr.b.v() - lost.c).len() <= kAt) tr.b = Point(keep.c);
     }
   }
-  std::erase_if(eb.tracks, [&](const Track& tr) { return (tr.id && gone.contains(tr.id)) || (!tr.isArc() && tr.a == tr.b); });
+  std::erase_if(eb.tracks, [&](const Track& tr) { return (tr.id && gone.contains(tr.id)) || (!tr.isArc() && tr.a == tr.b && !tr.locked); });
   auto drawn = redrawTracks(eb, o.flips, r.drawings, {&t, &b, {}});
   // Not by the length (nothing is gained yet: the four wires are paired anew afterwards): no real place of
   // violation more.
