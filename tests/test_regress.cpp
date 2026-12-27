@@ -1,24 +1,34 @@
 // The faults the review of the whole code found, each on the smallest board that showed it.
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <numbers>
 #include <numeric>
 
 #include "core/Connectivity.h"
+#include "core/Delay.h"
 #include "core/DiffPairs.h"
 #include "core/Edit.h"
+#include "core/Fanouts.h"
 #include "core/Rules.h"
+#include "core/Signals.h"
+#include "core/WiresToCopper.h"
 #include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
 #include "io/gerber/GerberWriter.h"
 #include "io/topor/Fst.h"
+#include "router/topo/ModelBranch.h"
+#include "router/topo/ModelRefine.h"
 #include "router/topo/ModelTools.h"
+#include "router/topo/Refine.h"
 #include "router/topo/TopoRouter.h"
 #include "core/Padstack.h"
 #include "core/Serpents.h"
+#include "topo/Move.h"
 #include "topo/Sidecar.h"
 #include "topo/Topology.h"
 
@@ -1243,4 +1253,373 @@ TEST(Regress, ViaTypeByItsLayers) {
   EXPECT_EQ(viaTypeOf(x.b, v)->name, "Through");
   v.layers = 0b0110;
   EXPECT_EQ(viaTypeOf(x.b, v)->name, "Through");
+}
+
+// ---------------------------------------------------------------- pairs, signals, the model's tools
+
+namespace {
+// The pair P / N zipped along a roof, N of a class of 0.6 mm clearance; S by it, asked to go by the shortest way.
+Board roof(bool fixed) {
+  Small x;
+  Board& b = x.b;
+  b.netClasses[0].clearance = mmToNm(0.15);
+  NetClass wide;
+  wide.name = "N";
+  wide.clearance = mmToNm(0.6);
+  b.netClasses.push_back(wide);
+  x.pad("P", 4, 8), x.pad("N", 4, 11), x.pad("P", 36, 8), x.pad("N", 36, 11), x.pad("S", 11, 13), x.pad("S", 29, 13);
+  const int p = b.findNet("P"), n = b.findNet("N");
+  b.nets[size_t(n)].netClass = 1;
+  b.pairRules.push_back({{p}, {n}, 0, mmToNm(0.2)});
+  x.track("P", 8, 9.75, 20, 13.75, 0, 0.3), x.track("P", 20, 13.75, 32, 9.75, 0, 0.3);
+  x.track("N", 8, 10.25, 20, 14.3, 0, 0.3), x.track("N", 20, 14.3, 32, 10.25, 0, 0.3);
+  x.track("P", 4, 8, 8, 9.75, 0, 0.3), x.track("P", 32, 9.75, 36, 8, 0, 0.3);
+  x.track("N", 4, 11, 8, 10.25, 0, 0.3), x.track("N", 32, 10.25, 36, 11, 0, 0.3);
+  const auto z = zipTracks(b, {0, 1, 2, 3});
+  EXPECT_TRUE(z) << (z ? "" : z.error());
+  if (fixed && !b.zips.empty()) {
+    b.zips[0].fixed = true;
+    for (Track& t : b.tracks) t.locked |= t.zip >= 0;
+  } else {
+    x.b.pads[size_t(x.pad("X", 20, 9.5, 6))].copper = 1;
+  }
+  x.track("S", 11, 13, 20, 16.5), x.track("S", 20, 16.5, 29, 13);
+  topo::Topology::assignIds(b);
+  return b;
+}
+SignalCluster cluster(const char* signal, std::vector<std::string> nets) {
+  SignalCluster c;
+  c.nets = std::move(nets);
+  c.signalList = {{signal, {}, {}}};
+  return c;
+}
+}  // namespace
+
+// A wire beside a pair keeps the clearance of the conductor it goes by, and goes round a section that is fixed.
+TEST(Regress, WireBesideAPair) {
+  for (const bool fixed : {false, true}) {
+    Board b = roof(fixed);
+    const int s = b.findNet("S");
+    topo::Topology t;
+    t.build(b);
+    EXPECT_TRUE(topo::runF5Model(b, t).drawn);
+    for (const DrcViolation& v : runDrc(b))
+      if (v.type == DrcViolation::Type::Clearance || v.type == DrcViolation::Type::Short)
+        EXPECT_FALSE(itemNet(b, v.a) == s || (v.hasB && itemNet(b, v.b) == s)) << (fixed ? "fixed: " : "free: ") << v.message;
+  }
+}
+
+// Copper of a net of the signal that is not the pair's is not the pair's own; a single wire does not cross the pair.
+TEST(Regress, OwnCopperOfAPair) {
+  Board b = zipped();
+  b.addNet("A2");
+  b.rules.emplace();
+  b.hispeed.clusters = {cluster("SA", {"A", "A2"}), cluster("SB", {"B"})};
+  DiffSignal d;
+  d.name = "D";
+  d.signalA = "SA";
+  d.signalB = "SB";
+  b.hispeed.diffSignals = {d};
+  Small more;
+  more.b = b;
+  more.pad("A2", 15, 20);
+  more.track("A", 25, 8, 25, 17);  // across the section
+  more.pad("A", 25, 8), more.pad("A", 25, 17);
+  b = more.b;
+  compileRules(b);
+  ASSERT_EQ(b.zips[0].pair, 0);
+  topo::Topology::assignIds(b);
+  topo::Topology t;
+  t.build(b);
+  const auto pw = r::find_if(t.wires, [](const topo::Wire& w) { return w.pair >= 0; });
+  ASSERT_NE(pw, t.wires.end());
+  const topo::LayerMesh& m = *t.mesh(0);
+  for (int v = 0; v < int(m.verts.size()); ++v) {
+    const topo::Owner& o = t.owners[size_t(m.verts[size_t(v)].owner)];
+    if (o.kind != topo::Owner::Kind::Pad) continue;
+    const std::string net = b.netName(o.net);
+    EXPECT_EQ(t.own(m, v, *pw), net == "A" || net == "B") << net;
+  }
+  EXPECT_FALSE(t.findCrossings(m).empty());
+}
+
+// The end of an axis of one piece pulled onto the other: refused, the section as it was.
+TEST(Regress, AxisPulledToAPoint) {
+  Small s;
+  s.b.netClasses[0].clearance = mmToNm(0.2);
+  s.track("A", 8, 9.75, 30, 9.75, 0, 0.3);
+  s.track("B", 8, 10.25, 30, 10.25, 0, 0.3);
+  ASSERT_TRUE(zipTracks(s.b, {0, 1}));
+  ASSERT_EQ(s.b.zips[0].axis.size(), 1u);
+  const Track was = s.b.zips[0].axis[0];
+  EXPECT_FALSE(moveAxisVertex(s.b, 0, 0, was.b.v()));
+  ASSERT_EQ(s.b.zips[0].axis.size(), 1u);
+  EXPECT_EQ(s.b.zips[0].axis[0].a, was.a);
+  EXPECT_TRUE(moveAxisVertex(s.b, 0, 0, mm(10, 12)));
+}
+
+// A differential signal split or taken out: the sections of the others are still theirs, its own are of none.
+TEST(Regress, SectionsKeepTheirSignal) {
+  Board b = zipped();
+  b.addNet("C"), b.addNet("D");
+  b.rules.emplace();
+  b.hispeed.clusters = {cluster("SA", {"A"}), cluster("SB", {"B"}), cluster("SC", {"C"}), cluster("SD", {"D"})};
+  DiffSignal first, own;
+  first.name = "FIRST", first.signalA = "SC", first.signalB = "SD";
+  own.name = "OWN", own.signalA = "SA", own.signalB = "SB";
+  b.hispeed.diffSignals = {first, own};
+  b.zips[0].pair = 1;
+  compileRules(b);
+  ASSERT_EQ(b.zips[0].pair, 1);
+  sig::splitDiff(b.hispeed, &*b.rules, "FIRST");
+  compileRules(b);
+  EXPECT_EQ(b.zips[0].pair, 0);
+  sig::splitDiff(b.hispeed, &*b.rules, "OWN");
+  compileRules(b);
+  EXPECT_EQ(b.zips[0].pair, -1);
+}
+
+// Of the nets a cluster is made of none is passed over when one is thrown out before it.
+TEST(Regress, ClusterAfterTheLimit) {
+  Small x(2, false);
+  auto part = [&](const char* ref, std::vector<const char*> nets, double at) {
+    Component c;
+    c.ref = ref;
+    const int ci = int(x.b.components.size());
+    x.b.components.push_back(c);
+    for (size_t i = 0; i < nets.size(); ++i) {
+      Pad p;
+      p.number = std::to_string(i + 1);
+      p.component = ci;
+      p.net = x.b.addNet(nets[i]);
+      p.pos = Point(mm(at, double(i)));
+      p.shape.w = p.shape.h = mmToNm(0.5);
+      p.copper = 1;
+      x.b.components[size_t(ci)].pads.push_back(int(x.b.pads.size()));
+      x.b.pads.push_back(p);
+    }
+  };
+  part("U1", {"N0", "Z1", "Z2"}, 0);
+  part("R1", {"N0", "A"}, 2), part("R2", {"N0", "B"}, 4), part("R3", {"A", "C"}, 6), part("R4", {"B", "D"}, 8);
+  SignalSearch s = sig::defaultSearch();
+  s.maxNetsInCluster = 3;
+  const auto c = sig::buildCluster(x.b, {}, 0, s);
+  ASSERT_TRUE(c.cluster) << c.error;
+  EXPECT_TRUE(r::contains(c.cluster->nets, std::string("D")));
+}
+
+// F6 through the copper leaves a zipped pair to its axis.
+TEST(Regress, RefineKeepsSections) {
+  Small x;
+  x.b.netClasses[0].clearance = mmToNm(0.2);
+  for (double at : {4.0, 36.0}) x.pad("A", at, 9), x.pad("B", at, 11);
+  auto two = [&](double x1, double y1, double x2, double y2) {
+    x.track("A", x1, y1 - 0.25, x2, y2 - 0.25, 0, 0.3), x.track("B", x1, y1 + 0.25, x2, y2 + 0.25, 0, 0.3);
+  };
+  two(8, 10, 14, 10), two(14, 10, 20, 16), two(20, 16, 26, 10), two(26, 10, 32, 10);
+  ASSERT_TRUE(zipTracks(x.b, {0, 1, 2, 3, 4, 5, 6, 7}));
+  x.track("A", 4, 9, 8, 9.75, 0, 0.3), x.track("B", 4, 11, 8, 10.25, 0, 0.3);
+  x.track("A", 32, 9.75, 36, 9, 0, 0.3), x.track("B", 32, 10.25, 36, 11, 0, 0.3);
+  topo::Topology::assignIds(x.b);
+  const auto was = conductors(x.b).size();
+  topo::refine(x.b, {});
+  EXPECT_EQ(x.b.zips.size(), 1u);
+  EXPECT_EQ(conductors(x.b).size(), was);
+}
+
+// Ends a nanometre apart on two sides of a cell's border meet, and so does an end on the middle of a wire.
+TEST(Regress, DelayOfAJoinedWire) {
+  for (const bool middle : {false, true}) {
+    Small x;
+    const int a = x.pad("S", 2, 10), c = x.pad("S", 20, middle ? 14 : 10);
+    x.track("S", 2, 10, 10, 10);
+    x.track("S", 10, 10, 20, 10);
+    if (middle) {
+      x.track("S", 15, 10, 20, 14);
+      x.b.tracks[1].b = Point(mm(18, 10));
+    } else {
+      x.b.tracks[0].b.x = 10000499;
+      x.b.tracks[1].a.x = 10000501;
+    }
+    SignalCluster k = cluster("SIG", {"S"});
+    k.source = {x.b.components[size_t(x.b.pads[size_t(a)].component)].ref, "1"};
+    k.signalList[0].receiver = {x.b.components[size_t(x.b.pads[size_t(c)].component)].ref, "1"};
+    x.b.hispeed.clusters = {k};
+    const auto d = signalDelays(x.b);
+    ASSERT_EQ(d.size(), 1u);
+    EXPECT_TRUE(d[0].routed) << middle;
+    EXPECT_NEAR(d[0].length / 1e6, middle ? 13 + std::hypot(5, 4) : 18, 0.01);
+  }
+}
+
+// A fanout keeps off the tracks laid by the same run.
+TEST(Regress, FanoutsSeeTheirTracks) {
+  Small x(4);
+  Board& b = x.b;
+  b.netClasses[0].trackWidth = mmToNm(0.15);
+  b.netClasses[0].clearance = mmToNm(0.1);
+  b.netClasses[0].viaDiameter = mmToNm(0.45);
+  b.netClasses[0].viaDrill = mmToNm(0.2);
+  b.layers[1].plane = b.layers[2].plane = true;
+  b.layers[1].planeNet = b.addNet("GND");
+  b.layers[2].planeNet = b.addNet("VCC");
+  Pad& g = b.pads[size_t(x.pad("GND", 10, 10, 0.6))];
+  g.shape.kind = PadShapeKind::Rect;
+  g.shape.h = mmToNm(1.6);
+  b.components[0].pos = Point(mm(10, 9));  // (the via goes to the end away from it)
+  b.pads[0].pos = Point(mm(10, 10));
+  // On the other side, where the GND via would go: it goes farther, its track over them.
+  for (double y : {11.0, 12.2, 8.9, 7.7, 6.5}) x.pad("X", 10, y, 0.6, 8);
+  b.pads[size_t(x.pad("VCC", 10.8, 11.6, 0.5))].angle = 180;
+  placeFanouts(b);
+  EXPECT_EQ(count(b, DrcViolation::Type::Clearance) + count(b, DrcViolation::Type::Short), 0u);
+}
+
+// Two pads of no net one over the other, and a wire of none across: the areas are made all the same.
+TEST(Regress, WiresToCopperByLooseCopper) {
+  Small x(1);
+  x.b.netClasses[0].clearance = mmToNm(0.2);
+  x.pad("A", 4, 4), x.pad("A", 26, 4);
+  x.track("A", 4, 4, 26, 4, 0, 0.3);
+  x.pad(nullptr, 12, 8, 2), x.pad(nullptr, 13, 8.3, 2), x.pad(nullptr, 13.2, 7.7, 1.5);
+  x.track(nullptr, 10, 7, 18, 9.5, 0, 0.3);
+  auto faults = [&] { return count(x.b, DrcViolation::Type::Clearance) + count(x.b, DrcViolation::Type::Short); };
+  const size_t was = faults();  // (of the loose copper among itself)
+  const auto res = wiresToCopper(x.b, {{x.b.findNet("A")}, {}});
+  EXPECT_EQ(res.areas, 1);
+  EXPECT_EQ(faults(), was);
+}
+
+// An arc with its middle on the chord is as long as the chord; an arc of more than half a turn rounds no corner.
+TEST(Regress, ArcsAtTheEdges) {
+  Track t;
+  t.a = Point(mm(0, 0));
+  t.b = Point(mm(1, 0));
+  t.mid = Point(mm(0.5, 0));
+  EXPECT_DOUBLE_EQ(t.length(), 1e6);
+
+  Graphic g;
+  g.kind = GraphicKind::Poly;
+  const double a = std::numbers::pi / 6;  // the sides come to the circle of radius 5 at its tangents, 240 degrees between
+  const Vec2 p = mm(5 * std::cos(a), -5 * std::sin(a)), q = mm(-5 * std::cos(a), -5 * std::sin(a));
+  g.pts = {mm(0, -10), p, q};
+  g.arcs = {0, 240, 0};
+  std::vector<Vec2> corners;
+  std::vector<double> radii;
+  polygonCorners(g, corners, radii, 5000);
+  EXPECT_GT(corners.size(), 6u) << "the arc in chords";
+  for (Vec2 c : corners) EXPECT_LT(c.len(), 10.1e6);
+  for (double x : radii) EXPECT_EQ(x, 0);
+}
+
+// A wire fixed by hand through another net's via: with the via gone, or moved off, the model has nothing against it.
+TEST(Regress, ViolationGoesWithItsVia) {
+  for (const bool gone : {false, true}) {
+    Small x;
+    x.pad("A", 4, 10), x.pad("A", 30, 10);
+    x.b.tracks[size_t(x.track("A", 4, 10, 30, 10))].locked = true;
+    Via v;
+    v.pos = Point(mm(15, 10));
+    v.diameter = mmToNm(0.8);
+    v.drill = mmToNm(0.4);
+    v.layers = 3;
+    v.net = x.b.addNet("B");
+    x.b.vias.push_back(v);
+    topo::Topology::assignIds(x.b);
+    topo::Topology t;
+    t.build(x.b);
+    ASSERT_FALSE(t.violations.empty());
+    Board now = x.b;
+    if (gone) now.vias.clear();
+    else now.vias[0].pos = Point(mm(15, 14));
+    if (t.follow(x.b, now)) EXPECT_TRUE(t.violations.empty()) << gone;
+  }
+}
+
+// The wires at a branch point made wider: the branch point of the live model is as wide as the one of a new model.
+TEST(Regress, BranchPointOfWiderWires) {
+  Small x;
+  x.pad("A", 4, 10), x.pad("A", 30, 10), x.pad("A", 17, 20);
+  x.track("A", 4, 10, 17, 10), x.track("A", 17, 10, 30, 10), x.track("A", 17, 10, 17, 20);
+  topo::Topology::assignIds(x.b);
+  auto widest = [](const topo::Topology& t) {
+    double w = 0;
+    for (const topo::Owner& o : t.owners)
+      if (o.kind == topo::Owner::Kind::Junction && o.layers) w = std::max(w, o.halfWidth);
+    return w;
+  };
+  topo::Topology t;
+  t.build(x.b);
+  Board now = x.b;
+  for (double w : {1.0, 0.3}) {
+    const Board was = now;
+    for (Track& k : now.tracks) k.width = mmToNm(w);
+    ASSERT_TRUE(t.follow(was, now));
+    EXPECT_DOUBLE_EQ(widest(t), mmToNm(w) / 2.0);
+  }
+}
+
+// Two branch points in one another's copper come together at the one a wire fixed by hand ends at.
+TEST(Regress, BranchPointsMeetAtTheFixedWire) {
+  Small x;
+  Board& b = x.b;
+  for (auto [px, py] : {std::pair{4.0, 6.0}, {4.0, 14.0}, {30.0, 6.0}, {30.0, 14.0}}) x.pad("A", px, py);
+  x.track("A", 4, 6, 15, 10, 0, 0.5), x.track("A", 4, 14, 15, 10, 0, 0.5), x.track("A", 15, 10, 15.2, 10, 0, 0.5);
+  x.track("A", 30, 6, 15.2, 10, 0, 0.5);
+  const int fixed = x.track("A", 30, 14, 15.2, 10, 0, 0.5);
+  b.tracks[size_t(fixed)].locked = true;
+  topo::Topology::assignIds(b);
+  const Track was = b.tracks[size_t(fixed)];
+  topo::Topology t;
+  t.build(b);
+  topo::mergeBranchPoints(b, t);
+  const auto it = r::find(b.tracks, was.id, &Track::id);
+  ASSERT_NE(it, b.tracks.end());
+  EXPECT_EQ(it->a, was.a);
+  EXPECT_EQ(it->b, was.b);
+}
+
+// A vertex put exactly on the line a wire takes through a triangle: every two crossings of the wire in turn are in
+// one triangle still.
+TEST(Regress, VertexOnAChord) {
+  for (const auto& at : {Vec2{17, 15}, Vec2{12, 15}, Vec2{20, 15}, Vec2{25, 15}}) {
+    Small x;
+    x.pad("A", 4, 15), x.pad("A", 36, 15), x.pad("B", 15, 5), x.pad("B", 15, 25), x.pad("B", 25, 5), x.pad("B", 25, 25);
+    x.track("A", 4, 15, 36, 15);
+    topo::Topology::assignIds(x.b);
+    topo::Topology t;
+    t.build(x.b);
+    topo::Owner o;
+    o.kind = topo::Owner::Kind::Via;
+    o.net = x.b.findNet("B");
+    o.c = mm(at.x, at.y);
+    o.halfWidth = 1e5;
+    o.shape = Shape::circle(o.c, o.halfWidth);
+    o.layers = 1;
+    ASSERT_GE(topo::insertOwner(t, o, false), 0);
+    const topo::LayerMesh& m = *t.mesh(0);
+    for (const topo::Wire& w : t.wires)
+      for (size_t k = 1; k < w.cross.size(); ++k) {
+        const topo::Edge &e = m.edges[size_t(t.crossings[size_t(w.cross[k - 1])].edge)], &f = m.edges[size_t(t.crossings[size_t(w.cross[k])].edge)];
+        EXPECT_TRUE(r::any_of(e.t, [&](int tri) { return tri >= 0 && r::contains(f.t, tri); })) << at.x << ", crossing " << k;
+      }
+  }
+}
+
+// «Остановить» before F6 has begun: nothing is taken out or moved.
+TEST(Regress, StoppedF6) {
+  auto lb = io::loadBoard(data("topor/Example_06/Signals.fst"));
+  ASSERT_TRUE(lb) << lb.error();
+  Board& b = **lb;
+  topo::Topology::assignIds(b);
+  topo::Topology t;
+  t.build(b);
+  const size_t vias = b.vias.size();
+  std::atomic<bool> stop = true;
+  topo::RefineModelOptions o;
+  o.cancel = &stop;
+  const auto res = topo::refineModel(b, t, o);
+  EXPECT_EQ(b.vias.size(), vias);
+  EXPECT_EQ(res.junctionMoves, 0);
+  EXPECT_LE(res.drawings, 2);
 }

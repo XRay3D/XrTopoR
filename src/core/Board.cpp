@@ -114,7 +114,9 @@ Polyline Track::path(double tol) const {
 }
 
 double Track::length() const {
-  return mid ? ArcGeom::fromThreePoints(a.v(), mid->v(), b.v()).length() : (b.v() - a.v()).len();
+  if (mid)
+    if (const auto g = ArcGeom::fromThreePoints(a.v(), mid->v(), b.v()); g.valid) return g.length();
+  return (b.v() - a.v()).len();  // (an arc of its middle on the chord too, as in path)
 }
 
 double Board::tracksLength() const {
@@ -269,6 +271,22 @@ Coord pairClearance(const std::vector<ClearancePair>& pairs, int netA, int netB,
   const Coord found = search();
   memo->of.emplace(key, found);
   return found;
+}
+
+double pairClearanceOr(const std::vector<ClearancePair>& pairs, NetsOfOne a, NetsOfOne b, LayerId layer, double own) {
+  if (pairs.empty()) return own;
+  double most = 0;
+  auto keep = [&](int x, int y) {
+    const Coord c = pairClearance(pairs, x, y, layer);
+    most = std::max(most, c > 0 ? double(c) : own);
+  };
+  keep(a.net, b.net);
+  if (a.second != kNoNet) keep(a.second, b.net);
+  if (b.second != kNoNet) {
+    keep(a.net, b.second);
+    if (a.second != kNoNet) keep(a.second, b.second);
+  }
+  return most;
 }
 
 Coord clearanceBetween(const std::vector<Coord>& byNet, const std::vector<LayerRule>& layerRules, const std::vector<ClearancePair>& pairs, int netA,
@@ -483,7 +501,7 @@ void polygonCorners(const Graphic& poly, std::vector<Vec2>& corners, std::vector
   std::vector<Vec2> corner(n);
   for (size_t k = 0; k < n; ++k) {
     const double deg = poly.arcOf(k);
-    if (deg == 0 || poly.arcOf((k + n - 1) % n) != 0 || poly.arcOf((k + 1) % n) != 0) continue;
+    if (deg == 0 || std::abs(deg) >= 180 || poly.arcOf((k + n - 1) % n) != 0 || poly.arcOf((k + 1) % n) != 0) continue;
     const Vec2 p0 = poly.pts[(k + n - 1) % n], a = poly.pts[k], b = poly.pts[(k + 1) % n], q0 = poly.pts[(k + 2) % n];
     auto arc = ArcGeom::fromThreePoints(a, arcMiddle(a, b, deg), b);
     if (!arc.valid) continue;
@@ -493,6 +511,7 @@ void polygonCorners(const Graphic& poly, std::vector<Vec2>& corners, std::vector
     const double den = da.cross(db);
     if (std::abs(den) < 1e-9) continue;
     const double s = (b - a).cross(db) / den;
+    if (s <= 0) continue;  // the sides meet behind the arc: no corner of theirs is rounded by it
     corner[k] = a + da * s;
     radius[k] = arc.radius;
     rounding[k] = 1;

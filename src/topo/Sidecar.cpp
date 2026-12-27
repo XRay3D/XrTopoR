@@ -664,6 +664,7 @@ std::expected<Topology, std::string> loadTopology(const Board& b, const std::str
       w.zone = o.at("zone").to_number<int>();
       w.pair = o.at("pair").to_number<int>();
       w.zip = o.at("zip").to_number<int>();
+      if (w.zip >= 0 && w.zip < int(b.zips.size())) w.net2 = b.zips[size_t(w.zip)].netN;
       if (auto* rr = o.if_contains("rerouted")) w.rerouted = rr->as_bool();
       t.wires.push_back(std::move(w));
     }

@@ -293,7 +293,8 @@ ViaResult removeVias(Board& b, Topology& t, const ViaOptions& o) {
 
   const int kAttempts = 12;
   int attempts = 0;
-  for (int pass = 0; pass < 12 && attempts < kAttempts; ++pass) {
+  auto stopped = [&] { return o.cancel && o.cancel->load(); };
+  for (int pass = 0; pass < 12 && attempts < kAttempts && !stopped(); ++pass) {
     std::vector<Cand> list = enumerate();
     if (pass == 0) r.candidates = int(list.size());
     if (list.empty()) break;
@@ -310,7 +311,7 @@ ViaResult removeVias(Board& b, Topology& t, const ViaOptions& o) {
     const size_t refusedBefore = refused.size();
     bool taken = false;
     std::vector<Cand> suspects;  // the candidates the last attempt was the worse for, left out of this one
-    while (!list.empty() && attempts < kAttempts) {
+    while (!list.empty() && attempts < kAttempts && !stopped()) {
       ++attempts;
       std::vector<Cand> laid;
       std::optional<Redrawn> drawn = attempt(list, laid);

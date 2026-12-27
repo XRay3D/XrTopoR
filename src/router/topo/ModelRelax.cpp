@@ -234,7 +234,9 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
   if (!prepareModel(t, o.flips, false, nFlips, r.violations)) return r;
   static const bool noBranches = std::getenv("XR_NO_BRANCHES") != nullptr;
   if (o.branches && o.owners.empty() && !noBranches) {
-    const RefineModelResult br = refineModel(b, t, branchesOnly());
+    RefineModelOptions bo = branchesOnly();
+    bo.cancel = o.cancel;
+    const RefineModelResult br = refineModel(b, t, bo);
     r.branches = br.branches;
     r.reattached = br.reattached;
     r.branchesMerged = br.branchesMerged;
@@ -531,6 +533,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
       double maxClr = double(b.maxClearance());
       for (const ClearancePair& p : b.nominalRules) maxClr = std::max(maxClr, double(p.clearance));
       std::vector<Vec2> shared = force;
+      std::set<std::pair<size_t, size_t>> met;  // the movable pairs, each shared once (either may be the one to see the other)
       for (size_t k = 0; k < objs.size(); ++k) {
         const int oi = objs[k].owner;
         const Owner& ob = t.owners[oi];
@@ -552,10 +555,10 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
           const bool movable = it != objOf.end() && clear[it->second].len2() == 0;
           const double theirs = movable ? force[it->second].dot(n) : 0.0;
           if (mine <= theirs) return;  // not pressing
+          if (movable && !met.insert({std::min(k, size_t(it->second)), std::max(k, size_t(it->second))}).second) return;
           const double both = movable ? (mine + theirs) / 2 : 0.0;
           shared[k] = shared[k] + n * (both - mine);
-          if (movable && it->second > k) shared[it->second] = shared[it->second] + n * (both - theirs);
-          else if (movable && it->second < k) {}  // the pair was shared from the other side
+          if (movable) shared[it->second] = shared[it->second] + n * (both - theirs);
         });
       }
       force = std::move(shared);
@@ -766,6 +769,7 @@ OptimizeModelResult optimizeModel(Board& b, Topology& t, const OptimizeModelOpti
       double nearest = 0;
       grid.near(ow.c, 1000, [&](int oj) {
         const Owner& x = bt.owners[oj];
+        if (x.kind != Owner::Kind::Pad && x.kind != Owner::Kind::Via) return;  // (the centre of a pour is no place for a wire's end)
         if (oj == ob.owner || x.net != ow.net || !(x.layers & ow.layers) || x.locked || x.shape.distance(ow.c) > 0) return;
         if (into < 0 || (x.c - ow.c).len() < nearest) {
           into = oj;

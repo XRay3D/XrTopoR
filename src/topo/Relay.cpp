@@ -46,7 +46,7 @@ bool chordsCross(double p, double q, double x, double y) {
 
 struct Chord {
   double a, b;
-  int net;
+  bool sameWay;  // of a wire that the one being laid may cross
 };
 // The chords of the wires through a triangle, `skip` left out (the wire being laid: its own run is no bar).
 std::vector<Chord> chordsOf(const Topology& t, const LayerMesh& m, int tri, int skip, const std::vector<int>* absent) {
@@ -61,7 +61,7 @@ std::vector<Chord> chordsOf(const Topology& t, const LayerMesh& m, int tri, int 
       const Wire& w = t.wires[c.wire];
       const double here = perimeter(m, tri, i, double(k + 1) / (n + 1));
       // To the corner opposite, when the wire ends there.
-      if ((c.idx == 0 && T.v[i] == w.endVertex[0]) || (c.idx == int(w.cross.size()) - 1 && T.v[i] == w.endVertex[1])) out.push_back({here, double(i), w.net});
+      if ((c.idx == 0 && T.v[i] == w.endVertex[0]) || (c.idx == int(w.cross.size()) - 1 && T.v[i] == w.endVertex[1])) out.push_back({here, double(i), Wire::mayCross(w, t.wires[size_t(skip)])});
       // To its next crossing, when that is on another edge of this triangle (each chord once).
       if (c.idx + 1 < int(w.cross.size())) {
         const Crossing& d = t.crossings[w.cross[c.idx + 1]];
@@ -69,7 +69,7 @@ std::vector<Chord> chordsOf(const Topology& t, const LayerMesh& m, int tri, int 
         if (j >= 0 && j != i) {
           const Edge& F = m.edges[d.edge];
           const int kf = int(r::find(F.cross, w.cross[c.idx + 1]) - F.cross.begin());
-          out.push_back({here, perimeter(m, tri, j, double(kf + 1) / (F.cross.size() + 1)), w.net});
+          out.push_back({here, perimeter(m, tri, j, double(kf + 1) / (F.cross.size() + 1)), Wire::mayCross(w, t.wires[size_t(skip)])});
         }
       }
     }
@@ -246,7 +246,7 @@ std::optional<RelayPath> findRelay(const Topology& t, int wi, const std::vector<
   };
   auto planar = [&](int tri, double p, double q) {
     for (const Chord& c : chords(tri))
-      if (c.net != w.net && chordsCross(p, q, c.a, c.b)) return false;
+      if (!c.sameWay && chordsCross(p, q, c.a, c.b)) return false;
     return true;
   };
   // Crossing edge e at the gap: does it still fit, and where does the wire cross?

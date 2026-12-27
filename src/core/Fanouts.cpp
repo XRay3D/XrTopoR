@@ -46,6 +46,12 @@ struct Room {
     int net;
   };
   std::vector<Placed> placed;
+  struct Laid {
+    Shape wire;
+    int net;
+    LayerId layer;
+  };
+  std::vector<Laid> laid;  // the tracks of this run (`idx` is of the board before it)
   std::vector<std::pair<Vec2, Vec2>> edge;  // the outline's sides
 
   explicit Room(const Board& board) : b(board), copper(board.allCopperMask()), maxClr(double(board.maxClearance())) {
@@ -72,6 +78,9 @@ struct Room {
     for (const Placed& q : placed)
       if ((q.at - p).len() < r + q.r + (q.net == net && net != kNoNet ? 0.0 : clearance(net, q.net, 0))) return false;
     const Shape via = Shape::circle(p, r);
+    for (const Laid& q : laid)
+      if (q.net != net)
+        if (const double need = clearance(net, q.net, q.layer); via.distance(q.wire, need) < need) return false;
     bool ok = true;
     idx.query(via.bbox().inflated(maxClr), copper, [&](ItemRef it) {
       if (!ok || (it.type != ItemType::Track && it.type != ItemType::Pad && it.type != ItemType::Via)) return;
@@ -94,6 +103,9 @@ struct Room {
     const Shape wire = Shape::capsule(a, c, width / 2);
     for (const Placed& q : placed)
       if (q.net != net && wire.distance(q.at) < q.r + clearance(net, q.net, layer)) return false;
+    for (const Laid& q : laid)
+      if (q.net != net && q.layer == layer)
+        if (const double need = clearance(net, q.net, layer); wire.distance(q.wire, need) < need) return false;
     bool ok = true;
     idx.query(wire.bbox().inflated(maxClr), LayerMask(1) << layer, [&](ItemRef it) {
       if (!ok || (it.type != ItemType::Track && it.type != ItemType::Pad && it.type != ItemType::Via)) return;
@@ -260,6 +272,7 @@ struct Maker {
     t.layer = layerOf(p);
     t.net = p.net;
     b.tracks.push_back(t);
+    room.laid.push_back({Shape::capsule(t.a.v(), t.b.v(), t.width / 2.0), t.net, t.layer});
   }
   // The pad's fanout: the via at `at`, the track to it.
   void fanout(int pad, Vec2 at) {
@@ -350,8 +363,9 @@ struct Maker {
         if (s < 0) continue;
         const Pad& p = b.pads[size_t(wanted[w])];
         const Vec2 at = where[{int(w - from), s}];
-        // (Two vias moved towards each other within their cells: the second is left for the next turn.)
-        if (!room.viaFits(at, p.net, viaRadius(p.net))) continue;
+        // (Two vias moved towards each other within their cells, two tracks across each other: the second is left for
+        // the next turn.)
+        if (!room.viaFits(at, p.net, viaRadius(p.net)) || !room.trackFits(p.pos.v(), at, widthFor(p), p.net, layerOf(p))) continue;
         taken[size_t(s)] = 1;
         fanout(wanted[w], at);
       }

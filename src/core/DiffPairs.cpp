@@ -192,23 +192,34 @@ bool rebuildZip(Board& b, int zip, const ZipEnds& was) {
   return true;
 }
 
+namespace {
+// The conductors laid by the changed axis; an axis that gives none (its last piece pulled to a point) stays as it was.
+bool rebuildOr(Board& b, int zip, const ZipEnds& ends, std::vector<Track>& was) {
+  if (rebuildZip(b, zip, ends)) return true;
+  b.zips[size_t(zip)].axis = std::move(was);
+  return false;
+}
+}  // namespace
+
 bool moveAxisVertex(Board& b, int zip, int k, Vec2 to) {
   if (zip < 0 || zip >= int(b.zips.size()) || b.zips[size_t(zip)].fixed) return false;
   std::vector<Track>& axis = b.zips[size_t(zip)].axis;
   const int n = int(axis.size());
   if (k < 0 || k > n || n == 0) return false;
-  const ZipEnds was = zipEnds(b, zip);
+  const ZipEnds ends = zipEnds(b, zip);
+  std::vector<Track> was = axis;
   if (k > 0) edit::stretchEnds(axis[size_t(k - 1)], axis[size_t(k - 1)].a.v(), to);
   if (k < n) edit::stretchEnds(axis[size_t(k)], to, axis[size_t(k)].b.v());
   std::erase_if(axis, [](const Track& t) { return t.a == t.b; });
-  return rebuildZip(b, zip, was);
+  return rebuildOr(b, zip, ends, was);
 }
 
 bool bendAxis(Board& b, int zip, int k, Vec2 to) {
   if (zip < 0 || zip >= int(b.zips.size()) || b.zips[size_t(zip)].fixed) return false;
   std::vector<Track>& axis = b.zips[size_t(zip)].axis;
   if (k < 0 || k >= int(axis.size())) return false;
-  const ZipEnds was = zipEnds(b, zip);
+  const ZipEnds ends = zipEnds(b, zip);
+  std::vector<Track> was = axis;
   Track& t = axis[size_t(k)];
   if (t.mid) {
     if (distPointSegment(to, t.a.v(), t.b.v()) < 1000) t.mid.reset();  // on the chord: a line
@@ -219,7 +230,7 @@ bool bendAxis(Board& b, int zip, int k, Vec2 to) {
     second.a = Point(to);
     axis.insert(axis.begin() + k + 1, second);
   }
-  return rebuildZip(b, zip, was);
+  return rebuildOr(b, zip, ends, was);
 }
 
 bool moveAxisPiece(Board& b, int zip, int k, Vec2 d) {
@@ -227,14 +238,15 @@ bool moveAxisPiece(Board& b, int zip, int k, Vec2 d) {
   std::vector<Track>& axis = b.zips[size_t(zip)].axis;
   const int n = int(axis.size());
   if (k < 0 || k >= n) return false;
-  const ZipEnds was = zipEnds(b, zip);
+  const ZipEnds ends = zipEnds(b, zip);
+  std::vector<Track> was = axis;
   Track& t = axis[size_t(k)];
   t.a = Point(t.a.v() + d);
   t.b = Point(t.b.v() + d);
   if (t.mid) t.mid = Point(t.mid->v() + d);
   if (k > 0) edit::stretchEnds(axis[size_t(k - 1)], axis[size_t(k - 1)].a.v(), t.a.v());
   if (k + 1 < n) edit::stretchEnds(axis[size_t(k + 1)], t.b.v(), axis[size_t(k + 1)].b.v());
-  return rebuildZip(b, zip, was);
+  return rebuildOr(b, zip, ends, was);
 }
 
 void swapZipNets(Board& b, int zip) {

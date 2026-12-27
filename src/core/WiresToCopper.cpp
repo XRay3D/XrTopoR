@@ -154,12 +154,11 @@ WiresToCopperResult wiresToCopper(Board& b, const WiresToCopper& what) {
 
   std::vector<Zone> made;
   for (const auto& [layer, nets] : netsOn) {
-    // The copper of the layer by body: a net's all in one, each thing of no net its own.
+    // The copper of the layer by body: a net's all in one, all that is of no net in one (its things may overlap).
     std::map<int, std::vector<BMulti>> parts;
     std::map<int, int> netOf;  // colour -> net
-    int lone = int(b.nets.size()) + 1;
     auto colourFor = [&](int net) {
-      const int c = net == kNoNet ? lone++ : net + 1;
+      const int c = net == kNoNet ? int(b.nets.size()) + 1 : net + 1;
       netOf[c] = net;
       return c;
     };
@@ -201,18 +200,17 @@ WiresToCopperResult wiresToCopper(Board& b, const WiresToCopper& what) {
     {
       std::set<std::pair<int, int>> crossing;
       const LayerMask mask = LayerMask(1) << layer;
-      auto colourOfItem = [&](ItemRef r) { return itemNet(b, r) == kNoNet ? -1 : itemNet(b, r) + 1; };
+      auto colourOfItem = [&](ItemRef r) { return colourFor(itemNet(b, r)); };
       for (ItemType type : {ItemType::Pad, ItemType::Track, ItemType::Via, ItemType::Zone}) {
         const int n = type == ItemType::Pad ? int(b.pads.size()) : type == ItemType::Track ? int(b.tracks.size()) : type == ItemType::Via ? int(b.vias.size()) : int(b.zones.size());
         for (int i = 0; i < n; ++i) {
           const ItemRef r{type, i};
           if (!(itemLayers(b, r) & mask)) continue;
           const int ca = colourOfItem(r);
-          if (ca < 0) continue;
           const std::vector<Shape> mine = itemShapes(b, r, 0, layer);
           idx.query(itemBBox(b, r), mask, [&](ItemRef o) {
             const int cb = colourOfItem(o);
-            if (cb < 0 || cb == ca || crossing.contains({std::min(ca, cb), std::max(ca, cb)})) return;
+            if (cb == ca || crossing.contains({std::min(ca, cb), std::max(ca, cb)})) return;
             for (const Shape& s : mine)
               for (const Shape& t : itemShapes(b, o, 0, layer))
                 if (s.distance(t, 100) <= 50) {

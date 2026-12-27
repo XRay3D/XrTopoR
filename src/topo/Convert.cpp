@@ -176,7 +176,7 @@ std::vector<Violation> Topology::findCrossings(const LayerMesh& m) const {
         for (size_t j = i + 1; j < cs.size(); ++j) {
           const Chord& x = cs[i];
           const Chord& y = cs[j];
-          if (wires[x.wire].net == wires[y.wire].net) continue;
+          if (Wire::mayCross(wires[x.wire], wires[y.wire])) continue;
           if (inside(y.s0, x.s0, x.s1) == inside(y.s1, x.s0, x.s1)) continue;
           Violation v;
           v.kind = Violation::Kind::Crossing;
@@ -195,7 +195,7 @@ std::vector<Violation> Topology::findCrossings(const LayerMesh& m) const {
     if (E.along < 0) continue;
     for (int cid : E.cross) {
       int other = crossings[cid].wire;
-      if (wires[other].net == wires[E.along].net) continue;
+      if (Wire::mayCross(wires[other], wires[E.along])) continue;
       Violation v;
       v.kind = Violation::Kind::Crossing;
       v.wireA = E.along;
@@ -256,6 +256,8 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
     const ZippedWire& zip = b.zips[size_t(zipIndex)];
     w.pair = b.zipPair(zipIndex);
     w.zip = zipIndex;
+    w.net2 = zip.netN;
+    w.clr = std::max(w.clr, b.clearance(zip.netN, c.layer));
     w.widthMin = w.width;
     w.locked |= zip.fixed || r::any_of(zip.axis, [](const Track& t) { return t.serp >= 0; });
   }
@@ -361,7 +363,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
       box.add(p);
       box.add(q);
       x.idx.query(box.inflated(w.width), LayerMask(1) << c.layer, [&](ItemRef r) {
-        if (through || (r.type != ItemType::Pad && r.type != ItemType::Via) || itemNet(b, r) == c.net) return;
+        if (through || (r.type != ItemType::Pad && r.type != ItemType::Via) || itemNet(b, r) == c.net || (w.net2 != kNoNet && itemNet(b, r) == w.net2)) return;
         for (const Shape& s : itemShapes(b, r, 0, c.layer))
           if (s.distanceToSegment(p, q) < 0) through = r;
       });
@@ -375,7 +377,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
       box.add(p);
       box.add(q);
       x.idx.query(box.inflated(w.width), LayerMask(1) << c.layer, [&](ItemRef r) {
-        if (bent || through || (r.type != ItemType::Pad && r.type != ItemType::Via) || itemNet(b, r) == c.net) return;
+        if (bent || through || (r.type != ItemType::Pad && r.type != ItemType::Via) || itemNet(b, r) == c.net || (w.net2 != kNoNet && itemNet(b, r) == w.net2)) return;
         for (const Shape& s : itemShapes(b, r)) {
           if (s.distanceToSegment(p, q) >= 0) continue;
           if (w.locked || round == 59) {
@@ -388,7 +390,7 @@ std::optional<Laid> layChain(Topology& self, LayContext& x, const WireChain& c, 
           if (n.len() < 1) n = {1, 0};
           n = n.normalized();
           Vec2 x = at;
-          const double want = double(b.clearance(c.net, itemNet(b, r), c.layer)) + w.width / 2.0;
+          const double want = self.clearance(itemNet(b, r), w) + w.width / 2.0;
           for (int it = 0; it < 40 && s.distance(x) < want; ++it) x = x + n * (want - s.distance(x) + 100);
           sk.insert(sk.begin() + long(k), x);
           bent = true;
@@ -634,7 +636,68 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
   std::erase_if(chains, [](const WireChain& c) { return c.closed || c.path.size() < 2; });
   // The zipped sections of the differential pairs: one chain each, the axis as its path (the pair's one wire,
   // as wide as the pair), the conductors as its tracks.
+  // A section that stays as it lies is cut at its bends, a clasp in each: to the model a wire is taut between its ends
+  // and its bends are nobody's (as a fixed wire's joints are its ends) — the wires beside a fixed pair were laid
+  // straight across its corner.
   std::vector<int> chainZip(chains.size(), -1);
+  struct Bend {
+    size_t before;  // the chain that ends there; the next one begins
+    Vec2 pt[2];     // the negative and the positive conductor's corner
+  };
+  std::vector<Bend> bends;
+  auto cutAtBends = [&](int z, const WireChain& whole) {
+    const ZippedWire& zip = b.zips[size_t(z)];
+    std::vector<WireChain> pieces(1);
+    std::vector<std::array<Vec2, 2>> at;
+    auto open = [&](WireChain& c) { c.layer = whole.layer, c.net = whole.net, c.width = whole.width; };
+    open(pieces.back());
+    // The conductors' corners nearest a point of the axis; no such corner: the conductors are not cut there.
+    auto cornersAt = [&](Vec2 p, std::array<Vec2, 2>& pt) {
+      double best[2] = {double(whole.width), double(whole.width)};
+      bool found[2] = {false, false};
+      for (int ti : whole.tracks) {
+        const Track& t = b.tracks[size_t(ti)];
+        const int side = t.net == zip.netP;
+        for (Vec2 q : {t.a.v(), t.b.v()})
+          if (double d = (q - p).len(); d < best[side]) best[side] = d, pt[size_t(side)] = q, found[side] = true;
+      }
+      return found[0] && found[1];
+    };
+    std::array<Vec2, 2> last{}, end{};
+    if (!cornersAt(whole.a(), last) || !cornersAt(whole.b(), end)) return pieces = {whole}, std::pair{pieces, at};
+    const double apart = double(whole.width) / 2;
+    auto clear = [&](const std::array<Vec2, 2>& x, const std::array<Vec2, 2>& y) {
+      return distSegmentSegment(x[0], x[1], y[0], y[1]) > apart;
+    };
+    for (size_t i = 0; i < zip.axis.size(); ++i) {
+      const Track& t = zip.axis[i];
+      for (Vec2 p : t.path(20000))
+        if (pieces.back().path.empty() || (p - pieces.back().path.back()).len2() >= 1) pieces.back().path.push_back(p);
+      if (i + 1 == zip.axis.size() || pieces.back().path.size() < 2) continue;
+      const Track& n = zip.axis[i + 1];
+      const Vec2 in = (t.b.v() - t.a.v()).normalized(), out = (n.b.v() - n.a.v()).normalized();
+      std::array<Vec2, 2> pt{};
+      if ((!t.isArc() && !n.isArc() && std::abs(in.cross(out)) < 0.02 && in.dot(out) > 0) || !cornersAt(t.b.v(), pt) || !clear(last, pt) || !clear(pt, end)) continue;
+      const Vec2 joint = pieces.back().path.back();
+      pieces.emplace_back();
+      open(pieces.back());
+      pieces.back().path.push_back(joint);
+      at.push_back(pt);
+      last = pt;
+    }
+    for (int ti : whole.tracks) {  // each conductor's track with the piece it runs along
+      const Track& t = b.tracks[size_t(ti)];
+      const Vec2 mid = t.mid ? t.mid->v() : (t.a.v() + t.b.v()) * 0.5;
+      size_t best = 0;
+      double bd = 1e300;
+      for (size_t k = 0; k < pieces.size(); ++k)
+        for (size_t q = 1; q < pieces[k].path.size(); ++q)
+          if (double d = distPointSegment(mid, pieces[k].path[q - 1], pieces[k].path[q]); d < bd) bd = d, best = k;
+      pieces[best].tracks.push_back(ti);
+    }
+    if (r::any_of(pieces, [](const WireChain& c) { return c.path.size() < 2 || c.tracks.empty(); })) return pieces = {whole}, at.clear(), std::pair{pieces, at};
+    return std::pair{pieces, at};
+  };
   for (int z = 0; z < int(b.zips.size()); ++z) {
     const ZippedWire& zip = b.zips[size_t(z)];
     if (zip.axis.empty() || zip.netP < 0 || zip.netN < 0) continue;
@@ -648,8 +711,19 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
     for (size_t i = 0; i < b.tracks.size(); ++i)
       if (b.tracks[i].zip == z) c.tracks.push_back(int(i));
     if (c.path.size() < 2) continue;
-    chains.push_back(std::move(c));
-    chainZip.push_back(z);
+    const bool stays = zip.fixed || r::any_of(zip.axis, [](const Track& t) { return t.serp >= 0; }) ||
+                       r::any_of(c.tracks, [&](int ti) { return b.tracks[size_t(ti)].locked || b.tracks[size_t(ti)].serp >= 0; });
+    if (!stays) {
+      chains.push_back(std::move(c));
+      chainZip.push_back(z);
+      continue;
+    }
+    auto [pieces, at] = cutAtBends(z, c);
+    for (size_t k = 0; k < pieces.size(); ++k) {
+      if (k < at.size()) bends.push_back({chains.size(), {at[k][0], at[k][1]}});
+      chains.push_back(std::move(pieces[k]));
+      chainZip.push_back(z);
+    }
   }
   // The double crossings of wires taken apart, before their ends and walks (untangleChains: a wire
   // drawn across two others and back lies beside them; a locked one, a pair's, stays as drawn).
@@ -663,14 +737,20 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
   // nearest the axis end (where the single wires to the pads start, exactly as the tracks have them) and the
   // centre between them (where the pair's wire ends).
   std::map<int, std::array<int, 2>> claspOf;  // zip -> owners at its start and end
+  std::vector<std::array<int, 2>> claspsOf(chains.size(), {-1, -1});  // ... and per piece of a section
   for (size_t ci = 0; ci < chains.size(); ++ci) {
     if (chainZip[ci] < 0) continue;
     const WireChain& c = chains[ci];
     const ZippedWire& zip = b.zips[size_t(chainZip[ci])];
     for (int end = 0; end < 2; ++end) {
+      if (claspsOf[ci][size_t(end)] >= 0) continue;  // (the bend the piece before ended at)
+      const Bend* bend = nullptr;
+      if (end == 1)
+        if (auto it = r::find(bends, ci, &Bend::before); it != bends.end()) bend = &*it;
       const Vec2 at = end ? c.b() : c.a();
       Vec2 pt[2] = {at, at};  // [0]: the negative net's conductor end, [1]: the positive's
-      for (int side = 0; side < 2; ++side) {
+      if (bend) pt[0] = bend->pt[0], pt[1] = bend->pt[1];
+      for (int side = 0; side < 2 && !bend; ++side) {
         const int net = side ? zip.netP : zip.netN;
         double best = 1e300;
         for (int ti : c.tracks) {
@@ -691,10 +771,12 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
       o.layers = LayerMask(1) << zip.layer;
       o.pair = b.zipPair(chainZip[ci]);
       o.zip = chainZip[ci];
-      o.claspEnd = end;
+      o.claspEnd = bend ? -1 : end;
       owners.push_back(std::move(o));
       scratch.corners.emplace_back();
-      claspOf[chainZip[ci]][size_t(end)] = int(owners.size() - 1);
+      claspsOf[ci][size_t(end)] = int(owners.size() - 1);
+      if (bend) claspsOf[ci + 1][0] = int(owners.size() - 1);
+      else claspOf[chainZip[ci]][size_t(end)] = int(owners.size() - 1);
     }
   }
   // A single wire's end at a clasp: the conductor end of its net, within the join tolerance.
@@ -733,8 +815,8 @@ void Topology::convertWires(const Board& b, BuildScratch& scratch) {
   for (size_t ci = 0; ci < chains.size(); ++ci) {
     const WireChain& c = chains[ci];
     if (chainZip[ci] >= 0) {
-      ends[ci][0].owner = claspOf[chainZip[ci]][0];
-      ends[ci][1].owner = claspOf[chainZip[ci]][1];
+      ends[ci][0].owner = claspsOf[ci][0];
+      ends[ci][1].owner = claspsOf[ci][1];
       continue;
     }
     for (int end = 0; end < 2; ++end) {
@@ -957,7 +1039,12 @@ bool Topology::follow(const Board& old, const Board& now, std::vector<int>* wire
   for (int i = 0; i < int(now.vias.size()); ++i) {
     if (!now.vias[size_t(i)].id || !nowVia.emplace(now.vias[size_t(i)].id, i).second) return refused(2);
   }
-  auto moved = [&](int owner, Vec2 d) { return owner < 0 || d.len2() < 1 || moveOwner(*this, owner, d) >= 1 - 1e-9; };
+  std::set<int> elsewhere;  // the owners that moved
+  auto moved = [&](int owner, Vec2 d) {
+    if (owner < 0 || d.len2() < 1) return true;
+    elsewhere.insert(owner);
+    return moveOwner(*this, owner, d) >= 1 - 1e-9;
+  };
   std::vector<int> gone, viaOwnerNow(now.vias.size(), -1);
   size_t met = 0;
   for (size_t i = 0; i < old.vias.size(); ++i) {
@@ -996,6 +1083,7 @@ bool Topology::follow(const Board& old, const Board& now, std::vector<int>* wire
       if (size_t(pi) < padOwner.size() && padOwner[size_t(pi)] >= 0) body.push_back(padOwner[size_t(pi)]);
     }
     if (body.empty() || (turn == 0 && shift.len2() < 1)) continue;
+    elsewhere.insert(body.begin(), body.end());
     if (turn != 0 && turnOwners(*this, body, a.pos.v(), turn) < 1 - 1e-9) return refused(6);
     if (shift.len2() >= 1 && moveOwners(*this, body, shift) < 1 - 1e-9) return refused(6);
   }
@@ -1060,6 +1148,12 @@ bool Topology::follow(const Board& old, const Board& now, std::vector<int>* wire
     if (!ids.contains(tr.id)) changed.push_back(tr.id);
   changed.insert(changed.end(), touched.begin(), touched.end());
   changed.insert(changed.end(), around.begin(), around.end());
+  // A wire that ran through copper that moved or is gone: laid again and judged anew.
+  elsewhere.insert(gone.begin(), gone.end());
+  for (const Violation& v : violations)
+    if (v.kind == Violation::Kind::ThroughPad && v.wireA >= 0 && elsewhere.contains(v.owner))
+      for (uint32_t id : wires[size_t(v.wireA)].tracks)
+        if (ids.contains(id)) changed.push_back(id);
   const size_t wiresWere = wires.size();
   if (!relayTracks(now, changed, gone, wireMap)) return refused(18);
   if (wireMap) wireMap->resize(wiresWere);  // (the wires it laid were numbered after them for a while)
@@ -1146,6 +1240,8 @@ bool Topology::relayTracks(const Board& b, const std::vector<uint32_t>& changedI
   std::vector<WireChain> chains;
   std::vector<char> take;
   std::vector<std::array<int, 2>> ends;
+  std::set<int> resized;  // the branch points there were, with wires laid to them again
+  std::vector<std::pair<LayerMesh*, int>> stale;  // the edges about those of another width: measured again at the end
   auto claspAt = [&](Vec2 p, int net, LayerId layer, Coord width) {
     const double tol = std::max(edit::kJoinTol, 0.1 * double(width));
     for (int oi = 0; oi < int(owners.size()); ++oi) {
@@ -1273,6 +1369,8 @@ bool Topology::relayTracks(const Board& b, const std::vector<uint32_t>& changedI
             if (oi < 0) return refused(16);
             junctions.push_back({p, c.net, c.layer, oi, 0});
             made.push_back(oi);
+          } else {
+            resized.insert(oi);
           }
           it = junctionAt.emplace(key, oi).first;
         }
@@ -1308,6 +1406,22 @@ bool Topology::relayTracks(const Board& b, const std::vector<uint32_t>& changedI
       if (take[ci])
         for (int ti : chains[ci].tracks) laidAgain.insert(b.tracks[size_t(ti)].id);
     std::erase_if(ownerTracks, [&](const std::pair<int, uint32_t>& ot) { return laidAgain.contains(ot.second); });
+  }
+  // A branch point there was before is as wide as the widest wire that ends at it now (the build's rule).
+  for (int oi : resized) {
+    Owner& o = owners[size_t(oi)];
+    double wdt = 0;
+    for (size_t ci = 0; ci < chains.size(); ++ci)
+      if (take[ci] && r::contains(ends[ci], oi)) wdt = std::max(wdt, double(chains[ci].width));
+    for (int wi = 0; wi < int(wires.size()); ++wi)
+      if (!out.contains(wi) && r::contains(wires[size_t(wi)].end, oi)) wdt = std::max(wdt, double(wires[size_t(wi)].width));
+    if (wdt / 2.0 == o.halfWidth) continue;
+    o.halfWidth = wdt / 2.0;
+    o.shape = Shape::circle(o.c, o.halfWidth);
+    for (LayerMesh& m : layers)
+      if (oi < int(m.ownerVerts.size()))
+        for (int v : m.ownerVerts[size_t(oi)])
+          for (int e : starEdges(m, v)) stale.push_back({&m, e});
   }
   // Out: their crossings off the edges, their ends' branch points one wire fewer.
   std::set<int> endsOut;  // the branch points the wires taken out ended at
@@ -1497,6 +1611,8 @@ bool Topology::relayTracks(const Board& b, const std::vector<uint32_t>& changedI
   for (int oi : endsOut)
     if (!degree.contains(oi) && owners[size_t(oi)].layers) removeOwner(*this, oi);
   for (Junction& j : junctions) j.degree = degree.contains(j.owner) ? degree[j.owner] : 0;
+  for (auto [m, e] : stale)
+    if (m->edges[size_t(e)].v[0] >= 0) refreshEdge(*this, *m, e);
   std::erase_if(ownerTracks, [&](const std::pair<int, uint32_t>& ot) { return !trackOf.contains(ot.second); });
   r::sort(ownerTracks);
   ownerTracks.erase(std::unique(ownerTracks.begin(), ownerTracks.end()), ownerTracks.end());

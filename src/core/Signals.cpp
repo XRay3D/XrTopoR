@@ -238,9 +238,9 @@ ClusterResult buildCluster(const Board& b, const HiSpeed& h, int sourcePad, cons
   // from go (not the source's), and nothing more is reached through them.
   std::vector<int> nets{n0};
   std::set<int> banned;
-  for (size_t k = 0; k < nets.size(); ++k) {
+  for (size_t k = 0; k < nets.size();) {
     const int n = nets[k];
-    if (banned.contains(n)) continue;
+    bool out = false;  // (the net itself: the next one has come to its place)
     for (const Circuit::Step& st : circuit.steps(n, true)) {
       const std::string& name = b.nets[size_t(st.net)].name;
       if (r::contains(nets, st.net) || banned.contains(st.net) || excluded(s, name) || clusterWith(h, name) || opposite(name0, name, s)) continue;
@@ -251,10 +251,12 @@ ClusterResult buildCluster(const Board& b, const HiSpeed& h, int sourcePad, cons
         if (n != n0) {
           banned.insert(n);
           std::erase(nets, n);
+          out = true;
         }
         break;
       }
     }
+    if (!out) ++k;
   }
   SignalCluster c;
   c.source = pinOf(b, sourcePad);

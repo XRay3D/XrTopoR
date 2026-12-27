@@ -1039,9 +1039,7 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
   // such rules (clearances between net groups), else the larger of their own.
   auto clrTo = [&](const OPt& o, const RealWire& w) {
     if (o.net == kBoardEdge) return o.clr;  // a wall: its own clearance alone (none from a keepout)
-    double c = std::max(o.clr, double(w.clearance));
-    if (o.net >= 0 && w.net >= 0 && !b.pairRules.empty())
-      if (Coord p = pairClearance(b.pairRules, o.net, w.net, w.layer); p > 0) c = double(p);
+    const double c = pairClearanceOr(b.pairRules, {o.net}, w.nets(), w.layer, std::max(o.clr, double(w.clearance)));
     if (!nominal || o.net < 0 || w.net < 0) return c;
     double share = shareOfAll;
     if (share < 0) {
@@ -1052,9 +1050,7 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
     return share <= 0 ? c : c + share * std::max(0.0, double(b.clearanceNom(o.net, w.net, w.layer)) - c);
   };
   auto clrBetween = [&](const RealWire& x, const RealWire& y) {
-    double c = std::max(double(x.clearance), double(y.clearance));
-    if (x.net >= 0 && y.net >= 0 && !b.pairRules.empty())
-      if (Coord p = pairClearance(b.pairRules, x.net, y.net, x.layer); p > 0) c = double(p);
+    const double c = pairClearanceOr(b.pairRules, x.nets(), y.nets(), x.layer, std::max(double(x.clearance), double(y.clearance)));
     if (!wireNominal || x.net < 0 || y.net < 0 || x.net == y.net) return c;
     double share = shareOfAll;
     if (share < 0) {
@@ -1158,10 +1154,10 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
       std::vector<double> a(n), bb(n);
       // Own-net obstacles (the wire's pad corners, its vias) are no constraint: the centre line may
       // pass through the point itself, so no radius there at all.
-      // Own copper: the wire's net's, and a clasp's of its pair (all three points to the pair's wire, the
-      // centre to the single wires of its nets).
+      // Own copper: of the wire's net (a pair's wire: of either), and the centre of a clasp of it.
       auto own = [&](const OPt& o, const RealWire& w) {
-        return (o.net == w.net && w.net != kNoNet) || (o.pair >= 0 && o.pair == w.pair && (w.zip >= 0 || o.claspCentre));
+        auto ofWire = [&](int net) { return net >= 0 && (net == w.net || net == w.netN); };
+        return ofWire(o.net) || ofWire(o.net2);
       };
       auto wAt = [&](int k) { return hw[list[k].first][list[k].second]; };
       // The safety margin against tessellation is dropped where the wires fit exactly without it
@@ -2026,8 +2022,8 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
       for (size_t i = 0; i < now.pts.size(); ++i) {
         const OPt& x = now.pts[i];
         const OPt& y = old.pts[i];
-        bool same = x.p == y.p && x.r == y.r && x.clr == y.clr && x.net == y.net && x.shape == y.shape && x.owner == y.owner && x.pair == y.pair &&
-                    x.claspCentre == y.claspCentre && x.round == y.round && now.adj[i].size() == old.adj[i].size();
+        bool same = x.p == y.p && x.r == y.r && x.clr == y.clr && x.net == y.net && x.shape == y.shape && x.owner == y.owner && x.net2 == y.net2 &&
+                    x.round == y.round && now.adj[i].size() == old.adj[i].size();
         for (size_t k = 0; same && k < now.adj[i].size(); ++k) same = now.adj[i][k].to == old.adj[i][k].to && now.adj[i][k].r == old.adj[i][k].r;
         ptChanged[li][i] = !same;
       }
@@ -2042,7 +2038,7 @@ bool drawWires(const Board& b, const std::vector<RealWire>& wires, const Realize
       const Polyline& sx = sketches[wi];
       const Polyline& sy = was.in.sketches[wi];
       bool same = x.net == y.net && x.layer == y.layer && x.width == y.width && x.widthMin == y.widthMin && x.clearance == y.clearance && x.zip == y.zip &&
-                  x.pair == y.pair && x.condWidth == y.condWidth && x.netN == y.netN && x.pSide == y.pSide && hits[wi].size() == was.in.hits[wi].size() &&
+                  x.condWidth == y.condWidth && x.netN == y.netN && x.pSide == y.pSide && hits[wi].size() == was.in.hits[wi].size() &&
                   (sx.size() < 2) == (sy.size() < 2) && was.d.rooms[wi].size() == hits[wi].size();
       for (size_t k = 0; same && k < hits[wi].size(); ++k) {
         const EdgeHit& h = hits[wi][k];

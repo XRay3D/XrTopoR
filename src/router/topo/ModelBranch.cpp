@@ -397,7 +397,7 @@ BranchResult splitBranches(Board& b, Topology& t, const BranchOptions& o) {
   // All of them at once; when the model of the edited tracks does not stand (wires crossing), or the drawing
   // is no better, the splits near what went wrong are left out and the rest tried again.
   std::vector<char> out(splits.size(), 0);
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  for (int attempt = 0; attempt < 4 && !(o.cancel && o.cancel->load()); ++attempt) {
     Board eb = b;
     int n = 0;
     double gain = 0;
@@ -521,7 +521,7 @@ BranchResult reattachBranches(Board& b, Topology& t, const BranchOptions& o) {
   const DrawingScore was = scoreDrawing(b);
   int attempts = 0;
   for (const Cand& c : cands) {
-    if (attempts >= 8) break;
+    if (attempts >= 8 || (o.cancel && o.cancel->load())) break;
     const Wire& A = t.wires[size_t(c.wire)];
     const Owner& T = t.owners[size_t(c.term)];
     const double width = double(A.width);
@@ -669,6 +669,14 @@ BranchResult mergeBranchPoints(Board& b, Topology& t, const BranchOptions& o) {
   };
   std::vector<Pair> pairs;
   std::set<int> taken;
+  // A branch point that a wire fixed by hand ends at, or an arc, stays where it is: the other one goes to it.
+  std::set<int> stays;
+  std::set<uint32_t> arcs;
+  for (const Track& tr : b.tracks)
+    if (tr.id && tr.isArc()) arcs.insert(tr.id);
+  for (const Wire& w : t.wires)
+    if (w.locked || w.pair >= 0 || r::any_of(w.tracks, [&](uint32_t id) { return arcs.contains(id); }))
+      for (int e : w.end) stays.insert(e);
   for (int i = 0; i < int(t.owners.size()); ++i) {
     const Owner& x = t.owners[i];
     if (x.kind != Owner::Kind::Junction || x.layers == 0 || x.locked || b.flexFixed(x.net) || taken.contains(i)) continue;
@@ -676,7 +684,8 @@ BranchResult mergeBranchPoints(Board& b, Topology& t, const BranchOptions& o) {
       const Owner& y = t.owners[j];
       if (y.kind != Owner::Kind::Junction || y.net != x.net || y.layers != x.layers || y.locked || taken.contains(j)) continue;
       if ((x.c - y.c).len() > std::max(x.halfWidth, y.halfWidth)) continue;
-      pairs.push_back({i, j});
+      if (stays.contains(i) && stays.contains(j)) continue;
+      pairs.push_back(stays.contains(j) ? Pair{j, i} : Pair{i, j});
       taken.insert(i);
       taken.insert(j);
       break;

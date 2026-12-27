@@ -68,7 +68,7 @@ struct Drag {
     Vec2 pivot;
   };
 
-  Drag(Board& board, Topology& model, FreestyleTarget& target, Push p) : b(board), t(model), tg(target), push(p), maxClr(double(board.maxClearance())) {
+  Drag(Board& board, Topology& model, FreestyleTarget& target, Push p) : b(board), t(model), tg(target), push(p), maxClr(double(board.maxClearance())), began(model) {
     bodyOf.assign(t.owners.size(), -1);
     ownerVia.assign(t.owners.size(), -1);
     ownerPad.assign(t.owners.size(), -1);
@@ -189,7 +189,7 @@ struct Drag {
                 req = W.kind == Owner::Kind::Outline ? double(b.edgeClearance) : 0.0;
               } else if (E.along >= 0 && t.wires[size_t(E.along)].net != A.net) {
                 const Wire& w = t.wires[size_t(E.along)];
-                req = t.clearance(A.net, w.net, m.layer) + w.width / 2.0;
+                req = t.clearance(A.net, w) + w.width / 2.0;
               }
               if (req < 0) continue;
               const double d = A.shape.distanceToSegment(m.verts[size_t(E.v[0])].p, m.verts[size_t(E.v[1])].p);
@@ -250,11 +250,24 @@ struct Drag {
       tg.carried.push_back(c);
     }
   }
-  void undo(const std::vector<Did>& log) {
-    for (const Did& d : log | v::reverse) {
-      if (d.turn != 0) turnOwners(t, bodies[size_t(d.body)], d.pivot, -d.turn);
-      else moveOwners(t, bodies[size_t(d.body)], d.shift * -1.0);
-    }
+  // The steps of `log`, the last ones taken, taken back. The mesh may not let an owner all the way back (an edge it
+  // flipped on the way does not flip again): then from the model as the move began, by the steps before them.
+  void undo(const std::vector<Did>& log, bool all = false) {
+    std::map<int, Vec2> home;
+    for (const Did& d : log | v::reverse)
+      for (int o : bodies[size_t(d.body)]) {
+        Vec2& p = home.try_emplace(o, t.owners[size_t(o)].c).first->second;
+        p = d.turn != 0 ? d.pivot + rotateBoard(p - d.pivot, -d.turn) : p - d.shift;
+      }
+    for (const Did& d : log | v::reverse) apply(d, -1);
+    if (r::all_of(home, [&](const auto& x) { return (t.owners[size_t(x.first)].c - x.second).len() < 10; })) return;
+    t = began;
+    if (!all)
+      for (const Did& d : done) apply(d, 1);
+  }
+  void apply(const Did& d, double way) {
+    if (d.turn != 0) turnOwners(t, bodies[size_t(d.body)], d.pivot, d.turn * way);
+    else moveOwners(t, bodies[size_t(d.body)], d.shift * way);
   }
   // One step of the target: shifted by d, or turned by deg about pivot, and what it came too close to pushed off.
   // False, and the model as it was: it does not go. `whole` false: only a part of it went (the mesh).
@@ -297,6 +310,7 @@ struct Drag {
       }
     std::println(stderr, "  freestyle: body {} went {:.3f} of its step ({:.1f} um left), held by{}", body, f, rest.len() / 1e3, what);
   }
+  const Topology began;    // the model as this call found it
   std::vector<Did> done;   // the steps of this call that stand, in order
   std::vector<int> inStep;  // the bodies moved in the step being made; the target first
 
@@ -655,7 +669,7 @@ FreestyleResult freestyle(Board& b, Topology& t, FreestyleTarget& tg, Vec2 shift
         for (const Place& p : addedPlaces(*state.places, now))
           std::println(stderr, "  freestyle: the move ({:.3f}, {:.3f}) adds a conflict of nets {} and {} at ({:.3f}, {:.3f}), {:.1f} um deep{}", got.moved.x / 1e6, got.moved.y / 1e6, p.nets.first, p.nets.second,
                        p.pos.x / 1e6, p.pos.y / 1e6, p.depth / 1e3, p.shorted ? ", a short" : "");
-      drag.undo(drag.done);
+      drag.undo(drag.done, true);
       tg.turned -= got.turned;
       r.blocked = true;
     }

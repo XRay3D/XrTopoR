@@ -101,6 +101,12 @@ struct ClearancePair {
 
 // The last pair rule naming both nets on the layer (-1: only a rule of all layers counts), or 0.
 Coord pairClearance(const std::vector<ClearancePair>& pairs, int netA, int netB, LayerId layer);
+// ... between things of one net or two (a pair's wire is both its nets'; the second kNoNet: of one): what each net of
+// the one keeps from each of the other, the most of it — by the rule naming the two, else `own`.
+struct NetsOfOne {
+  int net = kNoNet, second = kNoNet;
+};
+double pairClearanceOr(const std::vector<ClearancePair>& pairs, NetsOfOne a, NetsOfOne b, LayerId layer, double own);
 // Marks a list of pair rules as compiled: pairClearance remembers its answers for a marked list (the mark is
 // the list's, and its copies': a board's copy and the model's ask of the same answers). A list changed where it
 // lies afterwards is to be marked anew; one never marked (made by hand) is searched every time.
@@ -511,8 +517,6 @@ struct Board {
   // + the first such section of the same two nets. The pair of a section (its differential signal, else that one).
   static constexpr int kZipPair = 1 << 20;
   int zipPair(int zip) const;
-  // netPair, the nets of such sections too (a net of a differential signal stays of it), as many as the nets.
-  std::vector<int> netPairsWithZips() const;
   // The pair's rule on a copper layer: the conductor width and the gap; false without one.
   bool pairRule(int pair, LayerId layer, Coord& width, Coord& gap) const;
   // The width of a differential pair's conductor on the layer by its rule; 0 for a net of no pair.

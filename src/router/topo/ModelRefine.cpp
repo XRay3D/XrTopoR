@@ -297,15 +297,17 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
     return true;
   };
   zoneTracks();
+  auto stopped = [&] { return o.cancel && o.cancel->load(); };
   relayAll();
   // The vias that need not be: a wire re-laid goes on where it did not, and the wires of a via gone are led
   // anew.
   auto vias = [&] {
-    if (!o.vias) return false;
+    if (!o.vias || stopped()) return false;
     ViaOptions vo;
     vo.flips = o.flips;
     vo.span = o.viaSpan;
     vo.hopsOnly = o.viaHopsOnly;
+    vo.cancel = o.cancel;
     vo.drawing = standing;
     ViaResult vr = removeVias(b, t, vo);
     standing = vr.drawing;
@@ -321,8 +323,9 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
   if (vias()) relayAll();
   // The branch points to their balance: TopoR's F6 moves them (8 of 25 on Arcs_standard_routing) and no via.
   auto relax = [&] {
-    if (!o.junctions) return;
+    if (!o.junctions || stopped()) return;
     OptimizeModelOptions mo;
+    mo.cancel = o.cancel;
     mo.flips = false;
     mo.vias = false;
     mo.merge = false;  // ... and merges none with its pad (25 before and after): they are held off their own copper
@@ -355,6 +358,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
   BranchOptions bo;
   bo.flips = o.flips;
   bo.bareVias = o.splitAtBareVias;
+  bo.cancel = o.cancel;
   // A vertex with four wires and more gives a pair a pass.
   auto split = [&] {
     if (!o.branches) return;
@@ -374,7 +378,7 @@ RefineModelResult refineModel(Board& b, Topology& t, const RefineModelOptions& o
     }
   split();
   relax();
-  if (o.branches && (r.branches > 0 || o.junctions)) {
+  if (o.branches && (r.branches > 0 || o.junctions) && !stopped()) {
     // The branch points the forces brought together are one, and its wires are paired anew.
     BranchResult merged = mergeBranchPoints(b, t, bo);
     take(merged, r.branchesMerged);

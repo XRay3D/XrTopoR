@@ -2220,8 +2220,6 @@ TEST(Topo, ZipAnyTwoNets) {
     topo::Topology::assignIds(p.b);
     topo::Topology t;
     t.build(p.b);
-    EXPECT_EQ(t.netPair[size_t(p.net("A"))], Board::kZipPair);
-    EXPECT_EQ(t.netPair[size_t(p.net("B"))], Board::kZipPair);
     int clasps = 0, pairWires = 0;
     for (const topo::Owner& o : t.owners) clasps += o.kind == topo::Owner::Kind::Clasp && o.pair == Board::kZipPair;
     for (const topo::Wire& w : t.wires) pairWires += w.pair == Board::kZipPair;

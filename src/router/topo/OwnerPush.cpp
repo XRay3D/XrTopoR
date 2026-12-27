@@ -33,7 +33,7 @@ void segmentPush(const Board& b, const Topology& t, int oi, Vec2 at, CopperPush&
           req = ob.halfWidth + (fa.kind == Owner::Kind::Outline ? double(b.edgeClearance) : 0.0);
         } else if (F.along >= 0 && t.wires[F.along].net != ob.net) {
           const Wire& w = t.wires[F.along];
-          req = ob.halfWidth + t.clearance(ob.net, w.net, m.layer) + w.width / 2.0;
+          req = ob.halfWidth + t.clearance(ob.net, w) + w.width / 2.0;
         }
         if (req < 0) continue;
         Vec2 A = m.verts[F.v[0]].p, B = m.verts[F.v[1]].p;

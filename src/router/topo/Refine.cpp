@@ -101,7 +101,8 @@ std::vector<Chain> chainsOf(const Board& b, const std::vector<char>& chosen) {
   auto isEnd = [&](const Track& t, Vec2 p) {
     const auto& list = at(t, p);
     if (list.size() != 2 || edit::anchoredAt(b, p, t.layer, t.net)) return true;
-    return b.tracks[list[0]].width != b.tracks[list[1]].width;
+    const Track &x = b.tracks[list[0]], &y = b.tracks[list[1]];
+    return x.width != y.width || x.zip != y.zip || x.serp != y.serp;
   };
   std::vector<char> used(b.tracks.size(), 0);
   std::vector<Chain> out;
@@ -283,6 +284,9 @@ RefineResult refine(Board& b, const RefineOptions& o) {
   else
     for (int ti : o.tracks)
       if (ti >= 0 && ti < int(chosen.size())) chosen[ti] = 1;
+  // A conductor of a zipped pair and a piece of a serpent are not wires of their own: laid alone, one leaves its section.
+  for (size_t i = 0; i < b.tracks.size(); ++i)
+    if (b.tracks[i].zip >= 0 || b.tracks[i].serp >= 0) chosen[i] = 0;
   // The wires of a flexibly fixed net keep their paths (TopoR: Refine is not run on them).
   for (size_t i = 0; i < b.tracks.size(); ++i)
     if (b.flexFixed(b.tracks[i].net)) chosen[i] = 0;
@@ -403,19 +407,26 @@ RefineResult refine(Board& b, const RefineOptions& o) {
           ro.tracksAsObstacles = true;
           ro.region = region;
           realize(trial, {w}, {}, ro);
-          // A lead that was not drawn anew (the pattern could not be had) comes back.
+          // A lead that was not drawn anew (the pattern could not be had) comes back, to its place in the list:
+          // the other chains know their tracks by theirs.
+          std::vector<int> back;
           for (int end = 0; end < 2; ++end) {
             if (leads[end].empty()) continue;
             bool fromCentre = false;
             for (size_t i = before; i < trial.tracks.size() && !fromCentre; ++i)
               fromCentre = (trial.tracks[i].a.v() - centre[end]).len() <= kJoinTol || (trial.tracks[i].b.v() - centre[end]).len() <= kJoinTol;
             if (fromCentre) continue;
-            for (int ti : leads[end]) {
-              trial.tracks.insert(trial.tracks.begin() + long(before), b.tracks[size_t(ti)]);
-              ++before;
-              leadLen -= b.tracks[size_t(ti)].length();
-            }
+            back.insert(back.end(), leads[end].begin(), leads[end].end());
             leads[end].clear();
+          }
+          std::vector<int> out = c.tracks;
+          for (const std::vector<int>& lead : leads) out.insert(out.end(), lead.begin(), lead.end());
+          r::sort(out);
+          r::sort(back);
+          for (int ti : back) {
+            trial.tracks.insert(trial.tracks.begin() + (ti - (r::lower_bound(out, ti) - out.begin())), b.tracks[size_t(ti)]);
+            ++before;
+            leadLen -= b.tracks[size_t(ti)].length();
           }
         }
         double len = 0;

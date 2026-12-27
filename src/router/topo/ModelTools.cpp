@@ -67,11 +67,9 @@ RealWire sketchOf(const Board& b, const Topology& t, int wi, SlotPoints* slots, 
   r.width = w.width;
   r.widthMin = w.widthMin;
   r.clearance = w.clr;
-  r.pair = w.net >= 0 && w.net < int(t.netPair.size()) ? t.netPair[size_t(w.net)] : -1;
   if (w.pair >= 0 && w.zip >= 0 && w.zip < int(b.zips.size())) {  // a pair's wire: drawn as its two conductors
     const ZippedWire& z = b.zips[size_t(w.zip)];
     r.zip = w.zip;
-    r.pair = w.pair;
     r.condWidth = z.condWidth;
     r.netN = z.netN;
     r.pSide = z.pSide ? z.pSide : 1;
@@ -334,10 +332,9 @@ RealizeStats realizeFromModel(Board& b, const Topology& t, const std::vector<int
         case Owner::Kind::Keepout: id = ob.add(x.p, 0, 0, kBoardEdge); break;
         case Owner::Kind::Zone: id = ob.add(x.p, 0, clr, o.net); break;  // a bare point of the ring; the ring's pieces are sides
         case Owner::Kind::Clasp:  // the conductors' ends and the centre, round copper of their nets
-          id = ob.add(x.p, o.halfWidth, clr, x.t < 0 ? o.net2 : o.net);
+          id = ob.add(x.p, o.halfWidth, x.t == 0 ? clr : double(b.clearance(x.t < 0 ? o.net2 : o.net, layer)), x.t < 0 ? o.net2 : o.net);
           ob.pts[id].round = true;
-          ob.pts[id].pair = o.pair;
-          ob.pts[id].claspCentre = x.t == 0;
+          if (x.t == 0) ob.pts[id].net2 = o.net2;
           break;
       }
       if (id >= 0) ob.pts[id].owner = x.owner;

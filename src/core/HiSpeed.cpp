@@ -73,16 +73,6 @@ int Board::zipPair(int zip) const {
   return -1;
 }
 
-std::vector<int> Board::netPairsWithZips() const {
-  std::vector<int> out = netPair;
-  out.resize(nets.size(), -1);
-  for (int i = 0; i < int(zips.size()); ++i)
-    if (zips[size_t(i)].pair < 0)
-      for (int n : {zips[size_t(i)].netP, zips[size_t(i)].netN})
-        if (n >= 0 && n < int(out.size()) && out[size_t(n)] < 0) out[size_t(n)] = zipPair(i);
-  return out;
-}
-
 void Board::removeZip(int z) {
   if (z < 0 || z >= int(zips.size())) return;
   zips.erase(zips.begin() + z);

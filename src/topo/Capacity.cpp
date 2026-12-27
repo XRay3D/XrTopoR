@@ -12,16 +12,18 @@ namespace {
 double ownerClearance(const Topology& t, const LayerMesh& m, int owner, const Wire& w) {
   const Owner& o = t.owners[owner];
   if (o.kind == Owner::Kind::Outline || o.kind == Owner::Kind::Keepout) return m.ownerClr[owner];  // a wall: its own alone
-  if (Coord p = pairClearance(t.pairRules, o.net, w.net, m.layer); p > 0) return double(p);
-  return std::max(m.ownerClr[owner], double(w.clr));
+  return pairClearanceOr(t.pairRules, {o.net}, w.nets(), m.layer, std::max(m.ownerClr[owner], double(w.clr)));
 }
 
 double vertexClearance(const Topology& t, const LayerMesh& m, int v, const Wire& w) {
   const int owner = m.verts[size_t(v)].owner;
   const Owner& o = t.owners[owner];
   if (o.kind == Owner::Kind::Outline || o.kind == Owner::Kind::Keepout) return m.ownerClr[owner];
-  if (Coord p = pairClearance(t.pairRules, t.netAt(m, v), w.net, m.layer); p > 0) return double(p);
-  return std::max(m.ownerClr[owner], double(w.clr));
+  if (o.kind == Owner::Kind::Clasp) {  // (each end is its conductor's, the centre both nets')
+    const double c = t.clearance(t.netAt(m, v), w);
+    return m.verts[size_t(v)].t == 0 ? std::max(c, t.clearance(o.net2, w)) : c;
+  }
+  return pairClearanceOr(t.pairRules, {t.netAt(m, v)}, w.nets(), m.layer, std::max(m.ownerClr[owner], double(w.clr)));
 }
 
 EdgeCapacity edgeCapacity(const Topology& t, const LayerMesh& m, int e) {
@@ -66,7 +68,7 @@ EdgeCapacity capacityOf(const Topology& t, const LayerMesh& m, int va, int vb, c
   if (ou.kind == Owner::Kind::Zone) c.reachU = 0;
   if (ov.kind == Owner::Kind::Zone) c.reachV = 0;
   if (U.owner == V.owner) c.reachU = c.reachV = c.L / 2;  // inside one owner: no room for anybody else
-  if (along >= 0 && !ws.empty() && t.wires[ws[0]].net != t.wires[along].net)
+  if (along >= 0 && r::any_of(ws, [&](int wi) { return !Wire::mayCross(t.wires[wi], t.wires[along]); }))
     c.reachU = c.reachV = c.L / 2;  // a wire runs along it: no room for another net across
   c.freeLen = c.L - c.reachU - c.reachV;
   const int n = int(ws.size());
@@ -82,8 +84,7 @@ EdgeCapacity capacityOf(const Topology& t, const LayerMesh& m, int va, int vb, c
   // The clearance between two wires: the pair's rule when the board has such rules, else the larger of
   // their own (to an owner: ownerClearance).
   auto clrBetween = [&](const Wire& x, const Wire& y) {
-    if (Coord p = pairClearance(t.pairRules, x.net, y.net, m.layer); p > 0) return double(p);
-    return std::max(double(x.clr), double(y.clr));
+    return pairClearanceOr(t.pairRules, x.nets(), y.nets(), m.layer, std::max(double(x.clr), double(y.clr)));
   };
   // The stack from each end: the k-th wire sits on the (k-1)-th, never nearer the owner than its own
   // rule allows.

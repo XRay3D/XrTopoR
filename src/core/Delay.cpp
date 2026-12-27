@@ -47,24 +47,33 @@ Graph graphOf(const Board& b, const std::set<int>& nets, const std::vector<std::
               const std::vector<std::vector<int>>& viasOf, const std::vector<std::vector<int>>& padsOf,
               const std::map<std::pair<int, int>, double>& serpentDrawn, const std::map<std::pair<int, int>, double>& zipScale) {
   Graph g;
-  // The track ends: those at one point of a layer are one node (a micrometre's grid takes the rounding of files
-  // in other units).
+  // The track ends: those within a micrometre on a layer are one node (it takes the rounding of files in other
+  // units), looked for in a grid of that step and in the cells about.
   struct End {
     LayerId layer;
     Vec2 p;
-    int node, tracks = 0;
+    int node, net, tracks = 0;
   };
   std::vector<End> ends;
   std::map<std::tuple<LayerId, Coord, Coord>, int> endAt;
-  auto endOf = [&](Point p, LayerId layer) {
-    auto [it, fresh] = endAt.try_emplace({layer, Coord(std::llround(p.x / 1000.0)), Coord(std::llround(p.y / 1000.0))}, -1);
-    if (fresh) {
-      it->second = int(ends.size());
-      ends.push_back({layer, p.v(), g.node()});
+  auto endOf = [&](Point p, LayerId layer, int net) {
+    const Coord x = Coord(std::llround(p.x / 1000.0)), y = Coord(std::llround(p.y / 1000.0));
+    auto it = endAt.find({layer, x, y});
+    for (int k = 0; it == endAt.end() && k < 9; ++k)
+      if (auto q = endAt.find({layer, x + k % 3 - 1, y + k / 3 - 1}); q != endAt.end() && (ends[size_t(q->second)].p - p.v()).len() <= 1000) it = q;
+    if (it == endAt.end()) {
+      it = endAt.emplace(std::tuple{layer, x, y}, int(ends.size())).first;
+      ends.push_back({layer, p.v(), g.node(), net});
     }
     ++ends[size_t(it->second)].tracks;
     return ends[size_t(it->second)].node;
   };
+  struct Piece {
+    int track, a, b;  // the track and the nodes of its ends
+    double length;
+    std::vector<std::pair<double, int>> on;  // the ends of other tracks on it: how far along (a share of it), node
+  };
+  std::vector<Piece> pieces;
   for (int n : nets)
     for (int ti : tracksOf[size_t(n)]) {
       const Track& t = b.tracks[size_t(ti)];
@@ -77,9 +86,36 @@ Graph graphOf(const Board& b, const std::set<int>& nets, const std::vector<std::
           len *= b.serpents[size_t(t.serp)].length / it->second;
       // A conductor of a zipped pair: with what the pair's serpents add.
       if (auto it = zipScale.find({t.zip, t.net}); t.zip >= 0 && it != zipScale.end()) len *= it->second;
-      const int a = endOf(t.a, t.layer), c = endOf(t.b, t.layer);
-      g.join(a, c, len, len / kNmPerMm * delayPsPerMm(b, t.layer), ti);
+      const int a = endOf(t.a, t.layer, n), c = endOf(t.b, t.layer, n);
+      pieces.push_back({ti, a, c, len, {}});
     }
+  // A loose end on another track of the net, between its ends: joined there.
+  for (const End& e : ends) {
+    if (e.tracks != 1) continue;
+    for (Piece& q : pieces) {
+      const Track& t = b.tracks[size_t(q.track)];
+      if (t.layer != e.layer || t.net != e.net || q.a == e.node || q.b == e.node || t.length() <= 0) continue;
+      const Polyline way = t.path();
+      double best = t.width / 2.0, at = -1, before = 0;
+      for (size_t i = 1; i < way.size(); ++i) {
+        const Vec2 near = closestPointOnSegment(e.p, way[i - 1], way[i]);
+        if (const double d = (near - e.p).len(); d <= best) best = d, at = before + (near - way[i - 1]).len();
+        before += (way[i] - way[i - 1]).len();
+      }
+      if (at >= 0) q.on.push_back({std::clamp(at / before, 0.0, 1.0), e.node});
+    }
+  }
+  for (Piece& q : pieces) {
+    r::sort(q.on);
+    q.on.push_back({1.0, q.b});
+    const double ps = q.length / kNmPerMm * delayPsPerMm(b, b.tracks[size_t(q.track)].layer);
+    double from = 0;
+    int node = q.a;
+    for (auto [at, next] : q.on) {
+      g.join(node, next, q.length * (at - from), ps * (at - from), q.track);
+      from = at, node = next;
+    }
+  }
   // A pad or a via takes the wires that end on it, at no length: those that end at its centre; with none there,
   // the loose ends within it (a wire's bends inside the copper are of the wire — no way is cut short through it);
   // with none of those either, the nearest end.
@@ -178,7 +214,7 @@ std::vector<SignalDelay> signalDelays(const Board& b) {
       std::vector<int> tracksTo(int n) const {
         std::vector<int> out;
         for (; n >= 0 && came[size_t(n)].first >= 0; n = came[size_t(n)].first)
-          if (came[size_t(n)].second >= 0) out.push_back(came[size_t(n)].second);
+          if (const int t = came[size_t(n)].second; t >= 0 && (out.empty() || out.back() != t)) out.push_back(t);
         r::reverse(out);
         return out;
       }

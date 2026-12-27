@@ -131,6 +131,10 @@ struct Wire {
   int zone = -1;            // the zone owner that locked it: its tracks lie in a pour (any net), or cross into one (another net)
   int pair = -1;            // a pair's wire: the differential signal; net is the positive net, width the pair's (2w + gap), tracks the conductors
   int zip = -1;             // ... and the zipped section it is
+  int net2 = kNoNet;        // ... and its negative net: others keep off it as they do off `net`, and `clr` is the larger of the two
+  NetsOfOne nets() const { return {net, net2}; }
+  // Two wires of one net may cross; a pair's wire is of two, and whatever crosses it crosses a conductor of the other.
+  static bool mayCross(const Wire& a, const Wire& b) { return a.net == b.net && a.net2 == b.net2; }
 };
 
 struct Violation {
@@ -177,7 +181,6 @@ struct Topology {
   std::vector<Coord> classClr;  // per net
   std::vector<LayerRule> layerRules;
   std::vector<ClearancePair> pairRules;
-  std::vector<int> netPair;  // per net: its differential signal (of a section zipped by hand: Board::zipPair), -1 none
   void takeRules(const Board& b);
   // The net of a vertex (a clasp's negative end has the pair's other net).
   int netAt(const LayerMesh& m, int v) const;
@@ -185,6 +188,10 @@ struct Topology {
   // the pair's wire and to the two single wires that start there).
   bool own(const LayerMesh& m, int v, const Wire& w) const;
   // The clearance two nets keep on a layer: the pair's rule, else the larger of their own.
+  double clearance(int net, const Wire& w) const {
+    const double c = clearance(net, w.net, w.layer);
+    return w.net2 == kNoNet ? c : std::max(c, clearance(net, w.net2, w.layer));
+  }
   double clearance(int netA, int netB, LayerId layer) const { return double(clearanceBetween(classClr, layerRules, pairRules, netA, netB, layer)); }
 
   // The model from the board: the owners (pads, vias, the outline's and the keepouts' points, the

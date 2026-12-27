@@ -292,6 +292,22 @@ void compileRules(Board& b) {
         }
       }
   }
+  // The zipped sections are of the signals by their nets: a signal taken out, split or put in elsewhere in the
+  // list has moved the others, and the sections name theirs by its place.
+  auto ofBoth = [&](int d, const ZippedWire& z) {
+    if (d < 0 || d >= int(b.hispeed.diffSignals.size())) return false;
+    const DiffSignal& ds = b.hispeed.diffSignals[size_t(d)];
+    auto has = [&](const std::string& signal, int net) {
+      const SignalCluster* c = b.hispeed.clusterOf(signal);
+      return c && net >= 0 && net < int(b.nets.size()) && r::contains(c->nets, b.nets[size_t(net)].name);
+    };
+    return (has(ds.signalA, z.netP) && has(ds.signalB, z.netN)) || (has(ds.signalA, z.netN) && has(ds.signalB, z.netP));
+  };
+  for (ZippedWire& z : b.zips) {
+    if (ofBoth(z.pair, z)) continue;
+    const int d = b.pairOfNet(z.netP);
+    z.pair = ofBoth(d, z) ? d : -1;
+  }
   // The width rules resolved once for minTrackWidth (it ran netsOf, names to nets, on every query).
   b.minWidthRules.clear();
   for (auto& rule : r.widths) {

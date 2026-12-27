@@ -31,6 +31,7 @@ struct ViaOptions {
   // that layer with no wire of another net in its way — the wire and both vias go (what F5 and F7 take away;
   // the rest is F6's).
   bool hopsOnly = false;
+  const std::atomic<bool>* cancel = nullptr;  // («Остановить»: what is done by then stays)
   // The drawing of the model as it stands (ModelTools.h), when there is one: the copies' drawing is brought up from it.
   std::shared_ptr<const ModelDrawing> drawing;
 };

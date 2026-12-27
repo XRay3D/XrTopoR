@@ -24,6 +24,7 @@ struct BranchOptions {
   // A via with two wires alone is split like any vertex (F6: the via is a vertex of the tree). Off: left alone — F7
   // pulls such a via onto its wire's straight line, and behind a branch point it would be the end of a stub.
   bool bareVias = true;
+  const std::atomic<bool>* cancel = nullptr;  // («Остановить»: what is done by then stays)
 };
 
 struct BranchResult {

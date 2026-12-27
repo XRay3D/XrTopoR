@@ -435,9 +435,10 @@ int insertVertex(Topology& t, LayerMesh& m, int owner, double at, Vec2 off, bool
   std::map<int, std::vector<std::pair<int, int>>> inserts;
   for (const Chord& ch : chords) {
     double side = orient(ch.a, ch.b, P);
-    if (side == 0) continue;
+    if (side == 0) side = 1;  // on the chord itself: it passes on one side of the vertex as any other, or its wire's chain breaks
     struct Hit {
       double u;  // along the chord
+      double turn;  // ... and of two at one place (the vertex on the chord) the one it comes to first
       int i;     // the corner
       double dist;
     };
@@ -451,9 +452,9 @@ int insertVertex(Topology& t, LayerMesh& m, int owner, double at, Vec2 off, bool
       if (std::abs(den) < 1e-12) continue;
       double u = (P - ch.a).cross(vk - P) / den;
       Vec2 at = ch.a + (ch.b - ch.a) * u;
-      hs.push_back({u, i, (at - P).len()});
+      hs.push_back({u, (vk - P).dot(ch.b - ch.a) / std::abs(s), i, (at - P).len()});
     }
-    r::sort(hs, {}, &Hit::u);
+    r::sort(hs, {}, [](const Hit& h) { return std::pair{h.u, h.turn}; });
     for (const Hit& h : hs) {
       int cid = int(t.crossings.size());
       t.crossings.push_back({ch.wire, spoke[h.i], -1, double(t.wires[ch.wire].width)});

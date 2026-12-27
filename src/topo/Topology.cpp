@@ -333,7 +333,6 @@ void Topology::takeRules(const Board& b) {
   classClr = b.classClearances();
   layerRules = b.layerRules;
   pairRules = b.pairRules;
-  netPair = b.netPairsWithZips();
 }
 
 int Topology::netAt(const LayerMesh& m, int v) const {
@@ -343,16 +342,13 @@ int Topology::netAt(const LayerMesh& m, int v) const {
 }
 
 bool Topology::own(const LayerMesh& m, int v, const Wire& w) const {
+  // By the nets, not by the differential signal: a signal's clusters have nets that are not the pair's.
+  auto ofWire = [&](int net) { return net >= 0 && (net == w.net || net == w.net2); };
   const Vertex& x = m.verts[size_t(v)];
   const Owner& o = owners[size_t(x.owner)];
-  if (o.kind == Owner::Kind::Clasp) {
-    if (w.pair >= 0) return w.pair == o.pair;  // the pair's wire: all three
-    if (netAt(m, v) == w.net && w.net != kNoNet) return true;  // a single wire: its own end
-    // ... and the centre between (the pair's axis, no copper of the other net)
-    return x.t == 0 && w.net >= 0 && w.net < int(netPair.size()) && netPair[size_t(w.net)] == o.pair;
-  }
-  if (w.pair >= 0 && o.net >= 0 && o.net < int(netPair.size()) && netPair[size_t(o.net)] == w.pair) return true;
-  return o.net == w.net && w.net != kNoNet;
+  if (ofWire(netAt(m, v))) return true;
+  // The centre of a clasp, between its conductors' ends (the pair's axis, no copper of the other net): either net's.
+  return o.kind == Owner::Kind::Clasp && x.t == 0 && ofWire(o.net2);
 }
 
 void Topology::buildOwners(const Board& b, BuildScratch& scratch) {
@@ -708,6 +704,7 @@ void Topology::buildMeshes(const Board& b, BuildScratch& scratch) {
       m.ownerClr[oi] = o.kind == Owner::Kind::Outline ? double(b.edgeClearance)
                        : o.kind == Owner::Kind::Keepout ? 0.0
                        : o.kind == Owner::Kind::Zone ? double(b.zoneClearance(b.zones[o.zone]))
+                       : o.kind == Owner::Kind::Clasp ? double(std::max(b.clearance(o.net, layer), b.clearance(o.net2, layer)))
                                                      : double(b.clearance(o.net, layer));
     }
     layers.push_back(std::move(m));
