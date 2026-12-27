@@ -318,6 +318,7 @@ void writeAttributes(const Board& b, int ci, Node& inst) {
       n.add(std::move(p));
       const double rot = std::fmod(t.mirror ? 720.0 - t.angle : t.angle + 360.0, 360.0);
       if (std::abs(rot) > 1e-9) n.add(numNode("rotation", rot));
+      if (t.mirror) n.add(atomNode("isFlipped", "True"));
       n.add(atomNode("isVisible", "True"));
       if (t.align != TextAlign::LB) n.add(atomNode("justify", justify[int(t.align)]));
       n.add(strNode("textStyleRef", b.styleOf(t).name));

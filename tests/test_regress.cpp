@@ -1892,3 +1892,26 @@ TEST(Regress, TouchingViasShareTheForce) {
   EXPECT_GT(went[true], mmToNm(1));
   EXPECT_GT(went[false], mmToNm(1));
 }
+
+// The labels of P-CAD's components on the bottom are mirrored each by its own word, and written so.
+TEST(Regress, PcadLabelsKeepTheirMirror) {
+  const std::string src = *io::readFile(data("el4134_pcad_ascii.pcb"));
+  auto lb = io::readPcad(src, "x.pcb");
+  ASSERT_TRUE(lb);
+  auto out = io::writePcad(**lb);
+  ASSERT_TRUE(out);
+  auto mirrored = [](const std::string& s) {
+    size_t n = 0;
+    for (size_t at = 0; (at = s.find("(isFlipped True)", at)) != std::string::npos; ++at) ++n;
+    return n;
+  };
+  EXPECT_GT(mirrored(src), 0u);
+  EXPECT_EQ(mirrored(*out), mirrored(src));
+  auto back = io::readPcad(*out, "x.pcb");
+  ASSERT_TRUE(back);
+  ASSERT_EQ((*back)->texts.size(), (*lb)->texts.size());
+  for (size_t i = 0; i < (*lb)->texts.size(); ++i) {
+    EXPECT_EQ((*back)->texts[i].mirror, (*lb)->texts[i].mirror) << i;
+    EXPECT_NEAR((*back)->texts[i].angle, (*lb)->texts[i].angle, 1e-6) << i;
+  }
+}

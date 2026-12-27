@@ -390,7 +390,7 @@ struct Reader {
       t.layer = mapLayer(ln != pat.attrLayers.end() ? ln->second : 6, flipped);
       if (t.layer < 0) continue;
       t.pos = toBoard(o + ptOf(at->find("pt")));
-      t.mirror = flipped;
+      t.mirror = at->find("isFlipped") && at->find("isFlipped")->arg(0) == "True";
       const double r = at->find("rotation") ? at->find("rotation")->num(0) : 0;
       t.angle = std::fmod((t.mirror ? 720.0 - r : r + 360.0), 360.0);
       if (auto st = textStyleIndex.find(str(at->find("textStyleRef"))); st != textStyleIndex.end()) t.style = st->second;
