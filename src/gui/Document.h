@@ -57,14 +57,12 @@ struct EditSnapshot {
   std::vector<Serpent> serpents;
   HiSpeed hispeed;
   std::optional<DesignRules> rules;
-  std::vector<char> placement;  // the layers' «учитывать при размещении» (the parameters' dialog)
+  std::vector<Layer> layers;  // «учитывать при размещении» (the parameters' dialog); a layer made for a drawing
   // What the rules compiled to: a design may have none of its own, only the classes and clearances its file gave.
   CompiledRules compiled;
   static EditSnapshot take(const Board& b) {
-    std::vector<char> placement;
-    for (const Layer& l : b.layers) placement.push_back(l.placement);
     return {b.components, b.pads, b.tracks, b.vias, b.zones, b.keepouts, b.texts, b.graphics, b.outline, b.nets,
-            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules, std::move(placement), b.compiledRules()};
+            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules, b.layers, b.compiledRules()};
   }
   void apply(Board& b) const {
     b.components = components;
@@ -85,7 +83,7 @@ struct EditSnapshot {
     b.serpents = serpents;
     b.hispeed = hispeed;
     b.rules = rules;
-    for (size_t l = 0; l < b.layers.size() && l < placement.size(); ++l) b.layers[l].placement = placement[l];
+    b.layers = layers;
     b.setCompiledRules(compiled);
   }
   // The compiled rules are other with this one: the nets' numbers or names, the rules or the signals differ.
@@ -121,6 +119,8 @@ class Document : public QObject {
   DisplayControl& display() { return board_->display.value(); }
   const DisplayControl& display() const { return board_->display.value(); }
   void displayChanged() { emit layersChanged(); }
+  // The board's list of layers is another (one made for a drawing, or that undone): the display follows it.
+  void layerListChanged();
   // Visible copper/technical layer, with «Только активный слой» and the layer groups applied.
   bool layerVisible(LayerId l) const;
   QColor color(const std::string& name, uint32_t def) const;

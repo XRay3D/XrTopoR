@@ -459,7 +459,7 @@ void BoardView::buildOverlayScene(gl::SceneData& out) const {
     for (const auto& sec : route_.pair.done)
       for (const Track& t : pairCopper(sec)) sceneTrack(sb, t, doc_->layerColor(t.layer));
     for (const Via& v : route_.pair.vias) sb.disc(v.pos.v(), v.diameter / 2.0, via);
-    PairRoute::Section cur{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, {}, {}, false};
+    PairRoute::Section cur{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, {}, {}, false, route_.pair.w, route_.pair.gap};
     const Vec2 at = constrained(route_.last, snapped(cursor_));
     if (!route_.pair.clasp) {  // the conductors converging from the pads to a clasp at the cursor
       const Vec2 mid = (route_.pair.fromP + route_.pair.fromN) * 0.5;

@@ -48,6 +48,17 @@ std::optional<T> common(const std::vector<int>& idx, F&& get) {
   return v;
 }
 
+// What a box shows when the objects differ.
+const QString kDiffer = " ";
+
+// A whole number of several objects: blank when they differ, and a step from there is not taken, as DoubleSpinBox does.
+class IntBox : public QSpinBox {
+ public:
+  void stepBy(int steps) override {
+    if (specialValueText() != kDiffer || value() != minimum()) QSpinBox::stepBy(steps);
+  }
+};
+
 QLabel* title(const QString& text) {
   auto* l = new QLabel(QString("<b><font color=\"#3060a0\">%1</font></b>").arg(text.toHtmlEscaped()));
   return l;
@@ -144,26 +155,58 @@ QWidget* PropertiesPanel::message(const QString& text) {
   return w;
 }
 
-// Puts a value (none: the objects differ) into a length box without it counting as an edit.
-static void showLength(QDoubleSpinBox* s, std::optional<double> nm, Unit u) {
+// Puts a value (none: the objects differ, the box is blank) into a box without it counting as an edit.
+template <class Box, class T>
+static void showValue(Box* s, std::optional<T> v) {
   QSignalBlocker block(s);
-  s->setSpecialValueText(nm ? QString() : QString(" "));
-  s->setValue(nm ? toUnit(*nm, u) : s->minimum());
+  s->setSpecialValueText(v ? QString() : kDiffer);
+  s->setValue(v ? *v : s->minimum());
   s->setProperty("shown", s->value());
 }
 
-QWidget* PropertiesPanel::length(std::optional<double> nm, std::function<void(double)> set, double min) {
+static void showLength(QDoubleSpinBox* s, std::optional<double> nm, Unit u) {
+  showValue(s, nm ? std::optional(toUnit(*nm, u)) : std::nullopt);
+}
+
+// set(value) on Enter or focus out. An edit is a value other than the one shown last (not the first one: a value put
+// back is an edit too).
+template <class Box, class Set>
+static void onEdited(Box* s, QObject* context, Set set) {
+  s->setKeyboardTracking(false);
+  QObject::connect(s, &Box::editingFinished, context, [s, set] {
+    const auto v = s->value();
+    if (double(v) == s->property("shown").toDouble()) return;
+    s->setProperty("shown", v);
+    s->setSpecialValueText({});  // (the objects have it in common now)
+    set(v);
+  });
+}
+
+QWidget* PropertiesPanel::length(std::optional<double> nm, std::function<void(double)> set, double min, std::function<std::optional<double>()> now) {
   Unit u = doc_->unit();
   auto* s = lengthSpin(u, min < 0 ? -1e12 : min, 1e12);
-  s->setKeyboardTracking(false);
   showLength(s, nm, u);
-  // An edit is a value other than the one shown last (not the first one: a value put back is an edit too).
-  connect(s, &QDoubleSpinBox::editingFinished, this, [s, set, u] {
-    if (s->value() == s->property("shown").toDouble()) return;
-    s->setProperty("shown", s->value());
-    set(fromUnit(s->value(), u));
+  onEdited(s, this, [this, s, set, now, u](double v) {
+    set(fromUnit(v, u));
+    if (now && doc_->hasBoard()) showLength(s, now(), u);
   });
   return s;
+}
+
+void PropertiesPanel::moveEach(const QString& title, bool vias, const std::vector<int>& idx, const std::function<edit::Motion(const Board&, int)>& motion) {
+  if (!doc_->hasBoard()) return;
+  std::vector<edit::Fragment> free;
+  for (int i : idx) {
+    edit::Fragment one;
+    (vias ? one.vias : one.components) = {i};
+    if (!edit::hasLocked(*doc_->board(), one)) free.push_back(std::move(one));
+  }
+  if (free.size() < idx.size()) emit status(tr("Среди выделенных объектов есть зафиксированные: они остались на месте"));
+  if (free.empty()) return;
+  edit(title, [&](Board& bd) {
+    for (const edit::Fragment& one : free) edit::move(bd, one, motion(bd, vias ? one.vias[0] : one.components[0]));
+    edit::removeDegenerate(bd);
+  });
 }
 
 void PropertiesPanel::rebuild() {
@@ -238,6 +281,8 @@ void PropertiesPanel::rebuild() {
 QWidget* PropertiesPanel::keepoutPage(int ki) {
   const Board& b = *doc_->board();
   const Keepout& k = b.keepouts[ki];
+  // What the page has depends on the role and the layers: anew after them, past the control's own signal.
+  auto again = [this] { QMetaObject::invokeMethod(this, &PropertiesPanel::rebuild, Qt::QueuedConnection); };
   auto* tabs = new QTabWidget;
   auto* w = new QWidget;
   tabs->addTab(w, tr("Общие"));
@@ -251,8 +296,9 @@ QWidget* PropertiesPanel::keepoutPage(int ki) {
   auto* role = new QComboBox;
   role->addItems({tr("Запрет трассировки"), tr("Запрет размещения")});
   role->setCurrentIndex(k.role == Keepout::Role::Place);
-  connect(role, &QComboBox::activated, this, [this, ki](int i) {
+  connect(role, &QComboBox::activated, this, [this, ki, again](int i) {
     edit(tr("Роль запрета"), [&](Board& bd) { bd.keepouts[ki].role = i ? Keepout::Role::Place : Keepout::Role::Route; });
+    again();
   });
   f->addRow(tr("Роль:"), role);
   if (k.role == Keepout::Role::Route) {
@@ -273,21 +319,23 @@ QWidget* PropertiesPanel::keepoutPage(int ki) {
     // Layers: «Все слои» or a set of copper layers.
     auto* all = new QCheckBox(tr("Все слои"));
     all->setChecked(!k.layers);
-    connect(all, &QCheckBox::toggled, this, [this, ki](bool on) {
+    connect(all, &QCheckBox::toggled, this, [this, ki, again](bool on) {
       const Board& bd = *doc_->board();
       edit(tr("Слои запрета"), [&](Board& x) { x.keepouts[ki].layers = on ? 0 : LayerMask(1) << bd.topCopper(); });
+      again();
     });
     f->addRow(tr("Слои:"), all);
     for (LayerId l : b.copperLayers()) {
       auto* cb = new QCheckBox(QString::fromStdString(b.layers[l].name));
       cb->setChecked(!k.layers || ((k.layers >> l) & 1));
       cb->setEnabled(k.layers != 0);
-      connect(cb, &QCheckBox::toggled, this, [this, ki, l](bool on) {
+      connect(cb, &QCheckBox::toggled, this, [this, ki, l, again](bool on) {
         edit(tr("Слои запрета"), [&](Board& x) {
           LayerMask& m = x.keepouts[ki].layers;
           m = on ? m | (LayerMask(1) << l) : m & ~(LayerMask(1) << l);
           if (!m) m = LayerMask(1) << l;  // at least one layer
         });
+        again();
       });
       f->addRow(QString(), cb);
     }
@@ -382,15 +430,10 @@ QWidget* PropertiesPanel::textPage(const std::vector<int>& texts) {
   angle->setObjectName("angle");
   angle->setRange(-360, 360);
   angle->setSuffix("°");
-  angle->setKeyboardTracking(false);
-  auto a = common<double>(texts, [&](int i) { return b.texts[i].angle; });
-  angle->setSpecialValueText(a ? QString() : QString(" "));
-  angle->setValue(a ? *a : angle->minimum());
-  double start = angle->value();
-  connect(angle, &QDoubleSpinBox::editingFinished, this, [this, angle, texts, start] {
-    if (angle->value() == start) return;
+  showValue(angle, common<double>(texts, [&](int i) { return b.texts[i].angle; }));
+  onEdited(angle, this, [this, texts](double deg) {
     edit(tr("Поворот надписи"), [&](Board& bd) {
-      for (int i : texts) bd.texts[i].angle = angle->value();
+      for (int i : texts) bd.texts[i].angle = deg;
     });
   });
   f->addRow(tr("Поворот:"), angle);
@@ -513,7 +556,8 @@ QWidget* PropertiesPanel::detailPage(const std::vector<int>& details) {
   auto* w = new QWidget;
   auto* f = new QFormLayout(w);
   f->addRow(title(outline ? tr("Контур платы") : tr("Деталь")));
-  if (!outline) {
+  // The outline stays on its layer, with whatever else it is selected.
+  if (r::none_of(details, [&](int i) { return b.isEdge(b.graphics[i].layer); })) {
     auto* layer = new QComboBox;
     for (LayerId l = 0; l < LayerId(b.layers.size()); ++l)
       if (b.layers[l].kind != LayerKind::Copper && b.layers[l].kind != LayerKind::Edge)
@@ -621,9 +665,22 @@ QWidget* PropertiesPanel::shapePage(ItemRef r, int part) {
     QString s = it->text().trimmed().replace(',', '.');
     bool ok = true;
     double x = s.isEmpty() && val == Val::Deg ? 0 : s.toDouble(&ok);
+    // The whole table: a cell changes others too (a radius the arc's angle and centre, an angle its radius).
+    const auto kind = [&] {
+      const auto f = edit::figureOf(*doc_->board(), r, part);
+      return f ? std::optional(f->kind) : std::nullopt;
+    };
+    const auto was = kind();
     auto shown = [&] {
+      if (kind() != was) {  // another figure (an arc of no angle is a line): another table
+        QMetaObject::invokeMethod(this, &PropertiesPanel::rebuild, Qt::QueuedConnection);
+        return;
+      }
       QSignalBlocker block(t);
-      if (auto f = edit::figureOf(*doc_->board(), r, part)) it->setText(cellText(*f, row, val, u));
+      if (auto f = edit::figureOf(*doc_->board(), r, part))
+        for (int i = 0; i < t->rowCount(); ++i)
+          for (int c = 1; c < t->columnCount(); ++c)
+            if (QTableWidgetItem* cell = t->item(i, c)) cell->setText(cellText(*f, i, Val(cell->data(Qt::UserRole).toInt()), u));
     };
     if (!ok || (val == Val::Len && x <= 0)) {
       shown();
@@ -757,29 +814,34 @@ QWidget* PropertiesPanel::componentPage(const std::vector<int>& comps) {
     QMetaObject::invokeMethod(this, &PropertiesPanel::rebuild, Qt::QueuedConnection);
   });
   f->addRow(tr("Сторона:"), sideBox);
-  auto x = common<double>(comps, [&](int c) { return double(b.components[c].pos.x); });
-  auto y = common<double>(comps, [&](int c) { return -double(b.components[c].pos.y); });
-  f->addRow("x:", length(x, [this, comps](double v) {
-              edit(tr("Переместить компонент"), [&](Board& bd) {
-                for (int c : comps) bd.moveComponent(c, Point(Vec2{v, double(bd.components[c].pos.y)}));
-              });
-            }, -1));
-  f->addRow("y:", length(y, [this, comps](double v) {
-              edit(tr("Переместить компонент"), [&](Board& bd) {
-                for (int c : comps) bd.moveComponent(c, Point(Vec2{double(bd.components[c].pos.x), -v}));
-              });
-            }, -1));
+  // A component goes as it is dragged: its wires follow, a locked one stays.
+  auto place = [this, comps](const std::function<Vec2(Vec2)>& to) {
+    moveEach(tr("Переместить компонент"), false, comps, [&](const Board& bd, int c) {
+      edit::Motion m;
+      m.pivot = bd.components[size_t(c)].pos.v();
+      m.shift = to(m.pivot) - m.pivot;
+      return m;
+    });
+  };
+  auto shownX = [this, comps] { return common<double>(comps, [&](int c) { return double(doc_->board()->components[size_t(c)].pos.x); }); };
+  auto shownY = [this, comps] { return common<double>(comps, [&](int c) { return -double(doc_->board()->components[size_t(c)].pos.y); }); };
+  f->addRow("x:", length(shownX(), [place](double x) { place([x](Vec2 p) { return Vec2{x, p.y}; }); }, -1, shownX));
+  f->addRow("y:", length(shownY(), [place](double y) { place([y](Vec2 p) { return Vec2{p.x, -y}; }); }, -1, shownY));
   auto* angle = new DoubleSpinBox;
+  angle->setObjectName("angle");
   angle->setRange(-360, 360);
   angle->setSuffix("°");
-  angle->setKeyboardTracking(false);
-  if (auto a = common<double>(comps, [&](int c) { return b.components[c].angle; })) angle->setValue(*a);
-  double start = angle->value();
-  connect(angle, &QDoubleSpinBox::editingFinished, this, [this, angle, comps, start] {
-    if (angle->value() == start) return;
-    edit(tr("Повернуть"), [&](Board& bd) {
-      for (int c : comps) bd.rotateComponent(c, angle->value() - bd.components[c].angle);
+  auto shownAngle = [this, comps] { return common<double>(comps, [&](int c) { return doc_->board()->components[size_t(c)].angle; }); };
+  showValue(angle, shownAngle());
+  onEdited(angle, this, [this, comps, angle, shownAngle](double deg) {
+    moveEach(tr("Повернуть"), false, comps, [&](const Board& bd, int c) {
+      edit::Motion m;
+      m.pivot = bd.components[size_t(c)].pos.v();
+      m.rotate = deg - bd.components[size_t(c)].angle;
+      return m;
     });
+    // (−90° stays as it was typed, though the component is at 270°)
+    if (const auto a = shownAngle(); !a || std::abs(std::remainder(*a - deg, 360.0)) > 1e-6) showValue(angle, a);
   });
   f->addRow(tr("Угол:"), angle);
   auto* fixed = new QCheckBox;
@@ -935,19 +997,33 @@ QWidget* PropertiesPanel::wirePage(const std::vector<int>& tracks) {
   auto cl = common<LayerId>(tracks, [&](int t) { return b.tracks[t].layer; });
   layer->setCurrentIndex(cl ? layer->findData(int(*cl)) : -1);
   connect(layer, &QComboBox::activated, this, [this, layer, tracks](int i) {
-    LayerId l = LayerId(layer->itemData(i).toInt());
-    edit(tr("Изменить слой"), [&](Board& bd) {
-      for (int t : tracks) bd.tracks[t].layer = l;
-    });
+    // As «Изменить слой» (L): vias where the wire goes on on other copper, a locked track stays, a section goes whole.
+    const LayerId l = LayerId(layer->itemData(i).toInt());
+    if (r::any_of(tracks, &Track::locked, of(doc_->board()->tracks))) emit status(tr("Зафиксированные участки проводников остались на своём слое"));
+    edit::LayerChange vias;
+    edit(tr("Изменить слой"), [&](Board& bd) { vias = edit::changeLayer(bd, tracks, l); });
+    if (vias.added || vias.removed) emit status(tr("Переходов добавлено: %1, удалено: %2").arg(vias.added).arg(vias.removed));
+    // (a section moved has its conductors made again)
+    auto items = doc_->selectedItems();
+    std::erase_if(items, [&](ItemRef r) { return r.type == ItemType::Track && r.index >= int(doc_->board()->tracks.size()); });
+    doc_->setSelection(std::move(items), doc_->selectedComponents());
+    QMetaObject::invokeMethod(this, &PropertiesPanel::rebuild, Qt::QueuedConnection);
   });
   f->addRow(tr("Слой:"), layer);
-  f->addRow(tr("Ширина:"), length(common<double>(tracks, [&](int t) { return double(b.tracks[t].width); }),
+  auto shownWidth = [this, tracks] { return common<double>(tracks, [&](int t) { return double(doc_->board()->tracks[size_t(t)].width); }); };
+  f->addRow(tr("Ширина:"), length(shownWidth(),
                                   [this, tracks](double v) {
+                                    // The conductors of a section are as wide as the rule of the pair has them.
+                                    auto plain = tracks;
+                                    std::erase_if(plain, [&](int t) { return doc_->board()->tracks[size_t(t)].zip >= 0; });
+                                    if (plain.size() < tracks.size())
+                                      emit status(tr("Ширина проводников застёгнутой дифф. пары задаётся правилом волнового сопротивления"));
+                                    if (plain.empty()) return;
                                     edit(tr("Изменить ширину"), [&](Board& bd) {
-                                      for (int t : tracks) bd.tracks[t].width = Coord(std::llround(v));
+                                      for (int t : plain) bd.tracks[size_t(t)].width = Coord(std::llround(v));
                                     });
                                   },
-                                  1000));
+                                  1000, shownWidth));
   auto* fixed = new QCheckBox;
   auto lock = common<bool>(tracks, [&](int t) { return b.tracks[t].locked; });
   fixed->setTristate(!lock);
@@ -1077,12 +1153,18 @@ QWidget* PropertiesPanel::viaPage(const std::vector<int>& vias) {
   if (net && b.flexFixed(*net)) f->addRow(tr("Гибкая фиксация цепи:"), new QLabel(tr("включена")));
   if (vias.size() == 1) {
     const Via& v = b.vias[vias[0]];
-    f->addRow("x:", length(double(v.pos.x), [this, vi = vias[0]](double x) {
-                edit(tr("Переместить переход"), [&](Board& bd) { bd.vias[vi].pos.x = Coord(std::llround(x)); });
-              }, -1));
-    f->addRow("y:", length(-double(v.pos.y), [this, vi = vias[0]](double y) {
-                edit(tr("Переместить переход"), [&](Board& bd) { bd.vias[vi].pos.y = Coord(std::llround(-y)); });
-              }, -1));
+    auto place = [this, vias](const std::function<Vec2(Vec2)>& to) {
+      moveEach(tr("Переместить переход"), true, vias, [&](const Board& bd, int vi) {
+        edit::Motion m;
+        m.pivot = bd.vias[size_t(vi)].pos.v();
+        m.shift = to(m.pivot) - m.pivot;
+        return m;
+      });
+    };
+    auto shownX = [this, vi = vias[0]] { return std::optional(double(doc_->board()->vias[size_t(vi)].pos.x)); };
+    auto shownY = [this, vi = vias[0]] { return std::optional(-double(doc_->board()->vias[size_t(vi)].pos.y)); };
+    f->addRow("x:", length(shownX(), [place](double x) { place([x](Vec2 p) { return Vec2{x, p.y}; }); }, -1, shownX));
+    f->addRow("y:", length(shownY(), [place](double y) { place([y](Vec2 p) { return Vec2{p.x, -y}; }); }, -1, shownY));
     // «Диапазон слоев»: first to last copper layer the via spans.
     QStringList span;
     for (LayerId l : b.copperLayers())
@@ -1283,17 +1365,15 @@ QWidget* PropertiesPanel::zonePage(const std::vector<int>& zones) {
                               [editZones](double nm) { editZones(tr("Толщина линии обводки"), [&](Zone& z) { z.lineWidth = Coord(std::llround(nm)); }, true); });
   lineWidth->setObjectName("lineWidth");
   fl->addRow(tr("Толщина линии обводки:"), lineWidth);
-  auto* prio = new QSpinBox;
+  auto* prio = new IntBox;
   prio->setObjectName("priority");
   const auto prioShared = common<int>(zones, [&](int zi) { return zoneOf(zi).priority; });
   prio->setRange(-1001, 1000);
-  prio->setSpecialValueText(" ");  // the bottom of the range: the areas differ
-  prio->setValue(prioShared.value_or(-1001));
-  prio->setKeyboardTracking(false);
-  const int prioShown = prio->value();
-  connect(prio, &QSpinBox::editingFinished, this, [prio, prioShown, editZones] {
-    if (prio->value() == prioShown || prio->value() < -1000) return;
-    const int v = prio->value();
+  showValue(prio, prioShared);
+  if (prioShared) prio->setMinimum(-1000);  // (the bottom of the range is for areas that differ)
+  onEdited(prio, this, [prio, editZones](int v) {
+    if (v < -1000) return;
+    prio->setMinimum(-1000);
     editZones(tr("Приоритет"), [&](Zone& z) { z.priority = v; });
   });
   fl->addRow(tr("Приоритет:"), prio);
@@ -1330,15 +1410,14 @@ QWidget* PropertiesPanel::zonePage(const std::vector<int>& zones) {
   area->setObjectName("minIslandArea");
   area->setDecimals(4);
   area->setRange(-1, 1e9);
-  area->setSpecialValueText(" ");  // the bottom of the range: the areas differ
   area->setSuffix(" " + unitName(u) + "²");
-  area->setKeyboardTracking(false);
   const auto areaShared = common<double>(zones, [&](int zi) { return zoneOf(zi).minIslandArea; });
-  area->setValue(areaShared ? *areaShared * unit2 : -1);
-  const double areaShown = area->value();
-  connect(area, &QDoubleSpinBox::editingFinished, this, [area, areaShown, unit2, editZones] {
-    if (area->value() == areaShown || area->value() < 0) return;
-    const double v = area->value() / unit2;
+  showValue(area, areaShared ? std::optional(*areaShared * unit2) : std::nullopt);
+  if (areaShared) area->setMinimum(0);  // (the bottom of the range is for areas that differ)
+  onEdited(area, this, [area, unit2, editZones](double shown) {
+    if (shown < 0) return;
+    area->setMinimum(0);
+    const double v = shown / unit2;
     editZones(tr("Мин. площадь островка"), [&](Zone& z) { z.minIslandArea = v; });
   });
   fl->addRow(tr("Мин. площадь островка:"), area);

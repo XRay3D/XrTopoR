@@ -67,7 +67,8 @@ class DesignParamsDialog : public QDialog {
   // A rule table: rows rebuilt from the list, with + − ▲ ▼ under it.
   QWidget* ruleTable(const QStringList& headers, std::function<int()> count,
                      std::function<void(QTableWidget*, int row)> fillRow, std::function<void()> add,
-                     std::function<void(int)> remove, std::function<void(int, int)> swap);
+                     std::function<void(int)> remove, std::function<void(int, int)> swap,
+                     std::function<QString(int)> heldBy = {});  // heldBy: why the row is not to be removed
   // Cells bound to rule values.
   QWidget* lengthCell(Coord value, std::function<void(Coord)> set);
   // Two length cells of one row that stay ordered, low ≤ high («Мин.» ≤ «Ном.», hole ≤ pad): raising the low

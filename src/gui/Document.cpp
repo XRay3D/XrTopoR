@@ -51,11 +51,7 @@ const Part kParts[] = {
     part<&EditSnapshot::zips, &Board::zips>(),             part<&EditSnapshot::settings, &Board::settings>(),
     part<&EditSnapshot::serpents, &Board::serpents>(),     part<&EditSnapshot::hispeed, &Board::hispeed>(),
     part<&EditSnapshot::rules, &Board::rules>(),
-    {[](const EditSnapshot& x, const EditSnapshot& y) { return x.placement == y.placement; },
-     [](EditSnapshot& x) { x.placement = {}; },
-     [](const EditSnapshot& x, Board& b) {
-       for (size_t l = 0; l < b.layers.size() && l < x.placement.size(); ++l) b.layers[l].placement = x.placement[l];
-     }},
+    part<&EditSnapshot::layers, &Board::layers>(),
     // (By what they are compiled from: a net added gives the classes nothing of their own, but the lists by net grow.)
     {[](const EditSnapshot& x, const EditSnapshot& y) { return x.compiled == y.compiled; },
      [](EditSnapshot& x) { x.compiled = {}; },
@@ -97,6 +93,7 @@ class SnapshotCommand : public QUndoCommand {
       doc_->invalidateModel();
     }
     doc_->invalidate();
+    if (b.layers != from.layers) doc_->layerListChanged();
     doc_->followModel(from);
     doc_->validateSelection();
     emit doc_->boardChanged();
@@ -160,6 +157,14 @@ void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   emit selectionChanged();
   emit drcChanged();
   emit logChanged();
+}
+
+void Document::layerListChanged() {
+  DisplayControl& d = display();
+  completeDisplay(d, *board_, colorSchemeByName(allColorSchemes(), d.colorScheme), viewSchemeByName(allViewSchemes(), d.displayScheme));
+  if (activeLayer_ >= LayerId(board_->layers.size())) activeLayer_ = activeCopper_;
+  if (activeLayer_ >= 0) d.activeLayer = board_->layers[size_t(activeLayer_)].name;
+  emit layersChanged();
 }
 
 void Document::setPath(const QString& p) {
@@ -398,6 +403,7 @@ void Document::commitEdit(const EditSnapshot& before, const QString& title, bool
   invalidate();
   // An edit by hand is followed by the model; a tool that draws from it (F5, F6, F7) hands it back itself.
   followModel(before, markEdited);
+  if (board_->layers != before.layers) layerListChanged();
   undo_.push(new SnapshotCommand(this, before, EditSnapshot::take(*board_), title));
   validateSelection();  // an edit that left fewer items than the selection names
   emit boardChanged();

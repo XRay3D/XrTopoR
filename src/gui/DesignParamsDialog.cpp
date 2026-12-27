@@ -465,7 +465,8 @@ QWidget* DesignParamsDialog::layerCell(const std::vector<std::string>& layers, c
 
 QWidget* DesignParamsDialog::ruleTable(const QStringList& headers, std::function<int()> count,
                                        std::function<void(QTableWidget*, int)> fillRow, std::function<void()> add,
-                                       std::function<void(int)> remove, std::function<void(int, int)> swap) {
+                                       std::function<void(int)> remove, std::function<void(int, int)> swap,
+                                       std::function<QString(int)> heldBy) {
   auto* w = new QWidget;
   auto* v = new QVBoxLayout(w);
   v->setContentsMargins(0, 0, 0, 0);
@@ -506,9 +507,13 @@ QWidget* DesignParamsDialog::ruleTable(const QStringList& headers, std::function
     add();
     structural();
   });
-  connect(minus, &QToolButton::clicked, this, [this, t, remove, structural] {
+  connect(minus, &QToolButton::clicked, this, [this, t, remove, heldBy, structural] {
     commitCell();
     if (int r = t->currentRow(); r >= 0) {
+      if (const QString why = heldBy ? heldBy(r) : QString(); !why.isEmpty()) {
+        QMessageBox::information(this, windowTitle(), why);
+        return;
+      }
       remove(r);
       structural();
     }
@@ -838,10 +843,15 @@ void DesignParamsDialog::newStack() {
   std::vector<std::string> others;
   for (auto& s : stacks_) others.push_back(s.name);
   PadstackEditor dlg(b, ps, doc_->unit(), others, true, this);
-  connect(&dlg, &PadstackEditor::applied, this, [this](const Padstack& made) {
-    stacks_.push_back(made);
-    stackOrigin_.push_back(-1);
-    selectedStacks_ = {int(stacks_.size() - 1)};
+  int at = -1;  // where it went: applied again, it is the same stack edited
+  connect(&dlg, &PadstackEditor::applied, this, [this, &at](const Padstack& made) {
+    if (at < 0) {
+      at = int(stacks_.size());
+      stacks_.emplace_back();
+      stackOrigin_.push_back(-1);
+    }
+    stacks_[size_t(at)] = made;
+    selectedStacks_ = {at};
     changed();
   });
   dlg.exec();
@@ -894,8 +904,12 @@ QWidget* DesignParamsDialog::viaTypesPage() {
         auto* name = new QLineEdit(QString::fromStdString(vt.name));
         name->setFrame(false);
         connect(name, &QLineEdit::editingFinished, this, [this, name, r, refresh] {
-          std::string old = rules_.viaTypes[size_t(r)].name, now = name->text().toStdString();
-          if (old == now || now.empty()) return;
+          const std::string old = rules_.viaTypes[size_t(r)].name, now = name->text().trimmed().toStdString();
+          if (old == now) return;
+          if (now.empty() || r::contains(rules_.viaTypes, now, &ViaType::name)) {  // the rules name a type: one of a name
+            name->setText(QString::fromStdString(old));
+            return;
+          }
           for (auto& v : rules_.vias)
             if (v.viaType == old) v.viaType = now;
           rules_.viaTypes[size_t(r)].name = now;
@@ -994,11 +1008,18 @@ QWidget* DesignParamsDialog::viaTypesPage() {
       },
       [this] {
         ViaType t = rules_.viaTypes.empty() ? ViaType{"", mmToNm(0.6), mmToNm(0.3)} : rules_.viaTypes.back();
-        t.name = std::format("ПО{}", rules_.viaTypes.size() + 1);
+        size_t n = rules_.viaTypes.size() + 1;
+        do t.name = std::format("ПО{}", n++);
+        while (r::contains(rules_.viaTypes, t.name, &ViaType::name));
         rules_.viaTypes.push_back(t);
       },
       [this](int r) { rules_.viaTypes.erase(rules_.viaTypes.begin() + r); },
-      [this](int a, int b) { std::swap(rules_.viaTypes[size_t(a)], rules_.viaTypes[size_t(b)]); });
+      [this](int a, int b) { std::swap(rules_.viaTypes[size_t(a)], rules_.viaTypes[size_t(b)]); },
+      [this](int r) {
+        const std::string& name = rules_.viaTypes[size_t(r)].name;
+        const auto n = r::count(rules_.vias, name, &ViaRule::viaType);
+        return n ? tr("Тип «%1» задан в правилах переходных отверстий (%2): сначала измените или удалите их.").arg(QString::fromStdString(name)).arg(n) : QString();
+      });
   v->addWidget(table, 1);
   if (auto* t = table->findChild<QTableWidget*>()) {
     connect(diagram, &ViaStackDiagram::picked, t, [t](int i) { t->selectRow(i); });
@@ -1032,13 +1053,14 @@ QWidget* DesignParamsDialog::netlistPage() {
 namespace {
 
 // The groups of nets, components or layers of the rules (DesignRules): a group holds its objects by name and the
-// groups in it. `renamed` makes what names a group follow it.
+// groups in it. `refs` calls its argument with every name of a group in the rules: they follow a group renamed, and
+// a group they name is not removed.
 template <class G>
 class RuleGroups : public GroupSource {
  public:
   RuleGroups(std::vector<G>& groups, std::vector<std::string> G::* members, std::vector<Object> objects, QString all, QString group,
-             std::function<void(const std::string&, const std::string&)> renamed)
-      : groups_(groups), members_(members), objects_(std::move(objects)), all_(std::move(all)), group_(std::move(group)), renamed_(std::move(renamed)) {}
+             std::function<void(const std::function<void(std::string&)>&)> refs)
+      : groups_(groups), members_(members), objects_(std::move(objects)), all_(std::move(all)), group_(std::move(group)), refs_(std::move(refs)) {}
   QString allTitle() const override { return all_; }
   QString groupTitle(const QString& name) const override { return group_.arg(name); }
   std::vector<Object> objects() const override { return objects_; }
@@ -1067,8 +1089,15 @@ class RuleGroups : public GroupSource {
       for (auto& k : g.groups)
         if (k == old) k = name;
     }
-    renamed_(old, name);
+    refs_([&](std::string& n) {
+      if (n == old) n = name;
+    });
     return true;
+  }
+  QString heldBy(const std::string& name) const override {
+    int rules = 0;
+    refs_([&](std::string& n) { rules += n == name; });
+    return rules ? QObject::tr("Группа «%1» задана в правилах (%2): сначала измените или удалите их.").arg(QString::fromStdString(name)).arg(rules) : QString();
   }
   void removeGroup(const std::string& name) override {
     std::erase_if(groups_, [&](const G& g) { return g.name == name; });
@@ -1086,7 +1115,7 @@ class RuleGroups : public GroupSource {
   std::vector<std::string> G::* members_;
   std::vector<Object> objects_;
   QString all_, group_;
-  std::function<void(const std::string&, const std::string&)> renamed_;
+  std::function<void(const std::function<void(std::string&)>&)> refs_;
 };
 
 }  // namespace
@@ -1102,9 +1131,9 @@ QWidget* DesignParamsDialog::netGroupsPage() {
   std::vector<GroupSource::Object> nets;
   for (auto& n : b.nets) nets.push_back({n.name, QString::fromStdString(n.name), QString::fromStdString(n.name), netIcon()});
   return explorerPage(std::make_unique<RuleGroups<NetGroup>>(
-      rules_.netGroups, &NetGroup::nets, std::move(nets), tr("Все цепи"), tr("Группа цепей %1"), [this](const std::string& old, const std::string& name) {
+      rules_.netGroups, &NetGroup::nets, std::move(nets), tr("Все цепи"), tr("Группа цепей %1"), [this](const std::function<void(std::string&)>& ref) {
         auto follow = [&](RuleNets& r) {
-          if (r.kind == RuleNets::Kind::Group && r.name == old) r.name = name;
+          if (r.kind == RuleNets::Kind::Group) ref(r.name);
         };
         for (auto& r : rules_.widths) follow(r.nets);
         for (auto& r : rules_.clearances) follow(r.a), follow(r.b);
@@ -1121,10 +1150,10 @@ QWidget* DesignParamsDialog::compGroupsPage() {
     comps.push_back({c.ref, QString::fromStdString(c.ref), QString::fromStdString(c.ref + (c.value.empty() ? "" : " (" + c.value + ")")), componentIcon()});
   return explorerPage(std::make_unique<RuleGroups<CompGroup>>(
       rules_.compGroups, &CompGroup::comps, std::move(comps), tr("Все компоненты"), tr("Группа компонентов %1"),
-      [this](const std::string& old, const std::string& name) {
+      [this](const std::function<void(std::string&)>& ref) {
         for (auto& r : rules_.compClearances)
           for (RuleComps* o : {&r.a, &r.b})
-            if (o->kind == RuleComps::Kind::Group && o->name == old) o->name = name;
+            if (o->kind == RuleComps::Kind::Group) ref(o->name);
       }));
 }
 
@@ -1133,11 +1162,8 @@ QWidget* DesignParamsDialog::layerGroupsPage() {
   std::vector<GroupSource::Object> layers;
   for (auto& l : b.layers) layers.push_back({l.name, QString::fromStdString(l.name), QString::fromStdString(layerTypeName(b, b.findLayer(l.name))), layerIcon()});
   return explorerPage(std::make_unique<RuleGroups<LayerGroup>>(
-      rules_.layerGroups, &LayerGroup::layers, std::move(layers), tr("Все слои"), tr("Группа слоёв %1"), [this](const std::string& old, const std::string& name) {
-        auto follow = [&](std::vector<std::string>& groups) {
-          for (auto& g : groups)
-            if (g == old) g = name;
-        };
+      rules_.layerGroups, &LayerGroup::layers, std::move(layers), tr("Все слои"), tr("Группа слоёв %1"), [this](const std::function<void(std::string&)>& ref) {
+        auto follow = [&](std::vector<std::string>& groups) { r::for_each(groups, ref); };
         for (auto& r : rules_.widths) follow(r.layerGroups);
         for (auto& r : rules_.clearances) follow(r.layerGroups);
         for (auto& r : rules_.compClearances) follow(r.layerGroups);

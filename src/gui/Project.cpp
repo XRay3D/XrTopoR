@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QDir>
 #include <QFileInfo>
 #include <QUuid>
 
@@ -165,6 +166,32 @@ void Project::setOpened(const QString& absPath) {
       if (f.opened || me) f.opened = me;
       if (me && QFileInfo::exists(resolve(f))) f.dateChange = stamp(resolve(f)).toStdString();
     });
+}
+
+Project::Copied Project::copyTo(const QString& dir) const {
+  Copied out;
+  const QDir src(this->dir()), dst(dir);
+  QStringList names{QFileInfo(path_).fileName()};
+  auto list = [&](const QString& path) {
+    const QString name = src.relativeFilePath(path);
+    if (!name.startsWith("..") && !QDir::isAbsolutePath(name) && !names.contains(name)) names << name;
+  };
+  for (auto* sec : {&data_.documents, &data_.autorouting})
+    forEachFile(*sec, [&](const io::FsProjFile& f) {
+      const QString path = resolve(f);
+      list(path);
+      if (const QString open = openableFile(path); !open.isEmpty()) list(open);  // (the .fst beside a TopoR .fsx)
+    });
+  for (const QString& name : names) {
+    const QString to = dst.filePath(name);
+    if (!QDir().mkpath(QFileInfo(to).absolutePath()) || !QFile::copy(src.filePath(name), to)) {
+      out.left << name;
+      continue;
+    }
+    ++out.files;
+    out.beside &= copyBeside(src.filePath(name), to);
+  }
+  return out;
 }
 
 QStringList Project::documents() const {

@@ -31,6 +31,7 @@ enum class LayerKind { Copper, Silk, Mask, Paste, Fab, Courtyard, Edge, Other };
 enum class Side { Top, Bottom, None };
 
 struct Layer {
+  bool operator==(const Layer&) const = default;
   std::string name;
   LayerKind kind = LayerKind::Other;
   Side side = Side::None;

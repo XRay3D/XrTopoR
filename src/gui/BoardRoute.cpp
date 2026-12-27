@@ -69,6 +69,7 @@ void BoardView::routeStart(const Pick& pk, Vec2 at) {
   route_.widthOwn = route_.width != b.trackWidth(route_.net, route_.layer);
   route_.tracks.clear();
   route_.vias.clear();
+  route_.viaFrom.clear();
   route_.last = at;
   route_.dir.reset();
   updateRouteHint();
@@ -139,18 +140,23 @@ double BoardView::rubberMargin(const Track& t) const {
   return worst;
 }
 
+namespace {
+// Which way a segment goes at its end: an arc's tangent there, square to the radius.
+Vec2 endDirection(const Track& t) {
+  if (t.isArc())
+    if (const auto g = ArcGeom::fromThreePoints(t.a.v(), t.mid->v(), t.b.v()); g.valid) {
+      const Vec2 rad = t.b.v() - g.center;
+      return (g.sweep > 0 ? rad.perp() : -rad.perp()).normalized();
+    }
+  return (t.b.v() - t.a.v()).normalized();
+}
+}  // namespace
+
 void BoardView::routeAddPoint(Vec2 at, const Pick& pk) {
   auto seg = makeSegment(route_.last, at);
   if (seg) {
     route_.tracks.push_back(*seg);
-    Vec2 dir = seg->isArc() ? (seg->b.v() - seg->mid->v()).normalized() : (seg->b.v() - seg->a.v()).normalized();
-    if (seg->isArc()) {
-      // Tangent at the arc end: perpendicular to the radius.
-      auto g = ArcGeom::fromThreePoints(seg->a.v(), seg->mid->v(), seg->b.v());
-      Vec2 rad = seg->b.v() - g.center;
-      dir = (g.sweep > 0 ? rad.perp() : -rad.perp()).normalized();
-    }
-    route_.dir = dir;
+    route_.dir = endDirection(*seg);
     route_.last = at;
     updateRouteHint();
   }
@@ -160,25 +166,41 @@ void BoardView::routeAddPoint(Vec2 at, const Pick& pk) {
   refresh();
 }
 
-void BoardView::routeAddVia() {
+void BoardView::routeAddVia(std::optional<LayerId> to) {
   if (!route_.on) return;
+  const LayerId layer = to.value_or(nextCopper(route_.layer));
+  if (layer == route_.layer) return;
   if (routePair_) {
-    pairAddVia();
+    pairAddVia(layer);
     return;
   }
   Board& b = *doc_->board();
-  const NetClass& nc = b.classOf(route_.net);
-  Via v;
-  v.pos = Point(route_.last);
-  v.net = route_.net;
-  v.diameter = nc.viaDiameter;
-  v.drill = nc.viaDrill;
-  v.layers = b.allCopperMask();
-  route_.vias.push_back(v);
-  route_.dir.reset();
-  route_.layer = nextCopper(route_.layer);
-  if (!route_.widthOwn) route_.width = b.trackWidth(route_.net, route_.layer);
-  doc_->setActiveLayer(route_.layer);
+  if (routeAtVia()) {  // (a through via leads to every layer: one is enough)
+    if (layer == route_.viaFrom.back()) {
+      route_.vias.pop_back();
+      route_.viaFrom.pop_back();
+    }
+  } else {
+    const NetClass& nc = b.classOf(route_.net);
+    Via v;
+    v.pos = Point(route_.last);
+    v.net = route_.net;
+    v.diameter = nc.viaDiameter;
+    v.drill = nc.viaDrill;
+    v.layers = b.allCopperMask();
+    route_.vias.push_back(v);
+    route_.viaFrom.push_back(route_.layer);
+    route_.dir.reset();
+  }
+  routeOnLayer(layer);
+}
+
+bool BoardView::routeAtVia() const { return !route_.vias.empty() && route_.vias.back().pos == Point(route_.last); }
+
+void BoardView::routeOnLayer(LayerId layer) {
+  route_.layer = layer;
+  if (!route_.widthOwn) route_.width = doc_->board()->trackWidth(route_.net, layer);
+  doc_->setActiveLayer(layer);
   updateRouteHint();
   refresh();
 }
@@ -203,20 +225,20 @@ void BoardView::routeUndoLast() {
     pairUndoLast();
     return;
   }
-  if (!route_.on || route_.tracks.empty()) return;
-  Track t = route_.tracks.back();
-  route_.tracks.pop_back();
-  if (!route_.vias.empty() && Point(route_.last) == route_.vias.back().pos && t.layer != route_.layer) {
+  if (!route_.on) return;
+  if (routeAtVia()) {  // the via first, back to the layer before it
+    const LayerId layer = route_.viaFrom.back();
     route_.vias.pop_back();
-    route_.layer = t.layer;
-    doc_->setActiveLayer(route_.layer);
+    route_.viaFrom.pop_back();
+    if (!route_.tracks.empty()) route_.dir = endDirection(route_.tracks.back());
+    routeOnLayer(layer);
+    return;
   }
-  route_.last = t.a.v();
+  if (route_.tracks.empty()) return;
+  route_.last = route_.tracks.back().a.v();
+  route_.tracks.pop_back();
   route_.dir.reset();
-  if (!route_.tracks.empty()) {
-    const Track& pr = route_.tracks.back();
-    route_.dir = (pr.b.v() - pr.a.v()).normalized();
-  }
+  if (!route_.tracks.empty() && !routeAtVia()) route_.dir = endDirection(route_.tracks.back());
   updateRouteHint();
   refresh();
 }
@@ -412,6 +434,7 @@ void BoardView::finishRoute() {
   }
   route_.tracks.clear();
   route_.vias.clear();
+  route_.viaFrom.clear();
   route_.landing.reset();
   emit status(tr("Проводник проложен"));
   refresh();
@@ -448,15 +471,15 @@ std::optional<Vec2> BoardView::partnerOf(ItemRef item, int otherNet) const {
 std::vector<Track> BoardView::pairCopper(const PairRoute::Section& s) const {
   std::vector<Track> out;
   if (s.axis.empty()) return out;
-  const double off = double(route_.pair.w + route_.pair.gap) / 2.0;
+  const double off = double(s.w + s.gap) / 2.0;
   const int side = route_.pair.pSide ? route_.pair.pSide : 1;
   for (int k = 0; k < 2; ++k) {  // [0] negative, [1] positive
     const double sg = (k ? 1.0 : -1.0) * side;
-    std::vector<Track> cond = offsetRun(s.axis, sg * off, 4 * double(2 * route_.pair.w + route_.pair.gap));
+    std::vector<Track> cond = offsetRun(s.axis, sg * off, 4 * double(2 * s.w + s.gap));
     if (cond.empty()) continue;
     const int net = k ? route_.pair.netP : route_.pair.netN;
     for (Track& t : cond) {
-      t.width = route_.pair.w;
+      t.width = s.w;
       t.layer = s.layer;
       t.net = net;
       out.push_back(t);
@@ -466,7 +489,7 @@ std::vector<Track> BoardView::pairCopper(const PairRoute::Section& s) const {
       Track t;
       t.a = Point(a);
       t.b = Point(c);
-      t.width = route_.pair.w;
+      t.width = s.w;
       t.layer = s.layer;
       t.net = net;
       out.push_back(t);
@@ -527,6 +550,7 @@ void BoardView::pairStart(const Pick& pk) {
   route_.width = 2 * w + gap;
   route_.tracks.clear();
   route_.vias.clear();
+  route_.viaFrom.clear();
   route_.last = (route_.pair.fromP + route_.pair.fromN) * 0.5;
   route_.dir.reset();
   route_.hint.clear();
@@ -563,18 +587,12 @@ void BoardView::pairAddPoint(Vec2 at, const Pick& pk) {
     route_.pair.pSide = d.cross(route_.pair.fromP - seg->a.v()) >= 0 ? 1 : -1;
   }
   route_.tracks.push_back(*seg);
-  Vec2 dir = (seg->b.v() - seg->a.v()).normalized();
-  if (seg->isArc()) {
-    auto g = ArcGeom::fromThreePoints(seg->a.v(), seg->mid->v(), seg->b.v());
-    Vec2 rad = seg->b.v() - g.center;
-    dir = (g.sweep > 0 ? rad.perp() : rad.perp() * -1.0).normalized();
-  }
-  route_.dir = dir;
+  route_.dir = endDirection(*seg);
   route_.last = at;
   refresh();
 }
 
-void BoardView::pairAddVia() {
+void BoardView::pairAddVia(LayerId to) {
   if (!route_.pair.clasp || route_.tracks.empty() || !route_.dir) return;
   Board& b = *doc_->board();
   // The section ends at a clasp here; two vias abreast of it, as far apart as the vias and the pair's gap need;
@@ -583,7 +601,7 @@ void BoardView::pairAddVia() {
   const double s = std::max(double(nc.viaDiameter + b.clearance(route_.pair.netP, route_.pair.netN, route_.layer)), double(route_.pair.w + route_.pair.gap));
   const Vec2 n = route_.dir->perp() * double(route_.pair.pSide ? route_.pair.pSide : 1);
   const Vec2 viaP = route_.last + n * (s / 2), viaN = route_.last - n * (s / 2);
-  PairRoute::Section sec{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, viaP, viaN, true};
+  PairRoute::Section sec{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, viaP, viaN, true, route_.pair.w, route_.pair.gap};
   route_.pair.done.push_back(sec);
   for (auto [pos, net] : {std::pair{viaP, route_.pair.netP}, std::pair{viaN, route_.pair.netN}}) {
     Via v;
@@ -594,7 +612,7 @@ void BoardView::pairAddVia() {
     v.layers = b.allCopperMask();
     route_.pair.vias.push_back(v);
   }
-  route_.layer = nextCopper(route_.layer);
+  route_.layer = to;
   doc_->setActiveLayer(route_.layer);
   Coord w = route_.pair.w, gap = route_.pair.gap;
   if (b.pairRule(route_.pair.pair, route_.layer, w, gap)) {
@@ -614,7 +632,7 @@ void BoardView::pairUndoLast() {
     route_.tracks.pop_back();
     route_.last = t.a.v();  // back to where the piece began (the clasp, for the first)
     route_.dir.reset();
-    if (!route_.tracks.empty()) route_.dir = (route_.tracks.back().b.v() - route_.tracks.back().a.v()).normalized();
+    if (!route_.tracks.empty()) route_.dir = endDirection(route_.tracks.back());
   } else if (!route_.pair.done.empty()) {  // back over the change of layer
     PairRoute::Section sec = route_.pair.done.back();
     route_.pair.done.pop_back();
@@ -625,7 +643,10 @@ void BoardView::pairUndoLast() {
     route_.pair.fromP = sec.fromP;
     route_.pair.fromN = sec.fromN;
     route_.last = route_.tracks.back().b.v();
-    route_.dir = (route_.tracks.back().b.v() - route_.tracks.back().a.v()).normalized();
+    route_.dir = endDirection(route_.tracks.back());
+    route_.pair.w = sec.w;
+    route_.pair.gap = sec.gap;
+    route_.width = 2 * sec.w + sec.gap;
   } else if (route_.pair.clasp) {
     route_.pair.clasp = false;
     route_.last = (route_.pair.fromP + route_.pair.fromN) * 0.5;
@@ -639,7 +660,7 @@ void BoardView::pairFinish(std::optional<std::pair<Vec2, Vec2>> endPads) {
   route_.on = false;
   std::vector<PairRoute::Section> all = route_.pair.done;
   if (route_.pair.clasp && !route_.tracks.empty()) {
-    PairRoute::Section last{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, {}, {}, false};
+    PairRoute::Section last{route_.layer, route_.tracks, route_.pair.fromP, route_.pair.fromN, {}, {}, false, route_.pair.w, route_.pair.gap};
     if (endPads) {
       last.toP = endPads->first;
       last.toN = endPads->second;
@@ -662,10 +683,8 @@ void BoardView::pairFinish(std::optional<std::pair<Vec2, Vec2>> endPads) {
     z.netP = route_.pair.netP;
     z.netN = route_.pair.netN;
     z.pSide = route_.pair.pSide ? route_.pair.pSide : 1;
-    Coord w = route_.pair.w, gap = route_.pair.gap;
-    b.pairRule(route_.pair.pair, sec.layer, w, gap);
-    z.condWidth = w;
-    z.gap = gap;
+    z.condWidth = sec.w;
+    z.gap = sec.gap;
     z.axis = sec.axis;
     for (Track& t : z.axis) {
       t.width = z.width();

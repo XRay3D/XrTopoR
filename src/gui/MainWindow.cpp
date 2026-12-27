@@ -576,7 +576,9 @@ void MainWindow::buildDocks() {
     if (searchDock->isVisible()) search->focusSearch();
   });
   splitDockWidget(projectDock, searchDock, Qt::Vertical);
-  auto* props = addDock("properties", tr("Свойства"), new PropertiesPanel(doc_, this), Qt::BottomDockWidgetArea,
+  auto* propsPanel = new PropertiesPanel(doc_, this);
+  connect(propsPanel, &PropertiesPanel::status, this, [this](const QString& s) { showHint(s); });
+  auto* props = addDock("properties", tr("Свойства"), propsPanel, Qt::BottomDockWidgetArea,
                         "Accel_ViewPropertyBar");
   auto* messages = new MessagesPanel(doc_, view_, this);
   connect(messages, &MessagesPanel::drcSettingsRequested, this, &MainWindow::runDrc);
@@ -1215,23 +1217,9 @@ void MainWindow::copyProject() {
   if (!project_) return;
   QString dir = QFileDialog::getExistingDirectory(this, tr("Скопировать проект в папку"));
   if (dir.isEmpty()) return;
-  // The project file and every file it lists that lies in its folder.
-  QDir src(project_->dir()), dst(dir);
-  int copied = 0;
-  QStringList left;
-  bool beside = true;
-  for (const QString& f : QDir(project_->dir()).entryList(QDir::Files)) {
-    QString from = src.filePath(f);
-    if (from != project_->path() && !project_->contains(from)) continue;
-    if (!QFile::copy(from, dst.filePath(f))) {  // (one is there already, or the folder does not take it)
-      left << f;
-      continue;
-    }
-    ++copied;
-    beside &= copyBeside(from, dst.filePath(f));
-  }
+  const auto [copied, left, beside] = project_->copyTo(dir);
   if (!left.isEmpty())
-    warn(tr("Скопировать проект"), tr("Не скопированы (в папке уже есть такие файлы, или в неё нельзя записать): %1").arg(left.join(", ")));
+    warn(tr("Скопировать проект"), tr("Не скопированы (файла нет, в папке уже есть такой, или в неё нельзя записать): %1").arg(left.join(", ")));
   if (!beside) warn(tr("Скопировать проект"), tr("Правила, сигналы или модель части дизайнов (.xrdesign, .xrtopo) не скопированы."));
   showHint(tr("Скопировано файлов: %1").arg(copied));
 }

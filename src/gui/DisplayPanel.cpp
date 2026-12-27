@@ -218,12 +218,19 @@ void DisplayPanel::edited() {
   modified_ = true;
   updating_ = true;
   doc_->displayChanged();
+  for (auto& r : refreshers_) r();  // (what the change says elsewhere in the panel: a link, a title)
   updating_ = false;
   if (schemesTitle_) schemesTitle_->setText(tr("Схемы*"));
 }
 
 void DisplayPanel::refresh() {
   if (updating_ || !doc_->hasBoard()) return;
+  if (!r::equal(layersShown_, doc_->board()->layers, {}, {}, &Layer::name)) {  // a layer more, or one less: other rows
+    const bool modified = modified_;
+    rebuild();
+    if ((modified_ = modified) && schemesTitle_) schemesTitle_->setText(tr("Схемы*"));
+    return;
+  }
   updating_ = true;
   for (auto& r : refreshers_) r();
   updating_ = false;
@@ -349,7 +356,9 @@ void DisplayPanel::rebuild() {
   fillSchemes();
   modified_ = false;
   if (schemesTitle_) schemesTitle_->setText(tr("Схемы"));
+  layersShown_.clear();
   if (!doc_->hasBoard()) return;
+  for (const Layer& l : doc_->board()->layers) layersShown_.push_back(l.name);
   tabPages_[0]->layout()->addWidget(scrollPage(layersTab()));
   tabPages_[0]->layout()->addWidget(copperTransparencyRow());
   tabPages_[1]->layout()->addWidget(scrollPage(objectsTab()));

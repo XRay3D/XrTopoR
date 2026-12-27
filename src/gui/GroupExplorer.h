@@ -46,6 +46,8 @@ class GroupSource {
   // False: the name is taken; else the group and what names it follow.
   virtual bool renameGroup(const std::string& old, const std::string& name) = 0;
   virtual void removeGroup(const std::string& name) = 0;
+  // Why the group is not to be removed (rules name it: without it they would be of other objects); empty: it may.
+  virtual QString heldBy(const std::string&) const { return {}; }
   virtual void setMembers(const std::string& group, const std::vector<std::string>& ids) = 0;
   virtual void setSubgroups(const std::string& group, const std::vector<std::string>& names) = 0;
   // An object renamed in the list (the signals); false: it cannot be or the name is taken.

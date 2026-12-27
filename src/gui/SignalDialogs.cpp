@@ -53,6 +53,17 @@ QDialogButtonBox* buttons(QDialog* dlg, QBoxLayout* into, const QString& ok = {}
   return box;
 }
 
+// What is typed in a cell of the table and not entered yet counts: before its rows change (a tool button takes no
+// focus by a click).
+void commitEditor(QAbstractItemView* view) {
+  for (QWidget* w : view->viewport()->findChildren<QWidget*>(Qt::FindDirectChildrenOnly))
+    if (qobject_cast<QLineEdit*>(w) || qobject_cast<QComboBox*>(w)) {
+      QAbstractItemDelegate* d = view->itemDelegate();
+      emit d->commitData(w);
+      emit d->closeEditor(w, QAbstractItemDelegate::NoHint);
+    }
+}
+
 void clearLayout(QLayout* l) {
   while (QLayoutItem* it = l->takeAt(0)) {
     if (it->widget()) it->widget()->deleteLater();
@@ -536,7 +547,10 @@ void NetCards::rebuild() {
       plus->setText("+");
       plus->setToolTip(tr("Добавить связь"));
       plus->setAutoRaise(true);
-      connect(plus, &QToolButton::clicked, model, &LinksModel::addLink);
+      connect(plus, &QToolButton::clicked, model, [t, model] {
+        commitEditor(t);
+        model->addLink();
+      });
       right->addWidget(plus, 0, Qt::AlignLeft);
     }
     h->addLayout(right, 1);
@@ -584,9 +598,11 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
     nv->addWidget(addNet, 0, Qt::AlignLeft);
   }
   nh->addLayout(nv, 1);
-  note_ = new QLabel(mode == Mode::Create ? tr("Сигнальный кластер – набор цепей, посредством которых передаётся сигнал.\n\n"
+  about_ = (mode == Mode::Create ? tr("Сигнальный кластер – набор цепей, посредством которых передаётся сигнал.\n\n"
                                                 "Набор цепей строится автоматически, затем его можно скорректировать.")
                                              : tr("Связи между контактами цепей сигнала."));
+  note_ = new QLabel;
+  showNote();
   note_->setObjectName("note");
   note_->setWordWrap(true);
   note_->setFixedWidth(220);
@@ -597,7 +613,7 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
     if (std::string why = removeNet(net); !why.empty()) QMessageBox::information(this, tr("Удалить цепь"), QString::fromStdString(why));
   });
   connect(cards_, &NetCards::sourceChangeRequested, this, &ClusterDialog::changeSource);
-  connect(cards_, &NetCards::edited, this, [this] { note_->setText(cycleMessage().isEmpty() ? note_->text() : cycleMessage()); });
+  connect(cards_, &NetCards::edited, this, &ClusterDialog::showNote);
 
   if (mode == Mode::Create) {
     auto* sigBox = new QGroupBox(tr("Сигналы кластера"));
@@ -620,7 +636,10 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
     plus->setText("+");
     plus->setToolTip(tr("Добавить сигнал"));
     plus->setAutoRaise(true);
-    connect(plus, &QToolButton::clicked, signals_, &ClusterSignalsModel::addSignal);
+    connect(plus, &QToolButton::clicked, signals_, [this, t] {
+      commitEditor(t);
+      signals_->addSignal();
+    });
     sv->addWidget(plus, 0, Qt::AlignLeft);
     auto* updateRow = new QHBoxLayout;
     auto* update = new QPushButton(tr("Обновить"));
@@ -652,6 +671,7 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
     connect(signals_, &ClusterSignalsModel::edited, this, [this] {
       findExtras();
       showExtras();
+      enableOk();
     });
 
     // «Дополнительно»: the buses and pairs found.
@@ -676,6 +696,7 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       const HiSpeed with = withCluster();
       BusesDialog dlg(doc_, with, buses_, rules_, this);
       dlg.limitTo(own());
+      if (!convertBuses_->isChecked()) dlg.choose(chosenBuses_);
       if (dlg.exec() != QDialog::Accepted) return;
       if (dlg.search()) {  // found anew by them: those of this cluster
         search_ = dlg.search();
@@ -691,6 +712,7 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       const HiSpeed with = withCluster();
       DiffPairsDialog dlg(doc_, with, pairs_, rules_, this);
       dlg.limitTo(own());
+      if (!joinPairs_->isChecked()) dlg.choose(chosenPairs_);
       if (dlg.exec() != QDialog::Accepted) return;
       if (dlg.search()) {
         search_ = dlg.search();
@@ -702,12 +724,24 @@ ClusterDialog::ClusterDialog(Document* doc, const HiSpeed& h, SignalCluster clus
       joinPairs_->setChecked(false);
       showExtras();
     });
+    // Unticked by hand: none of them (a list opened and answered unticks it too, and leaves those chosen there).
+    connect(convertBuses_, &QCheckBox::clicked, this, &ClusterDialog::setConvertBuses);
+    connect(joinPairs_, &QCheckBox::clicked, this, &ClusterDialog::setJoinPairs);
     v->addWidget(extra);
     findExtras();
     showExtras();
   }
-  buttons(this, v, mode == Mode::Create ? tr("Создать") : tr("OK"));
+  ok_ = buttons(this, v, mode == Mode::Create ? tr("Создать") : tr("OK"))->button(QDialogButtonBox::Ok);
+  enableOk();
 }
+
+void ClusterDialog::showNote() {
+  const QString cycle = cycleMessage();
+  note_->setText(cycle.isEmpty() ? about_ : cycle);
+}
+
+// A cluster of no signals is none.
+void ClusterDialog::enableOk() { ok_->setEnabled(mode_ != Mode::Create || !c_.signalList.empty()); }
 
 QString ClusterDialog::cycleMessage() const {
   for (const std::string& n : c_.nets)
@@ -748,6 +782,8 @@ void ClusterDialog::netsChanged() {
   if (signals_) signals_->reload();
   findExtras();
   showExtras();
+  showNote();
+  enableOk();
 }
 
 void ClusterDialog::changeSource() {
@@ -834,6 +870,7 @@ void ClusterDialog::setJoinPairs(bool on) {
 
 void ClusterDialog::applyTo(HiSpeed& h) const {
   if (search_) h.search = *search_;
+  if (mode_ == Mode::Create && c_.signalList.empty()) return;
   sig::addCluster(h, c_);
   if (mode_ != Mode::Create) return;
   for (const sig::Bus& bus : convertBuses_->isChecked() ? buses_ : chosenBuses_) sig::addBusGroup(h, bus);
@@ -980,6 +1017,15 @@ void BusesDialog::showBus(int i) {
 
 void BusesDialog::setChecked(int bus, bool on) { list_->item(bus)->setCheckState(on ? Qt::Checked : Qt::Unchecked); }
 
+void BusesDialog::choose(const std::vector<sig::Bus>& chosen) {
+  for (size_t i = 0; i < buses_.size(); ++i) {
+    const auto it = r::find_if(chosen, [&](const sig::Bus& b) { return shares(b.members, buses_[i].members); });
+    setChecked(int(i), it != chosen.end());
+    if (it != chosen.end()) buses_[i].members = it->members;
+  }
+  showBus(listView_->currentIndex().row());
+}
+
 void BusesDialog::removeSignal(int bus, int row) {
   if (bus < 0 || bus >= int(buses_.size()) || row < 0 || row >= int(buses_[size_t(bus)].members.size())) return;
   buses_[size_t(bus)].members.erase(buses_[size_t(bus)].members.begin() + row);
@@ -1089,6 +1135,11 @@ void DiffPairsDialog::showPair(int i) {
     holder_->layout()->addWidget(title);
     holder_->layout()->addWidget(cards);
   }
+}
+
+void DiffPairsDialog::choose(const std::vector<sig::DiffCandidate>& chosen) {
+  for (size_t i = 0; i < pairs_.size(); ++i)
+    setChecked(int(i), r::any_of(chosen, [&](const sig::DiffCandidate& p) { return samePair(p, pairs_[i]); }));
 }
 
 void DiffPairsDialog::setChecked(int pair, bool on) { list_->item(pair)->setCheckState(on ? Qt::Checked : Qt::Unchecked); }
@@ -1238,6 +1289,7 @@ SearchSettingsDialog::SearchSettingsDialog(Document* doc, const SignalSearch& s,
   dv->addWidget(order);
   tabs_->addTab(diff, tr("Дифф. сигналы"));
   auto move = [this, t](int by) {
+    commitEditor(t);
     readNames();
     const int r = t->currentIndex().row(), to = r + by;
     if (r < 0 || to < 0 || to >= int(s_.names.size())) return;
@@ -1245,12 +1297,14 @@ SearchSettingsDialog::SearchSettingsDialog(Document* doc, const SignalSearch& s,
     fillNames();
     t->setCurrentIndex(names_->index(to, 1));
   };
-  connect(add, &QToolButton::clicked, this, [this] {
+  connect(add, &QToolButton::clicked, this, [this, t] {
+    commitEditor(t);
     readNames();
     s_.names.push_back({true, "", ""});
     fillNames();
   });
   connect(del, &QToolButton::clicked, this, [this, t] {
+    commitEditor(t);
     readNames();
     if (int r = t->currentIndex().row(); r >= 0) s_.names.erase(s_.names.begin() + r);
     fillNames();

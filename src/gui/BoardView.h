@@ -117,7 +117,9 @@ class BoardView : public QOpenGLWidget {
   bool isDragging() const { return drag_ != Drag::None; }
   void cancelTool();
   void finishRoute();
-  void routeAddVia();      // via + layer change while routing
+  // Via + layer change while routing: to the next copper layer, or the one named. Where a via was just put, only the
+  // layer changes; back on the layer the wire came by, the via goes.
+  void routeAddVia(std::optional<LayerId> to = {});
   Coord routeWidth() const { return route_.width; }  // the width of the track being laid
   void toggleLayer();      // L: while routing, a via to the next copper layer
   void viaKey();           // V: a via while routing, otherwise the via tool
@@ -421,6 +423,7 @@ class BoardView : public QOpenGLWidget {
       std::vector<Track> axis;
       Vec2 fromP, fromN, toP, toN;
       bool hasTo = false;
+      Coord w = 0, gap = 0;  // by the pair's rule on the layer
     };
     std::vector<Section> done;
     std::vector<Via> vias;
@@ -436,6 +439,7 @@ class BoardView : public QOpenGLWidget {
     bool widthOwn = false;
     std::vector<Track> tracks;
     std::vector<Via> vias;
+    std::vector<LayerId> viaFrom;  // the layer each via was come to by
     Vec2 last;
     std::optional<Vec2> dir;  // direction of the last segment (for tangent arcs)
     // TopoR's target and suggested path: the nearest point of what the net has not joined yet on the routing layer
@@ -453,6 +457,8 @@ class BoardView : public QOpenGLWidget {
   // that leave it on the layer, when they are of one width; else the rule's.
   Coord routeWidthAt(const Pick& pk, LayerId layer) const;
   void updateRouteHint();
+  bool routeAtVia() const;  // a via was just put where the route stands
+  void routeOnLayer(LayerId layer);
   int routeFromCluster() const;
   // The connection under the world point `w`, within a few pixels: a pad's or a via's centre, a wire's end or the
   // nearest point of its line or arc, of the routing layer and not joined to where the route began.
@@ -461,7 +467,7 @@ class BoardView : public QOpenGLWidget {
   bool routePair_ = false;  // the mode's variant: a differential pair
   void pairStart(const Pick& pk);
   void pairAddPoint(Vec2 at, const Pick& pk);
-  void pairAddVia();
+  void pairAddVia(LayerId to);
   void pairUndoLast();
   void pairFinish(std::optional<std::pair<Vec2, Vec2>> endPads);
   // The pad of the pair's other net next to the item (same component first), its point.

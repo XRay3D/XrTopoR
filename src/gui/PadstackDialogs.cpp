@@ -299,6 +299,8 @@ PadstackEditor::PadstackEditor(const Board& b, Padstack ps, Unit u, std::vector<
   apply_->setEnabled(isNew_);
   undo_->setEnabled(false);
 
+  // (Enter enters a number, and presses nothing)
+  for (QPushButton* p : {addDetail_, delDetail_, undo_, apply_, close}) p->setAutoDefault(false);
   connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* it) { select(it); });
   connect(addDetail_, &QPushButton::clicked, this, [this] {
     QTreeWidgetItem* it = tree_->currentItem();
@@ -335,7 +337,11 @@ PadstackEditor::PadstackEditor(const Board& b, Padstack ps, Unit u, std::vector<
   });
   connect(apply_, &QPushButton::clicked, this, [this] {
     std::string name = name_->text().trimmed().toStdString();
-    if (name.empty() || r::contains(others_, name)) {
+    if (name.empty()) {
+      QMessageBox::warning(this, windowTitle(), tr("Введите имя стека КП."));
+      return;
+    }
+    if (r::contains(others_, name)) {
       QMessageBox::warning(this, windowTitle(), tr("Стек КП с таким именем уже существует."));
       return;
     }
@@ -597,7 +603,10 @@ QWidget* PadstackEditor::stackPage() {
   f->addRow(tr("Имя:"), name_);
   f->addRow(tr("Тип:"), type_);
   f->addRow(tr("Диаметр:"), drillRow);
-  connect(name_, &QLineEdit::textEdited, this, [this] { edited(); });
+  connect(name_, &QLineEdit::textEdited, this, [this](const QString& name) {
+    ps_.name = name.trimmed().toStdString();  // (the page is filled from it after any other change)
+    edited();
+  });
   connect(type_, &QComboBox::currentIndexChanged, this, [this](int i) {
     if (updating_) return;
     ps_.type = PadstackType(i);

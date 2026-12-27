@@ -55,6 +55,7 @@ class DisplayPanel : public QWidget {
   QComboBox* viewCombo_ = nullptr;
   std::vector<std::function<void()>> refreshers_;
   bool updating_ = false;
+  std::vector<std::string> layersShown_;  // those the rows of the panel are of
   bool modified_ = false;  // display edited since the schemes were applied («Схемы*»)
 };
 

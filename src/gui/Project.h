@@ -29,6 +29,13 @@ class Project {
   void add(const QString& absPath, bool variant = false, io::FsProjFolder* folder = nullptr);
   void remove(const QString& absPath);
   void rename(const QString& oldPath, const QString& newPath);
+  // The project file and every file listed that lies in its folder or in one of that, with what is beside them.
+  struct Copied {
+    int files = 0;
+    QStringList left;    // not copied: gone, there already, or the folder does not take it
+    bool beside = true;  // the rules, signals and models beside the designs went with them
+  };
+  Copied copyTo(const QString& dir) const;
   // Marks the document open in the editor (TopoR's «isopened»).
   void setOpened(const QString& absPath);
   // Documents of the project the editor can open (existing files of supported formats).

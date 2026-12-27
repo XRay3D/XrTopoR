@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QMessageBox>
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
@@ -320,7 +321,13 @@ bool MemberListModel::setData(const QModelIndex& index, const QVariant& value, i
   Row& r = rows_[size_t(index.row())];
   const std::string name = value.toString().trimmed().toStdString();
   if (name.empty() || name == r.text.toStdString()) return false;
+  const auto was = s_.objects();
   if (r.group ? (r::contains(s_.groups(), name) || !s_.renameGroup(r.id, name)) : !s_.renameObject(r.id, name)) return false;
+  // The row is of the object under its new id (the selection and what is dragged go by it).
+  if (r.group) r.id = name;
+  else
+    for (const GroupSource::Object& o : s_.objects())
+      if (!r::contains(was, o.id, &GroupSource::Object::id)) r.id = o.id;
   r.text = QString::fromStdString(name);
   emit dataChanged(index, index, {Qt::DisplayRole, Qt::EditRole});
   emit edited();
@@ -592,6 +599,10 @@ void GroupExplorer::newGroup() {
 void GroupExplorer::removeChosenGroup() {
   const GroupNode n = chosen();
   if (n.kind != GroupNode::Kind::Group) return;
+  if (const QString why = s_->heldBy(n.group); !why.isEmpty()) {
+    QMessageBox::information(this, tr("Удалить группу"), why);
+    return;
+  }
   // The groups in it go up to where it was.
   const std::string parent = s_->parentOf(n.group);
   const auto sub = s_->subgroups(n.group);

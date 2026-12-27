@@ -5,6 +5,7 @@
 #include <QWidget>
 #include <functional>
 
+#include "core/Edit.h"
 #include "core/SpatialIndex.h"
 #include "gui/Document.h"
 
@@ -17,6 +18,9 @@ class PropertiesPanel : public QWidget {
   Q_OBJECT
  public:
   explicit PropertiesPanel(Document* doc, QWidget* parent = nullptr);
+
+ signals:
+  void status(const QString& text);
 
  private:
   void rebuild();
@@ -44,8 +48,11 @@ class PropertiesPanel : public QWidget {
   static QString shapeTitle(const Graphic& g);
   // An undoable change of the figure; the board outline is built again, a poured area poured again.
   void editShape(ItemRef r, int part, const QString& title, const std::function<void(Graphic&)>& fn);
-  // A length in display units; the callback gets nm, on Enter or focus out.
-  QWidget* length(std::optional<double> nm, std::function<void(double)> set, double min = 0);
+  // A length in display units; the callback gets nm, on Enter or focus out. `now`: what the objects have after it,
+  // shown then (an edit may be refused).
+  QWidget* length(std::optional<double> nm, std::function<void(double)> set, double min = 0, std::function<std::optional<double>()> now = {});
+  // The components (or the vias), each by a motion of its own, as they are dragged: the wires follow, a locked one stays.
+  void moveEach(const QString& title, bool vias, const std::vector<int>& idx, const std::function<edit::Motion(const Board&, int)>& motion);
 
   Document* doc_;
   QScrollArea* area_;

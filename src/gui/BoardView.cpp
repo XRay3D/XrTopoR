@@ -2564,11 +2564,9 @@ void BoardView::selectCopper(int toporIndex) {
   int idx = toporIndex == 0 ? n - 1 : toporIndex - 1;  // copper index: 0 = top
   if (idx < 0 || idx >= n) return;
   LayerId l = b.copperByIndex(idx);
-  if (route_.on && l != route_.layer) {
-    routeAddVia();
-    route_.layer = l;
-    if (!route_.widthOwn) route_.width = b.trackWidth(route_.net, route_.layer);
-    updateRouteHint();
+  if (route_.on) {
+    routeAddVia(l);
+    if (route_.layer != l) return;  // (a pair with nothing laid yet stays on its layer)
   }
   doc_->setActiveLayer(l);
 }

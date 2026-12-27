@@ -17,6 +17,8 @@ DoubleSpinBox* lengthSpin(Unit u, double loNm, double hiNm, bool suffix) {
 }
 
 void DoubleSpinBox::stepBy(int steps) {
+  // Blank, the objects differ: there is nothing to step from (the bottom of the range is not their value).
+  if (value() == minimum() && !specialValueText().isEmpty() && specialValueText().trimmed().isEmpty()) return;
   bool ctrl = ctrl_ ? *ctrl_ : bool(QGuiApplication::keyboardModifiers() & Qt::ControlModifier);
   QDoubleSpinBox::stepBy(ctrl ? steps * 10 : steps);
 }

@@ -180,6 +180,8 @@ class ClusterDialog : public QDialog {
   void netsChanged();
   void findExtras();
   void showExtras();
+  void showNote();
+  void enableOk();
   void changeSource();
   Document* doc_;
   const HiSpeed& h_;
@@ -190,6 +192,8 @@ class ClusterDialog : public QDialog {
   ClusterSignalsModel* signals_ = nullptr;
   QCheckBox* auto_ = nullptr;
   QComboBox* impedance_ = nullptr;
+  QPushButton* ok_ = nullptr;
+  QString about_;  // what the window is for: the note, but while the links have a cycle
   QLabel *note_, *busInfo_ = nullptr, *pairInfo_ = nullptr;
   QCheckBox *convertBuses_ = nullptr, *joinPairs_ = nullptr;
   std::vector<sig::Bus> buses_, chosenBuses_;
@@ -214,6 +218,8 @@ class BusesDialog : public QDialog {
   // are here, unticked or with signals taken out.
   void searchWith(const SignalSearch& s);
   const std::optional<SignalSearch>& search() const { return search_; }
+  // The list opened again: these are ticked, with the signals they were left with.
+  void choose(const std::vector<sig::Bus>& chosen);
   // (test hooks)
   void setChecked(int bus, bool on);
   void removeSignal(int bus, int row);
@@ -245,6 +251,7 @@ class DiffPairsDialog : public QDialog {
   // The pairs ticked joined, the search's settings changed here kept; true: either.
   static bool run(QWidget* parent, Document* doc, HiSpeed& h, std::vector<sig::DiffCandidate> pairs, const DesignRules* rules = nullptr);
   void setChecked(int pair, bool on);
+  void choose(const std::vector<sig::DiffCandidate>& chosen);  // the list opened again: these are ticked
   // Only the pairs with one of these signals (a new cluster's) are looked for.
   void limitTo(std::vector<std::string> own) { own_ = std::move(own); }
   // «Настройки поиска» answered: the pairs found by them (the design's settings on OK), those unticked here still so.

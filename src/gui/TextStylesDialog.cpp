@@ -103,6 +103,8 @@ TextStylesDialog::TextStylesDialog(const Board& b, Unit u, int current, QWidget*
   apply_ = new QPushButton(tr("Применить"));
   apply_->setObjectName("apply");
   auto* close = new QPushButton(tr("Закрыть"));
+  // (Enter enters the height or a name, and presses nothing)
+  for (QPushButton* p : {add_, remove_, apply_, close}) p->setAutoDefault(false);
   auto* buttons = new QHBoxLayout;
   buttons->addStretch(1);
   buttons->addWidget(apply_);

@@ -12,6 +12,7 @@
 #include <format>
 #include <print>
 #include <QDir>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QPushButton>
 #include <QTableView>
@@ -1975,7 +1976,7 @@ TEST(Gui, RoutePairChangesLayer) {
   z.name = "ZD";
   z.diff = true;
   z.rules.push_back({"Top", mmToNm(0.3), mmToNm(0.2)});
-  z.rules.push_back({"Bottom", mmToNm(0.3), mmToNm(0.2)});
+  z.rules.push_back({"Bottom", mmToNm(0.4), mmToNm(0.2)});
   b.hispeed.impedances.push_back(z);
   for (const char* n : {"P", "N"}) {
     SignalCluster c;
@@ -1998,12 +1999,19 @@ TEST(Gui, RoutePairChangesLayer) {
   click(at(4, 11));
   click(at(8, 10));   // the clasp
   click(at(20, 10));
+  EXPECT_EQ(f.view.routeWidth(), mmToNm(0.8));
+  f.view.routeAddVia();
+  EXPECT_EQ(f.view.routeWidth(), mmToNm(1.0));
+  f.view.routeUndoLast();
+  EXPECT_EQ(f.view.routeWidth(), mmToNm(0.8)) << "as wide as the layer it is back on has it";
   f.view.routeAddVia();
   click(at(32, 10));
   click(at(36, 11));
   EXPECT_FALSE(f.view.isRouting());
   const Board& nb = f.b();
   ASSERT_EQ(nb.zips.size(), 2u);
+  EXPECT_EQ(nb.zips[0].condWidth, mmToNm(0.3));
+  EXPECT_EQ(nb.zips[1].condWidth, mmToNm(0.4));
   EXPECT_NE(nb.zips[0].layer, nb.zips[1].layer);
   EXPECT_EQ(nb.vias.size(), 2u);
   EXPECT_EQ(Connectivity::compute(nb).ratsnest.size(), 0u);
@@ -8162,4 +8170,470 @@ TEST(Gui, FixingAZippedPair) {
     for (const Track& t : b.tracks)
       if (t.zip == 0) EXPECT_EQ(t.locked, now);
   }
+}
+
+namespace {
+
+// The «Свойства» fields of numbers, in their order on the page.
+QDoubleSpinBox* propSpin(PropertiesPanel& p, int i) { return p.findChildren<QDoubleSpinBox*>().value(i); }
+
+void enter(QDoubleSpinBox* s, double v) {
+  s->setValue(v);
+  emit s->editingFinished();
+}
+
+}  // namespace
+
+// «Свойства» of components: a blank box (they differ) does not step from the bottom of its range, a value put back is
+// an edit, the wires go with a component moved, and a locked one stays with its place shown.
+TEST(Gui, PropertiesPlaceComponents) {
+  app();
+  auto made = twoPadsAndAWire();
+  made->components[1].angle = 90;
+  Document doc;
+  doc.setBoard(std::move(made), "a");
+  doc.setUnit(Unit::Mm);
+  const Board& b = *doc.board();
+  PropertiesPanel props(&doc);
+  doc.setSelection({}, {0, 1});
+  EXPECT_TRUE(propSpin(props, 0)->text().trimmed().isEmpty());
+  EXPECT_TRUE(propSpin(props, 2)->text().trimmed().isEmpty()) << "the angles differ too";
+  for (int i : {0, 2}) {
+    propSpin(props, i)->stepUp();
+    emit propSpin(props, i)->editingFinished();
+  }
+  EXPECT_EQ(doc.undoStack()->count(), 0);
+  enter(propSpin(props, 2), 0);
+  EXPECT_EQ(b.components[1].angle, 0);
+
+  doc.setSelection({}, {0});
+  QDoubleSpinBox* angle = propSpin(props, 2);
+  enter(angle, 90);
+  EXPECT_EQ(b.components[0].angle, 90);
+  enter(angle, 0);
+  EXPECT_EQ(b.components[0].angle, 0) << "back to what the page began with";
+  enter(propSpin(props, 0), 7);
+  EXPECT_EQ(b.components[0].pos, Point(mmAt(7, 5)));
+  EXPECT_EQ(b.tracks[0].a, Point(mmAt(7, 5)));
+  EXPECT_TRUE(Connectivity::compute(b).ratsnest.empty());
+
+  doc.board()->components[0].locked = true;
+  enter(propSpin(props, 0), 9);
+  EXPECT_EQ(b.components[0].pos, Point(mmAt(7, 5)));
+  EXPECT_NEAR(propSpin(props, 0)->value(), 7, 1e-6);
+}
+
+// ... of a via and of a wire: the wires follow the via, a wire given another layer gets the vias it needs.
+TEST(Gui, PropertiesMoveAViaAndChangeALayer) {
+  app();
+  auto made = twoPadsAndAWire();
+  addTrackAt(*made, "A", 15, 5, 25, 5);
+  Via v;
+  v.pos = Point(mmAt(25, 5));
+  v.net = made->findNet("A");
+  v.diameter = mmToNm(0.6);
+  v.drill = mmToNm(0.3);
+  v.layers = made->allCopperMask();
+  made->vias.push_back(v);
+  Document doc;
+  doc.setBoard(std::move(made), "a");
+  doc.setUnit(Unit::Mm);
+  const Board& b = *doc.board();
+  PropertiesPanel props(&doc);
+  doc.setSelection({{ItemType::Via, 0}}, {});
+  enter(propSpin(props, 0), 27);
+  EXPECT_EQ(b.vias[0].pos, Point(mmAt(27, 5)));
+  EXPECT_EQ(b.tracks[1].b, Point(mmAt(27, 5)));
+
+  doc.setSelection({{ItemType::Track, 0}}, {});
+  auto* layer = props.findChild<QComboBox*>();
+  ASSERT_TRUE(layer);
+  layer->setCurrentIndex(1);
+  emit layer->activated(1);
+  QCoreApplication::processEvents();
+  EXPECT_EQ(b.tracks[0].layer, 1);
+  EXPECT_EQ(b.vias.size(), 3u) << "one at each pad of the top layer";
+  EXPECT_TRUE(Connectivity::compute(b).ratsnest.empty());
+}
+
+// ... of a zipped section among other wires: its width is the rule's.
+TEST(Gui, PropertiesKeepTheWidthOfAPair) {
+  Fixture f("topor/Example_06/Signals.fst");
+  const Board& b = f.b();
+  int zipped = -1, plain = -1;
+  for (int i = 0; i < int(b.tracks.size()); ++i) (b.tracks[size_t(i)].zip >= 0 ? zipped : plain) = i;
+  ASSERT_TRUE(zipped >= 0 && plain >= 0);
+  f.doc.setUnit(Unit::Mm);
+  PropertiesPanel props(&f.doc);
+  f.doc.setSelection({{ItemType::Track, zipped}, {ItemType::Track, plain}}, {});
+  const Coord was = b.tracks[size_t(zipped)].width;
+  enter(propSpin(props, 0), 0.7);
+  EXPECT_EQ(b.tracks[size_t(zipped)].width, was);
+  EXPECT_EQ(b.tracks[size_t(plain)].width, mmToNm(0.7));
+}
+
+// The page of a keepout is made again by its own edits: the layers' boxes, the side of a placement one.
+TEST(Gui, PropertiesOfAKeepoutFollowItsEdits) {
+  app();
+  auto made = bareBoard();
+  Keepout k;
+  Graphic g;
+  g.kind = GraphicKind::Rect;
+  g.a = mmAt(5, 5);
+  g.b = mmAt(8, 8);
+  k.shape = {g};
+  made->keepouts.push_back(k);
+  Document doc;
+  doc.setBoard(std::move(made), "a");
+  PropertiesPanel props(&doc);
+  doc.setSelection({{ItemType::Keepout, 0}}, {});
+  auto box = [&](const QString& name) {
+    for (QCheckBox* c : props.findChildren<QCheckBox*>())
+      if (c->text() == name && c->isVisibleTo(&props)) return c;
+    return static_cast<QCheckBox*>(nullptr);
+  };
+  ASSERT_TRUE(box("Все слои") && box("Top"));
+  EXPECT_FALSE(box("Top")->isEnabled());
+  box("Все слои")->click();
+  QCoreApplication::processEvents();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  ASSERT_TRUE(box("Top") && box("Bottom"));
+  EXPECT_TRUE(box("Top")->isEnabled() && box("Top")->isChecked());
+  EXPECT_FALSE(box("Bottom")->isChecked());
+  auto* role = props.findChild<QComboBox*>();
+  role->setCurrentIndex(1);
+  emit role->activated(1);
+  QCoreApplication::processEvents();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  EXPECT_FALSE(props.findChild<QComboBox*>("keepoutWhat"));
+  EXPECT_EQ(props.findChildren<QComboBox*>().size(), 2) << "the role and the side";
+}
+
+// The outline selected with a drawing stays on its layer; the table of a figure shows all that a cell changed.
+TEST(Gui, PropertiesOfDrawings) {
+  app();
+  auto made = bareBoard();
+  const LayerId edge = made->addLayer("Edge", LayerKind::Edge, Side::None);
+  const LayerId fab = made->addLayer("Fab", LayerKind::Fab, Side::Top);
+  Graphic line;
+  line.kind = GraphicKind::Line;
+  line.a = mmAt(1, 1);
+  line.b = mmAt(3, 1);
+  line.layer = edge;
+  Graphic arc = line;
+  arc.kind = GraphicKind::Arc;
+  arc.layer = fab;
+  arc.m = arcMiddle(arc.a, arc.b, 90);
+  made->graphics = {line, arc};
+  Document doc;
+  doc.setBoard(std::move(made), "a");
+  doc.setUnit(Unit::Mm);
+  PropertiesPanel props(&doc);
+  doc.setSelection({{ItemType::Detail, 0}, {ItemType::Detail, 1}}, {});
+  EXPECT_FALSE(props.findChild<QComboBox*>()) << "no layer for the outline";
+  doc.setSelection({{ItemType::Detail, 1}}, {});
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  EXPECT_TRUE(props.findChild<QComboBox*>());
+  auto table = [&] { return props.findChild<QTableWidget*>("shape"); };
+  ASSERT_TRUE(table());
+  ASSERT_EQ(table()->rowCount(), 5);
+  table()->item(2, 1)->setText("180");
+  EXPECT_NEAR(table()->item(4, 1)->text().toDouble(), 1, 1e-3) << "the radius of a half circle";
+  EXPECT_NEAR(table()->item(3, 1)->text().toDouble(), 2, 1e-3);
+  table()->item(2, 1)->setText("0");
+  QCoreApplication::processEvents();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  EXPECT_EQ(doc.board()->graphics[1].kind, GraphicKind::Line);
+  EXPECT_EQ(table()->rowCount(), 2) << "a line now";
+}
+
+// The layer made for the first drawing goes when the drawing is undone, and the display follows both ways.
+TEST(Gui, UndoTakesTheLayerMadeForADrawing) {
+  app();
+  Document doc;
+  BoardView view{&doc};
+  view.resize(800, 600);
+  doc.setBoard(bareBoard(), "a");
+  DisplayPanel panel(&doc);
+  const Board& b = *doc.board();
+  auto listed = [&](const QString& name) {
+    return r::any_of(panel.findChildren<QLabel*>(), [&](QLabel* l) { return l->text().contains(name); });
+  };
+  view.centerOn(mmAt(20, 10), 50);
+  const double scale = 800 / (50.0 * kNmPerMm);
+  auto click = [&](Vec2 w) { QTest::mouseClick(&view, Qt::LeftButton, {}, screenOf(view, w, mmAt(20, 10), scale)); };
+  view.startDraw(DrawTarget::Detail, DrawShape::Rect);
+  click(mmAt(5, 5));
+  click(mmAt(9, 9));
+  ASSERT_EQ(b.graphics.size(), 1u);
+  ASSERT_EQ(b.layers.size(), 3u);
+  EXPECT_TRUE(listed("Mechanical"));
+  doc.setActiveLayer(2);
+  EXPECT_EQ(doc.activeLayer(), 2);
+  doc.undoStack()->undo();
+  EXPECT_EQ(b.layers.size(), 2u);
+  EXPECT_LT(doc.activeLayer(), 2);
+  EXPECT_FALSE(listed("Mechanical"));
+  doc.undoStack()->redo();
+  ASSERT_EQ(b.layers.size(), 3u);
+  EXPECT_EQ(b.graphics[0].layer, 2);
+  EXPECT_TRUE(listed("Mechanical"));
+}
+
+// What a change in the display panel says elsewhere in it.
+TEST(Gui, DisplayPanelFollowsItself) {
+  Fixture f("tt.kicad_pcb");
+  DisplayPanel panel(&f.doc);
+  auto said = [&] {
+    return r::any_of(panel.findChildren<QLabel*>(), [](QLabel* l) { return l->text().contains("Фильтр (активен)"); });
+  };
+  EXPECT_FALSE(said());
+  for (QCheckBox* c : panel.findChildren<QCheckBox*>()) {
+    c->click();
+    if (f.doc.display().filterNetlines) break;
+    c->click();
+  }
+  ASSERT_TRUE(f.doc.display().filterNetlines);
+  EXPECT_TRUE(said());
+}
+
+// A via at a point is one, whatever the layer is changed to after it; Backspace takes it before the segment.
+TEST(Gui, OneViaAtAPointOfTheRoute) {
+  RouteBoard f;
+  f.start();
+  f.click(RouteBoard::mm(20, 10));
+  const LayerId from = f.doc.activeCopper();
+  f.view.routeAddVia();
+  const LayerId to = f.doc.activeCopper();
+  EXPECT_NE(to, from);
+  f.view.routeUndoLast();
+  EXPECT_EQ(f.doc.activeCopper(), from) << "the via taken, the segment left";
+  EXPECT_TRUE(f.view.isRouting());
+  f.view.routeAddVia();
+  f.view.routeAddVia();  // back where the wire came from: no via
+  EXPECT_EQ(f.doc.activeCopper(), from);
+  f.click(RouteBoard::mm(30, 10));
+  f.view.finishRoute();
+  EXPECT_EQ(f.b->vias.size(), 1u);
+  ASSERT_EQ(f.b->tracks.size(), 2u);
+  EXPECT_EQ(f.b->tracks[0].layer, f.b->tracks[1].layer);
+}
+
+// A group of layers or a type of vias the rules name is not taken out from under them; a type's name is its own.
+TEST(Gui, WhatTheRulesNameStays) {
+  Fixture f("topor/Example_02/Placement.fst");
+  Board& b = *f.doc.board();
+  const std::string top = b.layers[size_t(b.topCopper())].name;
+  b.rules->layerGroups = {{"Outer", {top}, {}}, {"Spare", {top}, {}}};
+  b.rules->widths.push_back({true, {}, {}, mmToNm(0.3), mmToNm(0.3), {"Outer"}});
+  b.rules->viaTypes = {ViaType{"ПО2", mmToNm(0.6), mmToNm(0.3)}, ViaType{"Big", mmToNm(1), mmToNm(0.5)}};
+  b.rules->vias = {ViaRule{true, {}, "ПО2"}};
+  DesignParamsDialog dlg(&f.doc);
+  auto* stack = dlg.findChild<QStackedWidget*>();
+  auto refuse = [] {
+    SignalsFixture::answer([](QDialog* d) {
+      EXPECT_TRUE(qobject_cast<QMessageBox*>(d));
+      d->accept();
+    });
+  };
+  dlg.showPage("Группы слоёв");
+  GroupExplorer* e = explorerOf(stack);
+  e->choose({GroupNode::Kind::Group, "Outer"});
+  refuse();
+  e->removeChosenGroup();
+  e->choose({GroupNode::Kind::Group, "Spare"});
+  e->removeChosenGroup();
+  EXPECT_EQ(e->source().groups(), std::vector<std::string>{"Outer"});
+
+  dlg.showPage("Переходные отверстия (ПО)");
+  auto table = [&] { return stack->currentWidget()->findChild<QTableWidget*>(); };
+  auto button = [&](const QString& text) {
+    for (QToolButton* t : stack->currentWidget()->findChildren<QToolButton*>())
+      if (t->text() == text) return t;
+    return static_cast<QToolButton*>(nullptr);
+  };
+  button("+")->click();
+  ASSERT_EQ(table()->rowCount(), 3);
+  auto name = [&](int r) { return qobject_cast<QLineEdit*>(table()->cellWidget(r, 1)); };
+  EXPECT_EQ(name(2)->text(), "ПО3");
+  name(1)->setText("ПО2");
+  emit name(1)->editingFinished();
+  EXPECT_EQ(name(1)->text(), "Big");
+  table()->setCurrentCell(0, 0);
+  refuse();
+  button("−")->click();
+  EXPECT_EQ(table()->rowCount(), 3);
+  table()->setCurrentCell(1, 0);
+  button("−")->click();
+  ASSERT_EQ(table()->rowCount(), 2);
+  button("+")->click();  // three again: «ПО3» is taken
+  EXPECT_EQ(name(2)->text(), "ПО4");
+}
+
+// Enter in the height of a style enters it and makes no new style.
+TEST(Gui, EnterInTheStylesMakesNone) {
+  Fixture f("tt.kicad_pcb");
+  TextStylesDialog dlg(f.b(), Unit::Mm, 0);
+  dlg.show();
+  auto* table = dlg.findChild<QTableWidget*>("styles");
+  const int n = table->rowCount();
+  QTest::keyClick(dlg.findChild<QDoubleSpinBox*>("height"), Qt::Key_Return);
+  EXPECT_EQ(table->rowCount(), n);
+}
+
+// A new stack keeps the name typed when its type is changed, and applied twice it is one.
+TEST(Gui, ANewPadstackIsOne) {
+  Fixture f("topor/Example_02/Placement.fst");
+  DesignParamsDialog dlg(&f.doc);
+  const size_t n = dlg.stacks().size();
+  dlg.showPage("Контактные площадки (КП)");
+  QToolButton* plus = nullptr;
+  for (QToolButton* t : dlg.findChild<QStackedWidget*>()->currentWidget()->findChildren<QToolButton*>())
+    if (t->text() == "+") plus = t;
+  ASSERT_TRUE(plus);
+  SignalsFixture::answer([](QDialog* q) {
+    SignalsFixture::answer([](QDialog* d) {
+      auto* ed = qobject_cast<PadstackEditor*>(d);
+      ASSERT_TRUE(ed);
+      QLineEdit* name = nullptr;
+      for (QLineEdit* l : ed->findChildren<QLineEdit*>())
+        if (l->text().startsWith("PAD") && !l->isReadOnly()) name = l;
+      ASSERT_TRUE(name);
+      name->selectAll();
+      QTest::keyClicks(name, "MINE");
+      QComboBox* type = nullptr;
+      for (QComboBox* c : ed->findChildren<QComboBox*>())
+        if (c->itemText(1) == "Планарный") type = c;
+      ASSERT_TRUE(type);
+      type->setCurrentIndex(1);
+      EXPECT_EQ(name->text(), "MINE");
+      auto apply = [&] {
+        for (QPushButton* p : ed->findChildren<QPushButton*>())
+          if (p->text() == "Применить") p->click();
+      };
+      apply();
+      type->setCurrentIndex(0);
+      apply();
+      ed->accept();
+    });
+    q->accept();
+  });
+  plus->click();
+  ASSERT_EQ(dlg.stacks().size(), n + 1);
+  EXPECT_EQ(dlg.stacks().back().name, "MINE");
+  EXPECT_EQ(dlg.stacks().back().type, PadstackType::Through) << "as applied last";
+}
+
+// A signal renamed in the list stays selected.
+TEST(Gui, ARenamedSignalStaysSelected) {
+  SignalsFixture s;
+  s.e()->choose({});
+  s.e()->selectIds({"s:CAS_B"});
+  ASSERT_EQ(s.e()->selectedIds().size(), 1u);
+  auto* view = s.e()->findChild<QListView*>("members");
+  const QModelIndex i = view->selectionModel()->selectedIndexes().front();
+  ASSERT_TRUE(view->model()->setData(i, "CAS_NEW"));
+  QCoreApplication::processEvents();
+  EXPECT_EQ(s.e()->selectedIds(), std::vector<std::string>{"s:CAS_NEW"});
+}
+
+// «Создание сигналов»: a tick taken off means none; the list opened again has what was chosen; a cluster left with no
+// signals is not made; what is said of a cycle goes with the cycle.
+TEST(Gui, NewClusterDialogChoices) {
+  SignalsFixture s([](Board& b) { b.hispeed.groups.clear(); });
+  HiSpeed h = s.f.b().hispeed;
+  auto it = r::find_if(h.clusters, [&](const SignalCluster& k) { return r::contains(k.signalList, std::string("A1"), &Signal::name); });
+  SignalCluster c = *it;
+  h.clusters.erase(it);
+  {
+    ClusterDialog dlg(&s.f.doc, h, c, ClusterDialog::Mode::Create);
+    ASSERT_EQ(dlg.buses().size(), 1u);
+    const size_t members = dlg.buses()[0].members.size();
+    ASSERT_GT(members, 3u);
+    auto groups = [&] {
+      HiSpeed out = h;
+      dlg.applyTo(out);
+      return out.groups;
+    };
+    SignalsFixture::answer([](QDialog* d) {
+      qobject_cast<BusesDialog*>(d)->removeSignal(0, 0);
+      d->accept();
+    });
+    dlg.findChild<QPushButton*>("busesOpen")->click();
+    ASSERT_EQ(groups().size(), 1u);
+    EXPECT_EQ(groups()[0].members.size(), members - 1);
+    SignalsFixture::answer([](QDialog* d) { d->accept(); });
+    dlg.findChild<QPushButton*>("busesOpen")->click();
+    ASSERT_EQ(groups().size(), 1u);
+    EXPECT_EQ(groups()[0].members.size(), members - 1) << "opened again: as it was left";
+    for (QCheckBox* box : dlg.findChildren<QCheckBox*>())
+      if (box->text().startsWith("Преобразовать все")) {
+        box->click();
+        EXPECT_EQ(groups().size(), 1u);
+        box->click();
+      }
+    EXPECT_TRUE(groups().empty()) << "unticked: none";
+
+    auto* note = dlg.findChild<QLabel*>("note");
+    const QString about = note->text();
+    LinksModel* links = dlg.cards()->links(c.nets[0]);
+    ASSERT_TRUE(links);
+    links->addLink();
+    EXPECT_TRUE(note->text().contains("контур"));
+    links->removeLink(links->rowCount() - 1);
+    EXPECT_EQ(note->text(), about);
+
+    while (dlg.signalsModel()->rowCount()) dlg.signalsModel()->removeSignal(0);
+    HiSpeed out = h;
+    dlg.applyTo(out);
+    EXPECT_EQ(out.clusters.size(), h.clusters.size());
+    EXPECT_FALSE(dlg.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->isEnabled());
+  }
+}
+
+// «+» while a name is being typed in the table keeps what is typed.
+TEST(Gui, NamesTypedStayWhenARowIsAdded) {
+  Fixture f("topor/Example_06/Signals.fst");
+  SearchSettingsDialog dlg(&f.doc, sig::searchOf(f.b().hispeed), nullptr);
+  dlg.show();
+  dlg.tabs()->setCurrentIndex(1);
+  auto* t = dlg.findChild<QTableView*>("names");
+  const int n = t->model()->rowCount();
+  ASSERT_GT(n, 0);
+  t->setCurrentIndex(t->model()->index(0, 1));
+  t->edit(t->model()->index(0, 1));
+  auto* line = t->viewport()->findChild<QLineEdit*>();
+  ASSERT_TRUE(line);
+  line->setText("QQ");
+  dlg.findChild<QToolButton*>("addName")->click();
+  EXPECT_EQ(t->model()->rowCount(), n + 1);
+  EXPECT_EQ(t->model()->index(0, 1).data().toString(), "QQ");
+}
+
+// A project copied: every file it lists in its folder and the folders in it, with what lies beside; one there already
+// or gone is named.
+TEST(Gui, AProjectIsCopiedWhole) {
+  QTemporaryDir from, to;
+  auto put = [](const QString& path, const QByteArray& text) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+    f.write(text);
+  };
+  put(from.filePath("a.fst"), "a");
+  put(from.filePath("a.fst.xrtopo"), "m");
+  put(from.filePath("var/b.fst"), "b");
+  put(from.filePath("c.fst"), "c");
+  put(from.filePath("loose.txt"), "l");
+  put(to.filePath("c.fst"), "other");
+  Project p = Project::create(from.filePath("p.fsproj"));
+  for (const char* f : {"a.fst", "var/b.fst", "c.fst"}) p.add(from.filePath(f));
+  p.add(from.filePath("gone.fst"));
+  ASSERT_TRUE(p.save());
+  const Project::Copied r = p.copyTo(to.path());
+  EXPECT_EQ(r.files, 3);
+  EXPECT_TRUE(r.beside);
+  EXPECT_EQ(QSet<QString>(r.left.begin(), r.left.end()), (QSet<QString>{"c.fst", "gone.fst"}));
+  for (const char* f : {"p.fsproj", "a.fst", "a.fst.xrtopo", "var/b.fst"}) EXPECT_TRUE(QFile::exists(to.filePath(f))) << f;
+  EXPECT_FALSE(QFile::exists(to.filePath("loose.txt")));
 }
