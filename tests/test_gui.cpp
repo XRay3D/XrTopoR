@@ -47,6 +47,8 @@
 #include <set>
 
 #include "core/Connectivity.h"
+#include "core/Rules.h"
+#include "drc/Drc.h"
 #include "core/DiffPairs.h"
 #include "core/Edit.h"
 #include "core/Fanouts.h"
@@ -3426,7 +3428,7 @@ TEST(Gui, RouteToTarget) {
   f.doc.invalidate();
   size_t unrouted = Connectivity::compute(b).ratsnest.size();
   ASSERT_GT(unrouted, 0u);
-  const RatsLine& r = Connectivity::compute(b).ratsnest[0];
+  const RatsLine r = Connectivity::compute(b).ratsnest[0];
   ASSERT_EQ(r.from.type, ItemType::Pad);
   Vec2 a = b.pads[r.from.index].pos.v();
   f.look(a, 30);
@@ -7343,11 +7345,17 @@ TEST(Gui, JoinAndSplitDiffFromThePage) {
   // Two signals of one cluster cannot be joined: the reason is said.
   s.e()->selectIds({"s:A0", "s:A1"});
   bool told = false;
-  s.answer([&](QDialog* d) {
-    told = qobject_cast<QMessageBox*>(d) && qobject_cast<QMessageBox*>(d)->text().contains("Нельзя объединить");
-    d->accept();
-  });
-  s.page->joinSelected();
+  {
+    QTimer answer;  // (of this place only: left waiting, it would close a dialog of the next test)
+    QObject::connect(&answer, &QTimer::timeout, [&] {
+      auto* d = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+      if (!d) return;
+      told = d->text().contains("Нельзя объединить");
+      d->accept();
+    });
+    answer.start(10);
+    s.page->joinSelected();
+  }
   EXPECT_FALSE(told);  // A0 and A1 are of different clusters, as many nets, alike links: they can
   applyParams(*s.dlg);
   const HiSpeed& h = s.f.b().hispeed;
@@ -7693,4 +7701,394 @@ TEST(Gui, BusesListClearsTheSignalsCard) {
   EXPECT_EQ(cards(), 1);
   list->setCurrentIndex(list->model()->index(1, 0));
   EXPECT_EQ(cards(), 0);
+}
+
+// ---------------------------------------------------------------- the faults the review of the whole code found
+
+namespace {
+
+Vec2 mmAt(double x, double y) { return {x * kNmPerMm, y * kNmPerMm}; }
+
+// A board of two layers, 40 x 20 mm, with nothing on it.
+std::unique_ptr<Board> bareBoard() {
+  auto b = std::make_unique<Board>();
+  for (int i = 0; i < 2; ++i) {
+    const LayerId l = b->addLayer(i ? "Bottom" : "Top", LayerKind::Copper, i ? Side::Bottom : Side::Top);
+    b->layers[size_t(l)].copperIndex = i;
+  }
+  b->outline = {{mmAt(0, 0), mmAt(40, 0), mmAt(40, 20), mmAt(0, 20)}};
+  return b;
+}
+
+void addPadAt(Board& b, const char* net, double x, double y) {
+  Component c;
+  c.ref = "U" + std::to_string(b.components.size() + 1);
+  c.pos = Point(mmAt(x, y));
+  Pad p;
+  p.number = "1";
+  p.component = int(b.components.size());
+  p.net = b.addNet(net);
+  p.shape.w = p.shape.h = mmToNm(1);
+  p.copper = 1;
+  c.pads = {int(b.pads.size())};
+  b.pads.push_back(p);
+  b.components.push_back(c);
+  b.updatePadPositions(p.component);
+}
+
+void addTrackAt(Board& b, const char* net, double x, double y, double x2, double y2, double w = 0.25) {
+  Track t;
+  t.a = Point(mmAt(x, y));
+  t.b = Point(mmAt(x2, y2));
+  t.width = mmToNm(w);
+  t.layer = 0;
+  t.net = b.addNet(net);
+  b.tracks.push_back(t);
+}
+
+std::unique_ptr<Board> twoPadsAndAWire() {
+  auto b = bareBoard();
+  addPadAt(*b, "A", 5, 5);
+  addPadAt(*b, "A", 15, 5);
+  addTrackAt(*b, "A", 5, 5, 15, 5);
+  return b;
+}
+
+}  // namespace
+
+// A design without rules of its own has its classes and clearances back when the first edit of the rules is undone.
+TEST(Gui, UndoOfTheFirstRules) {
+  app();
+  Document doc;
+  auto lb = io::loadBoard(data("tt.kicad_pcb"));
+  ASSERT_TRUE(lb);
+  doc.setBoard(std::move(*lb), {});
+  Board& b = *doc.board();
+  ASSERT_FALSE(b.rules);
+  const CompiledRules was = b.compiledRules();
+  const auto before = doc.beginEdit();
+  b.rules = rulesFromBoard(b);
+  WidthRule w;
+  w.layers = {b.layers[size_t(b.topCopper())].name};
+  w.min = w.nom = mmToNm(0.9);
+  b.rules->widths.push_back(w);
+  ClearanceRule c;
+  c.min = c.nom = mmToNm(0.7);
+  b.rules->clearances.push_back(c);
+  compileRules(b);
+  doc.commitEdit(before, "rules", false);
+  EXPECT_EQ(b.trackWidth(0, b.topCopper()), mmToNm(0.9));
+  doc.undoStack()->undo();
+  EXPECT_FALSE(b.rules);
+  EXPECT_TRUE(b.compiledRules() == was);
+  doc.undoStack()->redo();
+  EXPECT_EQ(b.trackWidth(0, b.topCopper()), mmToNm(0.9));
+}
+
+// Another design opened after a recovered one (unsaved from the start) is clean.
+TEST(Gui, DesignAfterARecoveredOneIsClean) {
+  app();
+  Document doc;
+  doc.setBoard(bareBoard(), "a");
+  doc.undoStack()->resetClean();
+  EXPECT_FALSE(doc.undoStack()->isClean());
+  doc.setBoard(bareBoard(), "b");
+  EXPECT_TRUE(doc.undoStack()->isClean());
+}
+
+// Saved while a pasted fragment follows the cursor: refused, the file keeps what is on the board.
+TEST(Gui, NoSaveWhilePasting) {
+  app();
+  QTemporaryDir dir;
+  const std::string path = dir.filePath("p.fst").toStdString();
+  ASSERT_TRUE(io::saveBoard(*twoPadsAndAWire(), path));
+  MainWindow w;
+  ASSERT_TRUE(w.openFile(QString::fromStdString(path)));
+  Document& doc = *w.document();
+  doc.setSelection({{ItemType::Track, 0}}, {});
+  w.view()->copySelection();
+  w.view()->paste();
+  ASSERT_TRUE(w.view()->isDragging());
+  EXPECT_FALSE(w.saveAs(dir.filePath("q.fst")));
+  EXPECT_FALSE(QFileInfo::exists(dir.filePath("q.fst")));
+  (*w.commands())["Accel_FileSave"]->trigger();
+  (*w.commands())["Cmd_Unroute"]->trigger();  // (nor is the unfinished board edited)
+  ASSERT_TRUE(w.view()->isDragging());
+  EXPECT_EQ(doc.board()->tracks.size(), 2u);
+  w.view()->cancelTool();
+  EXPECT_EQ(doc.board()->tracks.size(), 1u);
+  auto f = io::loadBoard(path);
+  ASSERT_TRUE(f);
+  EXPECT_EQ((*f)->tracks.size(), 1u);
+  EXPECT_TRUE(w.saveAs(dir.filePath("q.fst")));
+}
+
+// An edit from a panel sets the pasted fragment down first: neither takes the other back.
+TEST(Gui, EditWhilePastingSetsThePasteDown) {
+  app();
+  Document doc;
+  BoardView view(&doc);
+  view.resize(800, 600);
+  doc.setBoard(twoPadsAndAWire(), {});
+  doc.setSelection({{ItemType::Track, 0}}, {});
+  view.copySelection();
+  view.paste();
+  ASSERT_TRUE(view.isPlacing());
+  const auto before = doc.beginEdit();
+  EXPECT_FALSE(view.isPlacing());
+  doc.board()->tracks[0].width = mmToNm(0.5);
+  doc.commitEdit(before, "width");
+  EXPECT_EQ(doc.undoStack()->count(), 2);
+  EXPECT_EQ(doc.board()->tracks.size(), 2u);
+  doc.undoStack()->undo();
+  EXPECT_EQ(doc.board()->tracks[0].width, mmToNm(0.25));
+  EXPECT_EQ(doc.board()->tracks.size(), 2u);
+}
+
+// A Specctra session has the wiring alone: a design is not saved as one.
+TEST(Gui, NoDesignSavedAsASession) {
+  app();
+  QTemporaryDir dir;
+  const QString path = dir.filePath("s.fst");
+  ASSERT_TRUE(io::saveBoard(*twoPadsAndAWire(), path.toStdString()));
+  MainWindow w;
+  ASSERT_TRUE(w.openFile(path));
+  bool told = false;
+  QTimer::singleShot(0, [&] {
+    if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+      told = true;
+      box->accept();
+    }
+  });
+  EXPECT_FALSE(w.saveAs(dir.filePath("s.ses")));
+  EXPECT_TRUE(told);
+  EXPECT_EQ(w.document()->path(), QFileInfo(path).absoluteFilePath());
+}
+
+// A value typed in the properties and not entered is no edit of the board an undo puts back.
+TEST(Gui, UndoDropsTheValueBeingTyped) {
+  app();
+  Document doc;
+  auto b = bareBoard();
+  addPadAt(*b, "A", 5, 5);
+  addPadAt(*b, "B", 15, 5);
+  doc.setBoard(std::move(b), {});
+  PropertiesPanel panel(&doc);
+  panel.resize(400, 600);
+  panel.show();
+  panel.activateWindow();
+  QTest::qWait(50);
+  const auto before = doc.beginEdit();
+  doc.board()->moveComponent(0, Point(mmAt(8, 8)));
+  doc.setSelection({}, {0});
+  doc.commitEdit(before, "move");
+  QTest::qWait(20);
+  QDoubleSpinBox* x = nullptr;
+  for (auto* s : panel.findChildren<QDoubleSpinBox*>())
+    if (!x && s->isVisibleTo(&panel) && std::abs(s->value() - 8) < 1e-6) x = s;
+  ASSERT_TRUE(x);
+  x->setFocus();
+  x->selectAll();
+  QTest::keyClicks(x, x->locale().toString(12.0, 'f', 1));
+  doc.undoStack()->undo();
+  QTest::qWait(20);
+  EXPECT_EQ(doc.board()->components[0].pos, Point(mmAt(5, 5)));
+  EXPECT_EQ(doc.undoStack()->count(), 1);
+  EXPECT_EQ(doc.undoStack()->index(), 0);
+}
+
+// Esc while the axis of a zipped pair is dragged: the selection is as it was, of tracks there are.
+TEST(Gui, EscOfAPairsAxisKeepsTheSelection) {
+  app();
+  Document doc;
+  BoardView view(&doc);
+  view.resize(800, 600);
+  auto b = bareBoard();
+  for (double x : {4.0, 36.0}) addPadAt(*b, "A", x, 9), addPadAt(*b, "B", x, 11);
+  addTrackAt(*b, "A", 8, 9.7, 30, 9.7, 0.3);
+  addTrackAt(*b, "B", 8, 10.3, 30, 10.3, 0.3);
+  const auto z = zipTracks(*b, {0, 1});
+  ASSERT_TRUE(z) << z.error();
+  doc.setBoard(std::move(b), {});
+  view.centerOn(mmAt(20, 10), 40);
+  const double scale = view.width() / 40e6;
+  auto at = [&](Vec2 p) { return screenOf(view, p, mmAt(20, 10), scale); };
+  const Track& axis = doc.board()->zips[0].axis[0];
+  const Vec2 mid = (axis.a.v() + axis.b.v()) * 0.5;
+  std::vector<ItemRef> items;
+  for (int i = 0; i < int(doc.board()->tracks.size()); ++i)
+    if (doc.board()->tracks[size_t(i)].zip == 0) items.push_back({ItemType::Track, i});
+  doc.setSelection(items, {});
+  QTest::mousePress(&view, Qt::LeftButton, {}, at(mid));
+  for (int k = 1; k < 4; ++k) moveTo(view, at(mid + mmAt(0, k)), Qt::LeftButton);
+  ASSERT_TRUE(view.isDragging());
+  view.cancelTool();
+  EXPECT_TRUE(doc.selectedItems() == items);
+}
+
+// The way «;» would lay is of the board as it is: an undo during a route is not brought back with it.
+TEST(Gui, RouteHintFollowsAnUndo) {
+  app();
+  Document doc;
+  BoardView view(&doc);
+  view.resize(800, 600);
+  auto b = bareBoard();
+  for (double y : {5.0, 15.0})
+    for (double x : {5.0, 30.0}) addPadAt(*b, y < 10 ? "A" : "B", x, y);
+  doc.setBoard(std::move(b), {});
+  const auto before = doc.beginEdit();
+  addTrackAt(*doc.board(), "A", 5, 5, 30, 5);
+  doc.commitEdit(before, "wire of A");
+  view.centerOn(mmAt(20, 10), 40);
+  auto at = [&](Vec2 p) { return screenOf(view, p, mmAt(20, 10), view.width() / 40e6); };
+  view.setMode(Mode::Route);
+  QTest::mouseClick(&view, Qt::LeftButton, {}, at(mmAt(5, 15)));
+  moveTo(view, at(mmAt(12, 15)));
+  QTest::qWait(300);
+  doc.undoStack()->undo();
+  ASSERT_TRUE(view.isRouting());
+  view.routeToTarget();
+  const int a = doc.board()->findNet("A");
+  EXPECT_EQ(r::count(doc.board()->tracks, a, &Track::net), 0);
+  EXPECT_FALSE(doc.board()->tracks.empty());
+}
+
+// «Применить» of the parameters leaves the areas drawn on a plane layer.
+TEST(Gui, ParametersKeepAreasOfAPlaneLayer) {
+  Fixture f("topor/Example_06/Signals.fst");
+  Board& b = *f.doc.board();
+  const auto plane = r::find(b.layers, true, &Layer::plane);
+  ASSERT_NE(plane, b.layers.end());
+  const LayerId pl = LayerId(plane - b.layers.begin());
+  Zone z;
+  z.net = b.addNet("OTHER");
+  z.layer = pl;
+  z.name = "MINE";
+  const Vec2 c = b.pads[0].pos.v();
+  z.outline = {c, c + mmAt(5, 0), c + mmAt(5, 5)};
+  b.zones.push_back(z);
+  const auto pours = r::count_if(b.zones, [&](const Zone& x) { return isPlaneZone(b, x); });
+  DesignParamsDialog dlg(&f.doc);
+  for (auto* p : dlg.findChildren<QPushButton*>())
+    if (p->text() == "Применить") {
+      p->setEnabled(true);
+      p->click();
+    }
+  EXPECT_EQ(r::count(b.zones, std::string("MINE"), &Zone::name), 1);
+  EXPECT_EQ(r::count_if(b.zones, [&](const Zone& x) { return isPlaneZone(b, x); }), pours);
+}
+
+// A value typed in a rule's cell belongs to that rule when the rows are moved; Enter there presses no button.
+TEST(Gui, ParametersRowsMoveAfterTheEntry) {
+  Fixture f("topor/Example_06/Signals.fst");
+  Board& b = *f.doc.board();
+  b.rules->widths.clear();
+  for (int i = 1; i <= 3; ++i) {
+    WidthRule w;
+    w.min = w.nom = mmToNm(0.1 * i);
+    b.rules->widths.push_back(w);
+  }
+  compileRules(b);
+  DesignParamsDialog dlg(&f.doc);
+  dlg.show();
+  dlg.activateWindow();
+  for (auto* p : dlg.findChildren<QPushButton*>()) EXPECT_FALSE(p->isDefault() || p->autoDefault()) << p->text().toStdString();
+  dlg.showPage("Ширина проводников");
+  QTest::qWait(50);
+  QTableWidget* t = nullptr;
+  for (auto* q : dlg.findChildren<QTableWidget*>())
+    if (q->isVisible() && q->rowCount() == 3) t = q;
+  ASSERT_TRUE(t);
+  QDoubleSpinBox* nominal = nullptr;
+  for (int k = 0; k < t->columnCount(); ++k)
+    if (auto* s = qobject_cast<QDoubleSpinBox*>(t->cellWidget(1, k))) nominal = s;
+  ASSERT_TRUE(nominal);
+  t->setCurrentCell(1, 0);
+  nominal->setFocus();
+  nominal->selectAll();
+  QTest::keyClicks(nominal, nominal->locale().toString(0.7, 'f', 1));
+  for (auto* q : dlg.findChildren<QToolButton*>())
+    if (q->text() == "▲" && q->isVisible()) {
+      QTest::mouseClick(q, Qt::LeftButton);
+      break;
+    }
+  for (auto* p : dlg.findChildren<QPushButton*>())
+    if (p->text() == "Применить") p->click();
+  ASSERT_EQ(b.rules->widths.size(), 3u);
+  EXPECT_EQ(b.rules->widths[0].nom, mmToNm(0.7));
+  EXPECT_EQ(b.rules->widths[1].nom, mmToNm(0.1));
+  EXPECT_EQ(b.rules->widths[2].nom, mmToNm(0.3));
+}
+
+// A variant found before the board was edited: its nets by name, the areas made since kept; another placement of
+// the pads, and it is not opened.
+TEST(Gui, VariantOfAnEditedBoard) {
+  Fixture f("astable.kicad_pcb");
+  Board& b = *f.doc.board();
+  AutorouteWindow w(&f.doc);
+  QSignalSpy found(&w, &AutorouteWindow::variantFound), done(&w, &AutorouteWindow::finished);
+  w.start();
+  EXPECT_FALSE(w.boardChangedSince());
+  while (found.isEmpty()) ASSERT_TRUE(found.wait(60000));
+  w.stop();
+  if (done.isEmpty()) ASSERT_TRUE(done.wait(60000));
+  auto before = f.doc.beginEdit();
+  Zone z;
+  z.net = b.findNet("GND");
+  z.layer = b.topCopper();
+  z.name = "NEW";
+  const Vec2 c = b.bbox().center();
+  z.outline = {c, c + mmAt(2, 0), c + mmAt(2, 2)};
+  b.zones.push_back(z);
+  // The nets the other way round, as a net taken out before them would renumber them.
+  const int n = int(b.nets.size());
+  r::reverse(b.nets);
+  b.rebuildNetIndex();
+  auto turn = [&](int& net) { net = net >= 0 ? n - 1 - net : net; };
+  for (Pad& p : b.pads) turn(p.net);
+  for (Track& t : b.tracks) turn(t.net);
+  for (Via& v : b.vias) turn(v.net);
+  for (Zone& x : b.zones) turn(x.net);
+  f.doc.commitEdit(before, "edited");
+  EXPECT_TRUE(w.boardChangedSince());
+  ASSERT_TRUE(w.openInEditor(0));
+  EXPECT_EQ(r::count(b.zones, std::string("NEW"), &Zone::name), 1);
+  EXPECT_TRUE(f.doc.connectivity().ratsnest.empty());
+  EXPECT_EQ(r::count(runDrc(b), DrcViolation::Type::Short, &DrcViolation::type), 0);
+  before = f.doc.beginEdit();
+  b.moveComponent(0, b.components[0].pos + Point(mmAt(1, 0)));
+  f.doc.commitEdit(before, "moved");
+  const auto tracks = b.tracks;
+  QString error;
+  EXPECT_FALSE(w.openInEditor(0, &error));
+  EXPECT_FALSE(error.isEmpty());
+  EXPECT_TRUE(b.tracks == tracks);
+}
+
+// «Подвижка компонентов»: the labels go with their components.
+TEST(Gui, MovedComponentsTakeTheirLabels) {
+  app();
+  auto lb = io::loadBoard(data("tt.kicad_pcb"));
+  ASSERT_TRUE(lb);
+  Board& s = **lb;
+  for (Component& c : s.components) c.locked = false;
+  for (int i = 0; i < int(s.components.size()); ++i)
+    if (s.labelOf(i, "RefDes") < 0) s.addLabel(i, "RefDes");
+  MainWindow w;
+  w.document()->setBoard(std::move(*lb), {});
+  const Board was = *w.document()->board();
+  QSignalSpy done(&w, &MainWindow::procedureFinished);
+  // (F6 follows by the command: stopped with the stage before it, when that one is told to stop)
+  (*w.commands())["Cmd_MoveCompsVias"]->trigger();
+  while (done.isEmpty()) ASSERT_TRUE(done.wait(90000));
+  const Board& b = *w.document()->board();
+  int moved = 0;
+  for (size_t k = 0; k < b.texts.size(); ++k) {
+    const int c = b.texts[k].component;
+    if (c < 0 || b.components[size_t(c)].pos == was.components[size_t(c)].pos) continue;
+    ++moved;
+    const Vec2 step = (b.components[size_t(c)].pos - was.components[size_t(c)].pos).v();
+    EXPECT_LT((b.texts[k].pos - was.texts[k].pos - step).len(), 10);
+  }
+  EXPECT_GT(moved, 0);
 }

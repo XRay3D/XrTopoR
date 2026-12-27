@@ -56,6 +56,10 @@ const Part kParts[] = {
      [](const EditSnapshot& x, Board& b) {
        for (size_t l = 0; l < b.layers.size() && l < x.placement.size(); ++l) b.layers[l].placement = x.placement[l];
      }},
+    // (By what they are compiled from: a net added gives the classes nothing of their own, but the lists by net grow.)
+    {[](const EditSnapshot& x, const EditSnapshot& y) { return x.compiled == y.compiled; },
+     [](EditSnapshot& x) { x.compiled = {}; },
+     [](const EditSnapshot& x, Board& b) { b.setCompiledRules(x.compiled); }},
 };
 static_assert(std::size(kParts) <= 32);
 
@@ -118,6 +122,7 @@ void Document::setBoard(std::unique_ptr<Board> b, const QString& path) {
   topo_.reset();
   topoStale_ = true;
   undo_.clear();
+  undo_.setClean();  // (an unsaved recovered design left the stack with no clean state at all)
   selection_.clear();
   selComponents_.clear();
   highlightNets_.clear();
@@ -198,6 +203,7 @@ void Document::invalidate() {
 }
 
 EditSnapshot Document::beginEdit() {
+  emit aboutToEdit();
   topo::Topology::assignIds(*board_);  // (an edit is followed by the tracks' and vias' ids)
   return EditSnapshot::take(*board_);
 }

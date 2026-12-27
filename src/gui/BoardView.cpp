@@ -60,9 +60,16 @@ BoardView::BoardView(Document* doc, QWidget* parent) : QOpenGLWidget(parent), do
   });
   connect(doc_, &Document::boardChanged, this, [this] {
     // An undo, or an edit from elsewhere, may take away the item a route goes from.
-    if (route_.on && route_.from && !doc_->itemExists(*route_.from)) cancelTool();
+    if (route_.on && route_.from && (!doc_->itemExists(*route_.from) || itemNet(*doc_->board(), *route_.from) != route_.net)) cancelTool();
+    // ... and the way shown to the target (with the wires that make room for it) is of the board as it was.
+    if (route_.on) updateRouteHint();
     if (mode_ == Mode::Swap) swapMarks();  // (pads and their nets may be other)
     refresh();
+  });
+  // An edit from elsewhere (a panel, the messages) while a pasted fragment follows the cursor: it is set down first,
+  // or the next move of the mouse would take the edit back.
+  connect(doc_, &Document::aboutToEdit, this, [this] {
+    if (placing_) finishDrag();
   });
   // The selection and the DRC's marks are a scene of their own: the board's stays as it is.
   connect(doc_, &Document::selectionChanged, this, &BoardView::refreshMarks);
@@ -1285,6 +1292,8 @@ void BoardView::startDrag(Drag kind, Vec2 at, std::optional<Marker> marker) {
   dragMarker_ = marker ? *marker : Marker{};
   dragBefore_.reset();
   dragEaten_.clear();
+  dragItems_ = doc_->selectedItems();
+  dragComps_ = doc_->selectedComponents();
 }
 
 bool BoardView::dragSwallowing(Vec2 target, double tol, LayerMask layers, int net, const std::function<Vec2()>& anchor, const std::function<const Shape*()>& copper,
@@ -2030,6 +2039,8 @@ void BoardView::cancelDrag() {
     dragBefore_->apply(*doc_->board());
     doc_->invalidate();
     if (fsByModel_) doc_->invalidateModel();  // the steps moved the model too
+    // The steps may have selected the pieces they made: the selection is as the drag found it.
+    if (doc_->selectedItems() != dragItems_ || doc_->selectedComponents() != dragComps_) doc_->setSelection(dragItems_, dragComps_);
   }
   fsByModel_ = false;
   fsWay_.clear();
@@ -2264,6 +2275,7 @@ bool BoardView::recomputeShapesModel(bool editedOnly) {
   auto res = topo::runF5Model(b, t, o);
   if (!res.drawn) {
     auto drc = topo::topologyViolations(b, t, res.violations);
+    doc_->invalidateModel();  // (worked on, and not the board's now)
     std::vector<ItemRef> sel;
     for (const DrcViolation& v : drc) {
       if (v.a.type == ItemType::Track) sel.push_back(v.a);

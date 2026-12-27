@@ -222,6 +222,10 @@ void PropertiesPanel::rebuild() {
   shownComps_ = std::move(comps);
   // The old page goes later: this may run from a signal of one of its own controls (Enter in a spin box commits an
   // edit, the edit rebuilds the panel), and Qt goes on with that control after the signal.
+  // What is typed in the old page and not entered goes with it (hidden, a field ends its entry: during an undo that
+  // would be an edit of the board just put back).
+  if (QWidget* old = area_->widget())
+    for (QObject* o : old->findChildren<QObject*>()) o->disconnect(this);
   if (QWidget* old = area_->takeWidget()) {
     old->hide();
     old->deleteLater();

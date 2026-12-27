@@ -58,11 +58,13 @@ struct EditSnapshot {
   HiSpeed hispeed;
   std::optional<DesignRules> rules;
   std::vector<char> placement;  // the layers' «учитывать при размещении» (the parameters' dialog)
+  // What the rules compiled to: a design may have none of its own, only the classes and clearances its file gave.
+  CompiledRules compiled;
   static EditSnapshot take(const Board& b) {
     std::vector<char> placement;
     for (const Layer& l : b.layers) placement.push_back(l.placement);
     return {b.components, b.pads, b.tracks, b.vias, b.zones, b.keepouts, b.texts, b.graphics, b.outline, b.nets,
-            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules, std::move(placement)};
+            b.padstacks, b.textStyles, b.zips, b.settings, b.serpents, b.hispeed, b.rules, std::move(placement), b.compiledRules()};
   }
   void apply(Board& b) const {
     b.components = components;
@@ -84,6 +86,7 @@ struct EditSnapshot {
     b.hispeed = hispeed;
     b.rules = rules;
     for (size_t l = 0; l < b.layers.size() && l < placement.size(); ++l) b.layers[l].placement = placement[l];
+    b.setCompiledRules(compiled);
   }
   // The compiled rules are other with this one: the nets' numbers or names, the rules or the signals differ.
   bool rulesDiffer(const EditSnapshot& o) const {
@@ -196,6 +199,7 @@ class Document : public QObject {
 
  signals:
   void boardReplaced();
+  void aboutToEdit();  // beginEdit: what is held over the board (a paste in progress) is set down first
   void pathChanged();  // the same board under another path
   void boardChanged();
   void highlightChanged();  // the nets lit (the board's marks; the properties stay as they are)

@@ -23,6 +23,7 @@
 #include <QtConcurrent/QtConcurrent>
 #include <mutex>
 
+#include "core/ZoneFill.h"
 #include "drc/Drc.h"
 #include "io/BoardIO.h"
 #include "gui/SpinBox.h"
@@ -328,6 +329,7 @@ void AutorouteWindow::start() {
     return;
   }
   auto base = std::make_shared<const Board>(*doc_->board());
+  baseRevision_ = doc_->revision();
   if (variants_.empty()) {
     auto layers = base->copperLayers();
     hasBuses_ = !singleLayer_->isChecked() && !topo::findBuses(*base, {layers.begin(), layers.end()}).empty();
@@ -408,6 +410,9 @@ void AutorouteWindow::start() {
       v.tracks = std::move(work.tracks);
       v.vias = std::move(work.vias);
       v.zones = std::move(work.zones);
+      v.zips = std::move(work.zips);
+      v.serpents = std::move(work.serpents);
+      v.base = base;
       QMetaObject::invokeMethod(qApp, [self, epoch, v = std::move(v)]() mutable {
         if (self && self->epoch_ == epoch) self->addVariant(std::move(v));  // (not of a board since replaced)
       }, Qt::QueuedConnection);
@@ -464,9 +469,7 @@ void AutorouteWindow::refreshTable() {
 QString AutorouteWindow::saveVariant(const RoutingVariant& v) {
   if (!projectDir_ || !doc_->hasBoard()) return {};
   Board b = *doc_->board();
-  b.tracks = v.tracks;
-  b.vias = v.vias;
-  b.zones = v.zones;
+  if (!applyVariant(b, v)) return {};
   QString base = QFileInfo(doc_->path()).completeBaseName();
   QString file = projectDir_() + "/" + base + "_" + QString(v.name).replace(' ', '_') + ".fst";
   if (auto r = io::saveBoard(b, file.toStdString()); !r) {  // (in the messages: an agent's variant opened would wait on a box)
@@ -476,15 +479,66 @@ QString AutorouteWindow::saveVariant(const RoutingVariant& v) {
   return file;
 }
 
-void AutorouteWindow::openInEditor(int i) {
-  if (i < 0 || i >= int(variants_.size()) || !doc_->hasBoard()) return;
+bool AutorouteWindow::boardChangedSince() const { return doc_->revision() != baseRevision_; }
+
+std::expected<void, QString> AutorouteWindow::applyVariant(Board& b, const RoutingVariant& v) const {
+  const Board& was = *v.base;
+  auto netOf = [](const Board& x, int n) { return n >= 0 && n < int(x.nets.size()) ? x.nets[size_t(n)].name : std::string(); };
+  bool same = b.layers.size() == was.layers.size() && b.pads.size() == was.pads.size() && b.outline == was.outline && b.keepouts == was.keepouts;
+  for (size_t i = 0; same && i < b.pads.size(); ++i) {
+    const Pad &p = b.pads[i], &q = was.pads[i];
+    same = p.pos == q.pos && p.copper == q.copper && p.drill == q.drill && p.shape == q.shape && netOf(b, p.net) == netOf(was, q.net);
+  }
+  if (!same)
+    return std::unexpected(tr("Плата изменилась после поиска вариантов (контакты, их цепи, контур или запреты): найденная разводка к ней не подходит, запустите поиск снова"));
+  // The nets by name: some may have been taken out or added since, and the numbers are other then.
+  std::vector<int> now(was.nets.size(), kNoNet);
+  for (size_t n = 0; n < was.nets.size(); ++n) now[n] = b.findNet(was.nets[n].name);
+  auto net = [&](int& n) { n = n >= 0 && n < int(now.size()) ? now[size_t(n)] : kNoNet; };
+  // The areas edited since stay as they are now, poured round the new wires when they were poured.
+  auto bare = [](std::vector<Zone> zs) {
+    for (Zone& z : zs) z.filled.clear();
+    return zs;
+  };
+  std::vector<Zone> before = was.zones;
+  for (Zone& z : before) net(z.net);
+  const bool areas = bare(b.zones) == bare(before);
+  b.tracks = v.tracks;
+  b.vias = v.vias;
+  b.zips = v.zips;
+  b.serpents = v.serpents;
+  for (Track& t : b.tracks) net(t.net);
+  for (Via& x : b.vias) net(x.net);
+  for (ZippedWire& z : b.zips) {
+    net(z.netP), net(z.netN);
+    for (Track& t : z.axis) net(t.net);
+    if (z.pair >= 0) z.pair = b.pairOfNet(z.netP) == b.pairOfNet(z.netN) ? b.pairOfNet(z.netP) : -1;
+  }
+  if (areas) {
+    b.zones = v.zones;
+    for (Zone& z : b.zones) net(z.net);
+  } else {
+    ZoneFillOptions fill;
+    for (size_t z = 0; z < b.zones.size(); ++z)
+      if (!b.zones[z].filled.empty() && !b.zones[z].alwaysCopper()) fill.only.push_back(int(z));
+    if (!fill.only.empty()) fillZones(b, fill);
+  }
+  return {};
+}
+
+bool AutorouteWindow::openInEditor(int i, QString* error) {
+  if (i < 0 || i >= int(variants_.size()) || !doc_->hasBoard()) return false;
   emit sketchChanged(nullptr);
   const RoutingVariant& v = variants_[size_t(i)];
   auto before = doc_->beginEdit();
   Board& b = *doc_->board();
-  b.tracks = v.tracks;
-  b.vias = v.vias;
-  b.zones = v.zones;
+  if (auto r = applyVariant(b, v); !r) {
+    if (error) *error = r.error();
+    doc_->addLog({LogMessage::Kind::Warning, tr("Автотрассировка"), tr("%1 не открыт: %2").arg(v.name, r.error())});
+    hint_->setText(r.error());
+    return false;
+  }
+  doc_->clearSelection();  // (other tracks)
   doc_->commitEdit(before, tr("Автотрассировка: %1").arg(v.name));
   doc_->clearLog(tr("Автотрассировка"));
   doc_->addLog({LogMessage::Kind::Info, tr("Автотрассировка"),
@@ -493,6 +547,7 @@ void AutorouteWindow::openInEditor(int i) {
                          QString::number(v.violations + v.unrouted))});
   if (addOpened_->isChecked() && addToProject_)
     if (QString f = saveVariant(v); !f.isEmpty()) addToProject_(f);
+  return true;
 }
 
 }  // namespace xr::gui

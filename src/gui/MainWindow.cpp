@@ -81,8 +81,8 @@ namespace {
 const QString kBoardFilter = QObject::tr(
     "Все поддерживаемые (*.fst *.kicad_pcb *.dsn *.pcb *.PCB);;TopoR PCB (*.fst);;KiCad (*.kicad_pcb);;"
     "Specctra DSN (*.dsn);;P-CAD ASCII (*.pcb *.PCB);;Все файлы (*)");
-const QString kSaveFilter = QObject::tr(
-    "TopoR PCB (*.fst);;KiCad (*.kicad_pcb);;P-CAD ASCII (*.pcb);;Specctra DSN (*.dsn);;Specctra SES (*.ses)");
+const QString kSaveFilter = QObject::tr("TopoR PCB (*.fst);;KiCad (*.kicad_pcb);;P-CAD ASCII (*.pcb);;Specctra DSN (*.dsn)");
+const QString kExportFilter = kSaveFilter + QObject::tr(";;Specctra SES (*.ses)");  // (a session is no design: the wiring alone)
 
 }  // namespace
 
@@ -94,6 +94,19 @@ MainWindow::MainWindow()
   setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea);
 
   bindCommands();
+  // While a fragment is dragged or pasted the board holds it unfinished: only what turns it, drops it or changes the
+  // view works, an edit or a file written would be of the unfinished board.
+  cmds_->setGate([this](const QString& id) {
+    if (!view_->isDragging()) return true;
+    static const QStringList own{"Accel_Undo", "Accel_Cancel", "Accel_RotateLeft", "Accel_RotateRight", "Cmd_RotateAngle",
+                                 "Accel_FlipHorizontally", "Accel_FlipVertically", "Accel_PrevView", "Accel_NextView", "Accel_Paste",
+                                 "Cmd_Exit", "Cmd_CloseProject", "Accel_FileOpen", "Cmd_NewProject", "Cmd_ImportDesign", "Cmd_OpenExamples"};
+    static const QStringList views{"Accel_Zoom", "Accel_Toggle", "Accel_Toogle", "Accel_View", "Accel_SetActiveLayer", "Accel_ColorScheme_",
+                                   "Accel_VisibilityScheme_"};
+    if (own.contains(id) || r::any_of(views, [&](const QString& v) { return id.startsWith(v); })) return true;
+    showHint(tr("Закончите вставку или перетаскивание (Esc — отменить)"), 5000);
+    return false;
+  });
   buildMenus();
   buildToolbars();
 
@@ -725,7 +738,12 @@ void MainWindow::closeEvent(QCloseEvent* e) {
   e->accept();
 }
 
-MainWindow::~MainWindow() { stopProcedure(); }  // (stdin's end quits without closing the window)
+MainWindow::~MainWindow() {
+  stopProcedure();  // (stdin's end quits without closing the window)
+  // The document goes with the window's children, after the window itself: what it says then is for nobody.
+  doc_->disconnect(this);
+  doc_->undoStack()->disconnect(this);
+}
 
 // ---------------------------------------------------------------- procedures in the background
 
@@ -978,6 +996,7 @@ void MainWindow::updateTitle() {
 // ---------------------------------------------------------------- files
 
 bool MainWindow::maybeSave() {
+  if (view_->isDragging()) view_->cancelTool();  // (as undo: what is being dragged or pasted is dropped)
   if (!doc_->hasBoard() || doc_->undoStack()->isClean()) return true;
   auto r = QMessageBox::question(this, tr("Сохранение"),
                                  tr("Сохранить изменения в «%1»?").arg(QFileInfo(doc_->path()).fileName()),
@@ -1054,10 +1073,8 @@ bool MainWindow::openFile(const QString& path) {
     projectPanel_->setProject(project());
   }
   if (!openDesign(file)) {
-    if (openCancelled_) {  // as if nothing was asked for
-      project_ = was;
-      projectPanel_->setProject(project());
-    }
+    project_ = was;  // as if nothing was asked for: the design open stays, its project too
+    projectPanel_->setProject(project());
     return false;
   }
   AppSettings::addRecentFile(project_ && project_->onDisk() ? project_->path() : file);
@@ -1176,7 +1193,12 @@ void MainWindow::newProject() {
                                    : QDir::homePath();
   QString f = QFileDialog::getSaveFileName(this, tr("Создать проект"), start + ".fsproj", tr("Проект TopoR (*.fsproj)"));
   if (f.isEmpty()) return;
-  if (!f.endsWith(".fsproj", Qt::CaseInsensitive)) f += ".fsproj";
+  if (!f.endsWith(".fsproj", Qt::CaseInsensitive)) {
+    f += ".fsproj";  // (the dialog asked about the name as typed)
+    if (QFileInfo::exists(f) &&
+        QMessageBox::question(this, tr("Создать проект"), tr("Файл «%1» уже есть. Заменить его?").arg(QFileInfo(f).fileName())) != QMessageBox::Yes)
+      return;
+  }
   project_ = Project::create(f);
   if (doc_->hasBoard() && !doc_->path().isEmpty()) {
     project_->add(doc_->path());
@@ -1196,14 +1218,20 @@ void MainWindow::copyProject() {
   // The project file and every file it lists that lies in its folder.
   QDir src(project_->dir()), dst(dir);
   int copied = 0;
+  QStringList left;
   bool beside = true;
   for (const QString& f : QDir(project_->dir()).entryList(QDir::Files)) {
     QString from = src.filePath(f);
     if (from != project_->path() && !project_->contains(from)) continue;
-    if (!QFile::copy(from, dst.filePath(f))) continue;
+    if (!QFile::copy(from, dst.filePath(f))) {  // (one is there already, or the folder does not take it)
+      left << f;
+      continue;
+    }
     ++copied;
     beside &= copyBeside(from, dst.filePath(f));
   }
+  if (!left.isEmpty())
+    warn(tr("Скопировать проект"), tr("Не скопированы (в папке уже есть такие файлы, или в неё нельзя записать): %1").arg(left.join(", ")));
   if (!beside) warn(tr("Скопировать проект"), tr("Правила, сигналы или модель части дизайнов (.xrdesign, .xrtopo) не скопированы."));
   showHint(tr("Скопировано файлов: %1").arg(copied));
 }
@@ -1266,10 +1294,20 @@ void MainWindow::saveTopologyFile(const QString& boardPath) {
     doc_->addLog({LogMessage::Kind::Warning, tr("Документ"), tr("Модель не записана: %1").arg(QString::fromStdString(r.error()))});
 }
 
+// What is being dragged or pasted lies on the board and is not its yet: a file written now would keep it.
+bool MainWindow::heldOver(const QString& title) {
+  if (!view_->isDragging()) return false;
+  const QString text = tr("Закончите вставку или перетаскивание (Esc — отменить)");
+  if (quietError_) *quietError_ = text;
+  else showHint(title + ": " + text, 10000);
+  return true;
+}
+
 bool MainWindow::save() {
   if (!doc_->hasBoard()) return false;
   QString p = doc_->path();
   if (p.isEmpty() || io::detectFormat(p.toStdString()) == io::Format::Unknown) return saveAs();
+  if (heldOver(tr("Сохранить"))) return false;
   auto r = io::saveBoard(*doc_->board(), p.toStdString());
   if (!r) {
     warn(tr("Сохранить"), QString::fromStdString(r.error()));
@@ -1288,7 +1326,12 @@ bool MainWindow::saveAs() {
 }
 
 bool MainWindow::saveAs(const QString& f) {
-  if (!doc_->hasBoard()) return false;
+  if (!doc_->hasBoard() || heldOver(tr("Сохранить как"))) return false;
+  if (io::detectFormat(f.toStdString()) == io::Format::Ses) {
+    warn(tr("Сохранить как"), tr("В файле сессии Specctra (.ses) только разводка, дизайн из него не открыть: выберите другой формат, "
+                                 "а сессию запишите командой «Файл › Экспорт › Экспорт дизайна»."));
+    return false;
+  }
   auto r = io::saveBoard(*doc_->board(), f.toStdString());
   if (!r) {
     warn(tr("Сохранить"), QString::fromStdString(r.error()));
@@ -1312,7 +1355,7 @@ bool MainWindow::saveAs(const QString& f) {
 
 void MainWindow::exportDesign() {
   if (!doc_->hasBoard()) return;
-  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт дизайна"), exportFolder(), kSaveFilter);
+  QString f = QFileDialog::getSaveFileName(this, tr("Экспорт дизайна"), exportFolder(), kExportFilter);
   if (f.isEmpty()) return;
   auto r = io::saveBoard(*doc_->board(), f.toStdString());
   if (!r) QMessageBox::warning(this, tr("Экспорт"), QString::fromStdString(r.error()));
@@ -1656,8 +1699,9 @@ void MainWindow::refineModel(bool thenLayers) {
   dlg->setMinimumDuration(300);
   connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::RefineModelResult>(this);
-  connect(watcher, &QFutureWatcher<topo::RefineModelResult>::finished, this, [this, watcher, dlg, work, topo, thenLayers, untangledBefore] {
+  connect(watcher, &QFutureWatcher<topo::RefineModelResult>::finished, this, [this, watcher, dlg, work, topo, cancel, chained = thenLayers, untangledBefore] {
     topo::RefineModelResult res = watcher->result();
+    const bool thenLayers = chained && !cancel->load();  // («Остановить» stops the stage after too)
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
@@ -1794,8 +1838,9 @@ void MainWindow::optimize(bool components, bool thenRefine) {
   dlg->setMinimumDuration(300);
   connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::OptimizeResult>(this);
-  connect(watcher, &QFutureWatcher<topo::OptimizeResult>::finished, this, [this, watcher, dlg, work, thenRefine] {
+  connect(watcher, &QFutureWatcher<topo::OptimizeResult>::finished, this, [this, watcher, dlg, work, cancel, chained = thenRefine] {
     topo::OptimizeResult res = watcher->result();
+    const bool thenRefine = chained && !cancel->load();  // («Остановить» stops the stage after too)
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();
@@ -1804,6 +1849,7 @@ void MainWindow::optimize(bool components, bool thenRefine) {
     Board& b = *doc_->board();
     b.components = work->components;
     b.pads = work->pads;
+    b.texts = work->texts;  // (the components' labels go with them)
     b.tracks = work->tracks;
     b.zips = work->zips;  // (the pairs' axes are redrawn with their conductors)
     b.vias = work->vias;
@@ -1853,8 +1899,9 @@ void MainWindow::optimizeModel(bool thenRefine) {
   dlg->setMinimumDuration(300);
   connect(dlg, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
   auto* watcher = new QFutureWatcher<topo::OptimizeModelResult>(this);
-  connect(watcher, &QFutureWatcher<topo::OptimizeModelResult>::finished, this, [this, watcher, dlg, work, topo, thenRefine, untangledBefore] {
+  connect(watcher, &QFutureWatcher<topo::OptimizeModelResult>::finished, this, [this, watcher, dlg, work, topo, cancel, chained = thenRefine, untangledBefore] {
     topo::OptimizeModelResult res = watcher->result();
+    const bool thenRefine = chained && !cancel->load();  // («Остановить» stops the stage after too)
     dlg->close();
     dlg->deleteLater();
     watcher->deleteLater();

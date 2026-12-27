@@ -320,8 +320,8 @@ void Tools::addDocumentTools() {
                   w_->quietError_ = &error;
                   bool ok = w_->openFile(fi.absoluteFilePath());
                   w_->quietError_ = nullptr;
-                  if (!ok) {
-                    reply(Result::fail(error.isEmpty() ? QString("Could not open %1").arg(path) : error));
+                  if (!ok || !error.isEmpty() || !doc->hasBoard()) {  // (a project may open and its design not)
+                    reply(Result::fail(error.isEmpty() ? QString(ok ? "%1 has no design that opens" : "Could not open %1").arg(path) : error));
                     return;
                   }
                   doc->undoStack()->setClean();
@@ -1243,10 +1243,12 @@ void Tools::addProcedureTools() {
                     QJsonObject o{{"variants", list}};
                     if (best >= 0) {
                       o["best"] = best;
-                      if (openBest) {
-                        ar->openInEditor(best);
-                        o["opened"] = best;
-                      }
+                      QString error;
+                      if (openBest && ar->boardChangedSince())
+                        o["not_opened"] = "the design was edited while the autorouter worked: autoroute_open opens the variant over those edits "
+                                          "(the wires laid since go, areas and rules stay)";
+                      else if (openBest && !ar->openInEditor(best, &error)) o["not_opened"] = error;
+                      else if (openBest) o["opened"] = best;
                     }
                     finishJob(o);
                   }));
@@ -1285,7 +1287,10 @@ void Tools::addProcedureTools() {
                     reply(Result::fail("The autorouter runs: job(stop=true) first"));
                     return;
                   }
-                  w_->autoroute_->openInEditor(i);
+                  if (QString error; !w_->autoroute_->openInEditor(i, &error)) {
+                    reply(Result::fail(error.isEmpty() ? QString("Not opened") : error));
+                    return;
+                  }
                   reply(Result::json(QJsonObject{{"opened", i}}));
                 }});
 

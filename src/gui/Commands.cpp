@@ -321,7 +321,9 @@ QAction* Commands::operator[](const QString& id) const {
 
 QAction* Commands::bind(const QString& id, std::function<void()> fn, bool needsBoard) {
   QAction* a = (*this)[id];
-  connect(a, &QAction::triggered, this, [fn = std::move(fn)] { fn(); });
+  connect(a, &QAction::triggered, this, [this, id, fn = std::move(fn)] {
+    if (!gate_ || gate_(id)) fn();
+  });
   bound_[id] = true;
   needsBoard_[id] = needsBoard;
   a->setEnabled(!needsBoard || boardOpen_);

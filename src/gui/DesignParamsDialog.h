@@ -29,6 +29,8 @@ class DesignParamsDialog : public QDialog {
   const std::vector<Padstack>& stacks() const { return stacks_; }
 
  private:
+  void reject() override;
+  void commitCell();
   void load();      // rules of the design → editor
   void rebuildPages();
   void changed();   // something was edited: «Применить»/«Сбросить» become available

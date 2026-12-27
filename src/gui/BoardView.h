@@ -324,6 +324,8 @@ class BoardView : public QOpenGLWidget {
   Vec2 dragStart_;
   // The other ends of the segments a dragged via, lone pad or wire vertex has swallowed on its way, in their order
   // (edit::closedUpEnd): the thing is put on each in turn before it goes on to the cursor.
+  std::vector<ItemRef> dragItems_;  // the selection as the drag began: back with it when the drag is dropped
+  std::vector<int> dragComps_;
   std::vector<Vec2> dragEaten_;
   // Drags the thing through the swallowed ends and on to `target`: `anchor` says where it stands, `put` moves it
   // to a point; a segment closed up on the way is swallowed. False: it stays on a pad or via it was joined to.

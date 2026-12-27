@@ -32,6 +32,9 @@ struct RoutingVariant {
   std::vector<Track> tracks;
   std::vector<Via> vias;
   std::vector<Zone> zones;
+  std::vector<ZippedWire> zips;     // of those tracks
+  std::vector<Serpent> serpents;
+  std::shared_ptr<const Board> base;  // the board it was found for
   double length = 0;  // nm
   int viaCount = 0, violations = 0, unrouted = 0, level = 0;
   bool buses = false;  // the buses laid first, each on one layer
@@ -48,11 +51,13 @@ class AutorouteWindow : public QDialog {
   void setProjectHooks(std::function<QString()> dir, std::function<void(const QString&)> add);
   const std::vector<RoutingVariant>& variants() const { return variants_; }
   bool running() const { return running_; }
+  // The board has been edited since the search started: a variant opened now takes the wires laid since away.
+  bool boardChangedSince() const;
 
  public slots:
   void start();
   void stop();
-  void openInEditor(int variant);
+  bool openInEditor(int variant, QString* error = nullptr);  // false: why, in `error` and the messages
 
  signals:
   void variantFound(int index);
@@ -64,6 +69,9 @@ class AutorouteWindow : public QDialog {
   friend class mcp::Tools;  // sets the options of the window as the user would, and starts it
   void resetVariants();  // the design changed: earlier variants no longer apply
   void addVariant(RoutingVariant v);
+  // The variant on a board that may have been edited since: its nets by their names, the areas as they are now. Not
+  // possible when the pads, the outline or the keepouts it was routed among are other.
+  std::expected<void, QString> applyVariant(Board& b, const RoutingVariant& v) const;
   void refreshTable();
   void fillNets();
   void setDefaults();
@@ -79,6 +87,7 @@ class AutorouteWindow : public QDialog {
   bool hasBuses_ = false;  // the board has buses: the variants are searched with them and without, in turn
   std::shared_ptr<std::atomic<bool>> cancel_;
   QFutureWatcher<void>* watcher_ = nullptr;  // the run's, till its thread is done
+  uint64_t baseRevision_ = 0;  // Document::revision as the run started
   int epoch_ = 0;  // the variants' set: a new one when they are reset (the board replaced); a run's of an older one go
 
   // «Варианты»

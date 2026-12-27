@@ -104,6 +104,7 @@ class MainWindow : public QMainWindow {
   void open();
   void openExamples();
   void closeBoard();
+  bool heldOver(const QString& title);  // said, and true, while something is dragged or pasted
   bool save();
   bool saveAs();
   void exportDesign();

@@ -87,6 +87,8 @@ DesignParamsDialog::DesignParamsDialog(Document* doc, QWidget* parent) : QDialog
   buttons->addWidget(resetButton_);
   buttons->addWidget(close);
   v->addLayout(buttons);
+  // Enter in a cell ends the entry there: no button is pressed by it.
+  for (QPushButton* p : {import, applyButton_, resetButton_, close}) p->setAutoDefault(false);
   applyButton_->setToolTip(tr("Изменения применяются одним шагом журнала отката"));
   connect(import, &QPushButton::clicked, this, &DesignParamsDialog::importRules);
   connect(applyButton_, &QPushButton::clicked, this, &DesignParamsDialog::apply);
@@ -94,14 +96,7 @@ DesignParamsDialog::DesignParamsDialog(Document* doc, QWidget* parent) : QDialog
     load();
     rebuildPages();
   });
-  connect(close, &QPushButton::clicked, this, [this] {
-    if (dirty_) {
-      auto r = QMessageBox::question(this, windowTitle(), tr("Применить изменения?"),
-                                     QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-      if (r == QMessageBox::Cancel || (r == QMessageBox::Yes && !apply())) return;
-    }
-    accept();
-  });
+  connect(close, &QPushButton::clicked, this, &DesignParamsDialog::reject);
 
   // Navigation as in TopoR: plain pages, then the «Группы», «Правила», «High-speed правила» groups.
   auto page = [this](QTreeWidgetItem* parent, const QString& title, std::function<QWidget*()> make, const QString& help) {
@@ -187,6 +182,22 @@ DesignParamsDialog::DesignParamsDialog(Document* doc, QWidget* parent) : QDialog
   nav_->setCurrentItem(nav_->topLevelItem(0));
 }
 
+// «Закрыть», Esc and the window's cross alike.
+void DesignParamsDialog::reject() {
+  commitCell();
+  if (dirty_) {
+    auto r = QMessageBox::question(this, windowTitle(), tr("Применить изменения?"),
+                                   QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
+    if (r == QMessageBox::Cancel || (r == QMessageBox::Yes && !apply())) return;
+  }
+  QDialog::reject();
+}
+
+// What is typed in a cell and not entered yet counts now: before the rows move under it, or its page goes.
+void DesignParamsDialog::commitCell() {
+  if (QWidget* w = focusWidget(); w && pages_->isAncestorOf(w)) w->clearFocus();
+}
+
 void DesignParamsDialog::showPage(const QString& title) {
   auto items = nav_->findItems(title, Qt::MatchExactly | Qt::MatchRecursive);
   if (!items.isEmpty()) nav_->setCurrentItem(items.front());
@@ -262,11 +273,19 @@ bool DesignParamsDialog::apply() {
   const EditSnapshot was = doc_->beginEdit();
   Board& b = *doc_->board();
   // Resized via types: the vias of that type on the board follow.
-  for (auto& [from, to] : viaEdits_)
-    for (auto& v : b.vias)
+  // (A type's steps are one resize, from its first size to its last: a size passed on the way may be another type's.)
+  std::vector<std::pair<ViaType, ViaType>> resized;
+  for (auto& [from, to] : viaEdits_) {
+    auto it = r::find_if(resized, [&](auto& x) { return x.second.name == from.name && x.second.diameter == from.diameter && x.second.drill == from.drill; });
+    if (it == resized.end()) resized.push_back({from, to});
+    else it->second = to;
+  }
+  for (auto& v : b.vias)
+    for (auto& [from, to] : resized)
       if (v.diameter == from.diameter && v.drill == from.drill) {
         v.diameter = to.diameter;
         v.drill = to.drill;
+        break;
       }
   // Pad stacks: the pads follow theirs.
   setPadstacks(b, stacks_, stackOrigin_);
@@ -274,12 +293,22 @@ bool DesignParamsDialog::apply() {
   b.rules = rules_;
   b.hispeed = hispeed_;
   for (size_t l = 0; l < b.layers.size() && l < placement_.size(); ++l) b.layers[l].placement = placement_[l];
+  std::vector<int> planeNets;
+  for (const Layer& L : b.layers) planeNets.push_back(L.planeNet);
   compileRules(b);
-  // Plane layers follow their nets.
-  std::erase_if(b.zones, [&](const Zone& z) { return b.layers[z.layer].plane; });
+  // Plane layers follow their nets: the pours made for them are made anew, one of the file's own goes over to the
+  // layer's new net; the other areas of the layer stay.
+  std::erase_if(b.zones, [&](const Zone& z) { return isPlaneZone(b, z); });
+  ZoneFillOptions fill;
+  for (size_t z = 0; z < b.zones.size(); ++z) {
+    Zone& zone = b.zones[z];
+    const Layer& L = b.layers[size_t(zone.layer)];
+    if (!L.plane || L.planeNet == kNoNet || planeNets[size_t(zone.layer)] == L.planeNet || zone.net != planeNets[size_t(zone.layer)]) continue;
+    zone.net = L.planeNet;
+    fill.only.push_back(int(z));
+  }
   size_t before = b.zones.size();
   addPlaneZones(b);
-  ZoneFillOptions fill;
   for (size_t z = before; z < b.zones.size(); ++z) fill.only.push_back(int(z));
   if (!fill.only.empty()) fillZones(b, fill);
   doc_->invalidateModel();
@@ -471,23 +500,28 @@ QWidget* DesignParamsDialog::ruleTable(const QStringList& headers, std::function
     changed();
     rebuildPages();
   };
-  connect(plus, &QToolButton::clicked, this, [add, structural] {
+  // (A tool button takes no focus by a click: the cell being typed in is entered first.)
+  connect(plus, &QToolButton::clicked, this, [this, add, structural] {
+    commitCell();
     add();
     structural();
   });
-  connect(minus, &QToolButton::clicked, this, [t, remove, structural] {
+  connect(minus, &QToolButton::clicked, this, [this, t, remove, structural] {
+    commitCell();
     if (int r = t->currentRow(); r >= 0) {
       remove(r);
       structural();
     }
   });
-  connect(up, &QToolButton::clicked, this, [t, swap, structural] {
+  connect(up, &QToolButton::clicked, this, [this, t, swap, structural] {
+    commitCell();
     if (int r = t->currentRow(); r > 0) {
       swap(r, r - 1);
       structural();
     }
   });
-  connect(down, &QToolButton::clicked, this, [t, swap, count, structural] {
+  connect(down, &QToolButton::clicked, this, [this, t, swap, count, structural] {
+    commitCell();
     if (int r = t->currentRow(); r >= 0 && r + 1 < count()) {
       swap(r, r + 1);
       structural();
@@ -1360,8 +1394,8 @@ QWidget* DesignParamsDialog::signalsPage() { return new SignalsPage(doc_, hispee
 QWidget* DesignParamsDialog::edgePage() {
   auto* w = new QWidget;
   auto* f = new QFormLayout(w);
-  if (rules_.edgeWires <= 0) rules_.edgeWires = doc_->board()->edgeClearance;
-  if (rules_.edgeComps <= 0) rules_.edgeComps = rules_.edgeWires;
+  if (rules_.edgeWires < 0) rules_.edgeWires = doc_->board()->edgeClearance;
+  if (rules_.edgeComps < 0) rules_.edgeComps = rules_.edgeWires;
   f->addRow(tr("Зазор от проводников до края платы:"), lengthCell(rules_.edgeWires, [this](Coord v) { rules_.edgeWires = v; }));
   f->addRow(tr("Зазор от компонентов до края платы:"), lengthCell(rules_.edgeComps, [this](Coord v) { rules_.edgeComps = v; }));
   return w;

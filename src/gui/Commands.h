@@ -43,6 +43,8 @@ class Commands : public QObject {
   // Connects a handler and enables the command; `needsBoard` commands are disabled with no board open.
   QAction* bind(const QString& id, std::function<void()> fn, bool needsBoard = true);
   void setBoardOpen(bool open);
+  // Asked before each command runs: false, and it does not.
+  void setGate(std::function<bool(const QString& id)> gate) { gate_ = std::move(gate); }
 
   // Sub-mode groups (mode toolbar, autoprocedures): triggering the group runs the current sub-mode.
   const CommandGroup* group(const QString& id) const;
@@ -74,6 +76,7 @@ class Commands : public QObject {
   QHash<QString, bool> bound_;
   std::vector<CommandGroup> groups_;
   bool boardOpen_ = false;
+  std::function<bool(const QString&)> gate_;
 };
 
 }  // namespace xr::gui
