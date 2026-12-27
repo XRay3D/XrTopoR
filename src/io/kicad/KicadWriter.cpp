@@ -8,6 +8,7 @@
 
 #include "core/ZoneFill.h"
 #include "io/BoardIO.h"
+#include "io/kicad/ZonePen.h"
 #include "io/sexpr/SExpr.h"
 
 namespace xr::io {
@@ -15,6 +16,8 @@ namespace xr::io {
 using sexpr::Node;
 
 namespace {
+
+constexpr int kWritten = 20240108;  // the version of a file written anew: KiCad 8
 
 std::string mmS(double nm) { return sexpr::fmtNum(nm / kNmPerMm, 6); }
 
@@ -100,7 +103,16 @@ void appendRouting(const Board& b, const NetStyle& st, Node& root) {
   }
 }
 
-void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi) {
+// The pour as the polygons of KiCad 5, which draws them with a pen of the least width.
+std::vector<Polyline> underPen(const Zone& z) { return grownFill(z, -double(z.minWidth > 0 ? z.minWidth : mmToNm(0.2)) / 2); }
+
+Node noPen() {
+  Node n = Node::list("filled_areas_thickness");
+  n.addAtom("no");
+  return n;
+}
+
+void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi, int version) {
   const Zone& z = b.zones[zi];
   // (A stripe of copper: KiCad's areas are polygons — the stripe's contour.)
   const Polyline outline = z.open() ? zoneContour(z) : z.outline;
@@ -126,6 +138,7 @@ void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi) {
   cp.add(numNode("clearance", double(b.zoneClearance(z))));
   n.add(std::move(cp));
   n.add(numNode("min_thickness", double(z.minWidth > 0 ? z.minWidth : mmToNm(0.2))));
+  if (penKnown(version)) n.add(noPen());
   Node fill = Node::list("fill");
   fill.addAtom("yes");
   fill.add(numNode("thermal_gap", double(z.pads.gap > 0 ? z.pads.gap : mmToNm(0.5))));
@@ -136,7 +149,7 @@ void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi) {
   for (auto& p : outline) pts.add(xyNode("xy", p));
   poly.add(std::move(pts));
   n.add(std::move(poly));
-  for (auto& f : z.filled) {
+  for (auto& f : penKnown(version) ? z.filled : underPen(z)) {
     Node fp = Node::list("filled_polygon");
     fp.add(strNode("layer", b.layers[z.layer].name));
     Node fpts = Node::list("pts");
@@ -148,7 +161,7 @@ void appendZone(const Board& b, const NetStyle& st, Node& root, size_t zi) {
 }
 
 void appendZones(const Board& b, const NetStyle& st, Node& root) {
-  for (size_t zi = 0; zi < b.zones.size(); ++zi) appendZone(b, st, root, zi);
+  for (size_t zi = 0; zi < b.zones.size(); ++zi) appendZone(b, st, root, zi, kWritten);
 }
 
 void setAt(Node& at, Vec2 p, double angle, bool withAngle) {
@@ -288,7 +301,7 @@ bool sameArea(const Zone& x, const Zone& y) {
 // The file's area as it is now: `now`, all alike but the layer and the pour, `was` the area as read. What the editor
 // has not changed stays as the file says it, with all the program knows nothing of.
 Node patchedZone(const Board& b, const NetStyle& st, Node n, const std::vector<const Zone*>& now, const Zone& was, const std::set<LayerId>& wasLayers,
-                 const std::string& wasNet) {
+                 const std::string& wasNet, bool samePour, int version) {
   const Zone& z = *now.front();
   std::set<LayerId> layers;
   for (const Zone* x : now) layers.insert(x->layer);
@@ -336,11 +349,14 @@ Node patchedZone(const Board& b, const NetStyle& st, Node n, const std::vector<c
     poly.add(pointsNode(z.open() ? zoneContour(z) : z.outline));
     n.add(std::move(poly));
   }
+  if (samePour) return n;
   // The pour is written from the model: poured anew, or cleared (KiCad refills it).
   take(n, "filled_polygon");
   take(n, "fill_segments");
+  const bool pen = !penKnown(version);
+  if (!pen && penOf(n, version)) put(n, noPen());
   for (const Zone* x : now)
-    for (const auto& f : x->filled) {
+    for (const auto& f : pen ? underPen(*x) : x->filled) {
       Node fp = Node::list("filled_polygon");
       fp.add(strNode("layer", b.layers[size_t(x->layer)].name));
       fp.add(pointsNode(f));
@@ -359,6 +375,8 @@ std::string patchSource(const Board& b) {
       st.codes[n->arg(1)] = int(n->num(0));
     }
   const std::map<std::string, int> netsOfFile = st.codes;
+  const Node* ver = root.find("version");
+  const int version = ver ? int(ver->num(0)) : 0;
   int lastCode = 0;
   for (auto& [name, code] : st.codes) lastCode = std::max(lastCode, code);
   if (st.numeric)
@@ -421,7 +439,7 @@ std::string patchSource(const Board& b) {
     if (wasOf.contains(b.zones[zi].source)) nowOf[b.zones[zi].source].push_back(&b.zones[zi]);
     else {
       Node made = Node::list("");
-      appendZone(b, st, made, zi);
+      appendZone(b, st, made, zi, version);
       for (size_t k = 1; k < made.kids.size(); ++k) added.push_back(std::move(made.kids[k]));
     }
   }
@@ -442,7 +460,11 @@ std::string patchSource(const Board& b) {
     }
     const Node file = root.kids[size_t(node)];
     for (size_t i = 0; i < alike.size(); ++i) {
-      Node n = patchedZone(b, st, file, alike[i], *was.front(), layers, netOfFile(file, netsOfFile));
+      // (The pour of all its layers as it was read, and by the same least width: the file's own polygons stay.)
+      const bool samePour = alike.size() == 1 && alike[i].size() == was.size() && r::all_of(alike[i], [&](const Zone* z) {
+        return r::any_of(was, [&](const Zone* w) { return w->layer == z->layer && w->filled == z->filled && w->minWidth == z->minWidth; });
+      });
+      Node n = patchedZone(b, st, file, alike[i], *was.front(), layers, netOfFile(file, netsOfFile), samePour, version);
       if (i == 0) {
         root.kids[size_t(node)] = std::move(n);
         continue;
@@ -641,7 +663,7 @@ Node graphicNode(const Board& b, const Graphic& g, const char* prefix, Vec2 orig
 std::string generate(const Board& b) {
   Node root = Node::list("kicad_pcb");
   Node ver = Node::list("version");
-  ver.addAtom("20240108");
+  ver.addAtom(std::to_string(kWritten));
   root.add(std::move(ver));
   root.add(strNode("generator", "xrtopor"));
   Node general = Node::list("general");
@@ -732,6 +754,7 @@ std::string generate(const Board& b) {
       sz.addAtom("1");
       font.add(std::move(sz));
       eff.add(std::move(font));
+      if (c.side == Side::Bottom) eff.add(Node::list("justify")).addAtom("mirror");
       pr.add(std::move(eff));
       fp.add(std::move(pr));
     }

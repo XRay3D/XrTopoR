@@ -6,7 +6,9 @@
 
 #include "core/Files.h"
 #include "core/Padstack.h"
+#include "core/ZoneFill.h"
 #include "io/BoardIO.h"
+#include "io/kicad/ZonePen.h"
 #include "io/sexpr/SExpr.h"
 
 namespace xr::io {
@@ -47,6 +49,7 @@ bool isLocked(const Node& n, size_t from = 1) {
 struct Reader {
   Board& b;
   std::map<int, std::string> netCodes;  // old numeric net table
+  int version = 0;                      // of the format, as the file says
   std::vector<PadOpenings> openings;    // per pad: whether the mask is open over it and it is pasted
 
   explicit Reader(Board& board) : b(board) {}
@@ -402,6 +405,7 @@ struct Reader {
           for (auto* p : pts->findAll("xy")) poly.push_back(xy(p));
         if (poly.size() >= 3) zz.filled.push_back(std::move(poly));
       }
+      if (penOf(n, version) && !zz.filled.empty() && zz.minWidth > 0) zz.filled = grownFill(zz, double(zz.minWidth) / 2);
       b.zones.push_back(std::move(zz));
     }
   }
@@ -482,6 +486,7 @@ Result<BoardPtr> readKicad(const std::string& text, const std::string& path) {
   Node& root = tree->kids[0];
   auto b = std::make_unique<Board>();
   Reader r(*b);
+  if (const Node* v = root.find("version")) r.version = int(v->num(0));
   r.readLayers(root);
   if (b->copperCount() == 0) {
     b->addLayer("F.Cu", LayerKind::Copper, Side::Top);

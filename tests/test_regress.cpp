@@ -1915,3 +1915,57 @@ TEST(Regress, PcadLabelsKeepTheirMirror) {
     EXPECT_NEAR((*back)->texts[i].angle, (*lb)->texts[i].angle, 1e-6) << i;
   }
 }
+
+// KiCad's pours: the polygons of an area with no word of the pen are its middle line up to KiCad 8 — the copper is half
+// the least width wider; those written here are the copper itself, and said to be. KiCad 5 does not know the word.
+TEST(Regress, KicadPourAndThePen) {
+  auto board = [](int version, const std::string& word) {
+    return "(kicad_pcb (version " + std::to_string(version) + R"() (layers (0 F.Cu signal) (31 B.Cu signal) (44 Edge.Cuts user))
+  (net 0 "") (net 1 GND)
+  (gr_rect (start 0 0) (end 40 30) (layer Edge.Cuts) (width 0.1))
+  (zone (net 1) (net_name GND) (layer F.Cu) (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25))" + word + R"(
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy 2 2) (xy 38 2) (xy 38 28) (xy 2 28)))
+    (filled_polygon (layer F.Cu) (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20)))))";
+  };
+  auto width = [](const Board& b) {
+    BBox box;
+    for (const Polyline& f : b.zones.at(0).filled)
+      for (Vec2 p : f) box.add(p);
+    return (box.maxX - box.minX) / 1e6;
+  };
+  const std::string no = " (filled_areas_thickness no)";
+  struct Case { int version; std::string word; double width; };
+  for (const Case& c : {Case{20171130, "", 10.25}, {20221018, "", 10.25}, {20221018, no, 10}, {20260206, "", 10}}) {
+    SCOPED_TRACE(std::to_string(c.version) + c.word);
+    auto read = io::readKicad(board(c.version, c.word), "x.kicad_pcb");
+    ASSERT_TRUE(read) << read.error();
+    Board& b = **read;
+    ASSERT_EQ(b.zones.size(), 1u);
+    EXPECT_NEAR(width(b), c.width, 1e-3);
+    // Not poured anew: the file's own polygons.
+    EXPECT_NE(io::writeKicad(b).find("10 20"), std::string::npos);
+    // Poured anew: as wide when read again, the word where the format has it.
+    b.zones[0].filled = {{mm(5, 5), mm(25, 5), mm(25, 25), mm(5, 25)}};
+    const std::string out = io::writeKicad(b);
+    EXPECT_EQ(out.find("filled_areas_thickness no") != std::string::npos, c.version == 20221018);
+    auto back = io::readKicad(out, "x.kicad_pcb");
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_NEAR(width(**back), 20, 1e-3);
+    // A file of its own.
+    b.source.reset();
+    const std::string anew = io::writeKicad(b);
+    EXPECT_NE(anew.find("filled_areas_thickness no"), std::string::npos);
+  }
+}
+
+// The designators of the parts on the bottom are mirrored in a KiCad file written anew.
+TEST(Regress, KicadBottomDesignatorsAreMirrored) {
+  auto lb = io::readPcad(*io::readFile(data("el4134_pcad_ascii.pcb")), "x.pcb");
+  ASSERT_TRUE(lb);
+  const auto bottom = size_t(r::count((*lb)->components, Side::Bottom, &Component::side));
+  ASSERT_GT(bottom, 0u);
+  const std::string out = io::writeKicad(**lb);
+  size_t n = 0;
+  for (size_t at = 0; (at = out.find("(justify mirror)", at)) != std::string::npos; ++at) ++n;
+  EXPECT_EQ(n, 2 * bottom);  // (the designator and the value)
+}

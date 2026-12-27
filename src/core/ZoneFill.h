@@ -43,6 +43,9 @@ struct Island {
 // The copper of a zone's fill as islands: its polygons (fractured ones and pieces laid over others, like the thermal
 // bridges read from P-CAD) united, the seams of fracture undone into holes.
 std::vector<Island> zoneIslands(const Zone& z);
+// A zone's fill (Zone::filled) with its copper grown by `by`, or taken in when it is negative: the polygons of formats
+// that draw them with a pen are its middle line.
+std::vector<Polyline> grownFill(const Zone& z, double by);
 // Plane layers become board-wide zones of their net (so connectivity, DRC and outputs see them).
 void addPlaneZones(Board& b);
 // The pour addPlaneZones made (not an area drawn on the plane layer, nor one of the file's).

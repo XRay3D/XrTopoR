@@ -181,6 +181,8 @@ std::vector<Polyline> zoneCopper(const Zone& z, double tol) {
   return fractured(copperReach(z));
 }
 
+std::vector<Polyline> grownFill(const Zone& z, double by) { return fractured(grow(copperOf(z), by)); }
+
 Polyline zoneContour(const Zone& z) {
   if (!z.open() && z.lineWidth <= 0) return z.outline;
   BMulti m = copperReach(z);
